@@ -1,0 +1,42 @@
+{
+  "name": "relay-workspace",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "setup": "powershell.exe -NoProfile -STA -File scripts/Setup-Relay.ps1",
+    "dev": "tsx server/main.ts --dev",
+    "start": "tsx server/main.ts",
+    "build": "tsc --noEmit && vite build",
+    "test": "tsx --test tests/api.test.ts",
+    "test:ui": "playwright test",
+    "check": "npm run build && npm test && npm run test:ui"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
+    "better-auth": "^1.7.32",
+    "better-sqlite3": "^12.4.1",
+    "express": "^5.3.0",
+    "lucide-react": "^1.96.0",
+    "nodemailer": "^11.4.1",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.18",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^20.19.43",
+    "@types/nodemailer": "^8.0.2",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "otpauth": "^9.6.0",
+    "prettier": "^3.10.3",
+    "typescript": "5.9",
+    "vite": "^7.3.8"
+  }
+}

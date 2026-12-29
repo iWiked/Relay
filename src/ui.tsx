@@ -1,0 +1,131 @@
+import { useEffect, useRef, type ReactNode } from "react";
+import {
+  Orbit,
+  Globe,
+  Shapes,
+  Box,
+  UserRound,
+  X,
+  Circle,
+  CircleDashed,
+  CircleCheck,
+  CircleDot,
+  Clock3,
+  ChevronsUp,
+  ChevronUp,
+  Equal,
+  ChevronDown,
+} from "lucide-react";
+import { priorities, stages, type Task, type Stage } from "./model";
+
+export function ProjectIcon({ id }: { id: number }) {
+  const Icon = [Box, Orbit, Globe, Shapes][id % 4];
+  return (
+    <span className={"projectIcon p" + (id % 4)}>
+      <Icon />
+    </span>
+  );
+}
+export function Avatar({ name }: { name: string }) {
+  const initials = name
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((n) => n.charAt(0))
+    .join("")
+    .toUpperCase();
+  const tone = name === "You" ? 0 : 1 + (name.charCodeAt(0) % 5);
+  return (
+    <span className={"avatar a" + tone} title={name || "Unassigned"}>
+      {initials || <UserRound />}
+    </span>
+  );
+}
+export function Status({ stage }: { stage: Stage }) {
+  const Icon = [CircleDashed, Circle, Clock3, CircleDot, CircleCheck][
+    stages.indexOf(stage)
+  ];
+  return (
+    <span className="status">
+      <Icon className={"s" + stages.indexOf(stage)} />
+      {stage}
+    </span>
+  );
+}
+export function Priority({
+  value,
+  compact = false,
+}: {
+  value: Task["priority"];
+  compact?: boolean;
+}) {
+  const idx = priorities.indexOf(value);
+  const Icon = [ChevronsUp, ChevronUp, Equal, ChevronDown][idx];
+  return (
+    <span
+      className="inline"
+      title={value + " priority"}
+      aria-label={value + " priority"}
+    >
+      <Icon className={"priority pr" + idx} />
+      {!compact && value}
+    </span>
+  );
+}
+export function Tag({ text }: { text: string }) {
+  const index = [
+    "Design",
+    "Frontend",
+    "Backend",
+    "Content",
+    "QA",
+    "DevOps",
+  ].indexOf(text);
+  return <span className={"tag tag" + index}>{text}</span>;
+}
+export function shortDate(date: string) {
+  return date
+    ? new Date(date + "T12:00:00").toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+      })
+    : "—";
+}
+export function Modal({
+  title,
+  close,
+  children,
+  wide = false,
+}: {
+  title: string;
+  close?: () => void;
+  children: ReactNode;
+  wide?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      aria-label={title}
+      className={wide ? "wide" : ""}
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault();
+        close?.();
+      }}
+    >
+      <div className="modalTitle">
+        <strong>{title}</strong>
+        {close && (
+          <button className="icon" onClick={close} aria-label="Close">
+            <X />
+          </button>
+        )}
+      </div>
+      {children}
+    </dialog>
+  );
+}

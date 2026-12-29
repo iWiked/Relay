@@ -1,0 +1,524 @@
+import { test, expect } from "@playwright/test";
+let login: Awaited<
+  ReturnType<import("@playwright/test").BrowserContext["cookies"]>
+>;
+test.beforeAll(async ({ request }) => {
+  const res = await request.post("/api/auth/sign-in/email", {
+    headers: { origin: "http://127.0.0.1:4389" },
+    data: { email: "tester@example.org", password: "test-only-784512" },
+  });
+  expect(res.ok()).toBeTruthy();
+  login = (await request.storageState()).cookies;
+});
+test.beforeEach(async ({ context }) => {
+  await context.addCookies(login);
+});
+test("moving a card persists across views and changes dashboard totals", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const card = page.getByRole("button", { name: /Design the onboarding flow/ });
+  await card.dragTo(
+    page
+      .getByRole("region", { name: "Done", exact: true })
+      .getByText("Done", { exact: true }),
+  );
+  await expect(
+    page
+      .getByRole("region", { name: "Done", exact: true })
+      .getByText("Design the onboarding flow"),
+  ).toBeVisible();
+  await page.reload();
+  await page.getByRole("tab", { name: "Summary" }).click();
+  await expect(page.getByText("4 of 12 completed")).toBeVisible();
+  await page.getByRole("tab", { name: "List" }).click();
+  await page.getByPlaceholder("Search tasks").fill("onboarding");
+  await expect(page.getByRole("row")).toHaveCount(2);
+  await expect(page.getByRole("row").last()).toContainText("Done");
+});
+test("a new project goes from empty backlog to a linked task with context", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const tab = (name: string) => page.getByRole("tab", { name });
+  await button("New project").click();
+  await field("Project name").fill("Pilot");
+  await page
+    .getByRole("textbox", { name: "Project goal" })
+    .fill("Release a preview");
+  await button("Create project").click();
+  await expect(page.getByRole("heading", { name: "Pilot" })).toBeVisible();
+  await button("Project settings").click();
+  await page
+    .getByRole("textbox", { name: "Project goal" })
+    .fill("Invite 10 testers");
+  await button("Save changes").click();
+  await tab("Backlog").click();
+  await expect(page.getByText("Your backlog is empty")).toBeVisible();
+  await button("New task").click();
+  await expect(page.getByText("Invite 10 testers")).toBeVisible();
+  await field("Title").fill("First preview");
+  await page.getByRole("combobox", { name: "Owner", exact: true }).fill("You");
+  await page
+    .getByRole("combobox", { name: "Priority", exact: true })
+    .selectOption("High");
+  await field("Labels").fill("Beta, Mobile");
+  await field("Start date").fill("2027-02-01");
+  await field("Due date").fill("2027-01-01");
+  await button("Create task").click();
+  await expect(page.getByRole("alert")).toContainText("Due date");
+  await field("Due date").fill("2027-02-03");
+  await button("Create task").click();
+  await button("Move to board").click();
+  await expect(page.getByText("Your backlog is empty")).toBeVisible();
+  await tab("Board").click();
+  await page.getByText("First preview").click();
+  await field("Subtask title").fill("Collect feedback");
+  await button("Add subtask").click();
+  const child = page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Collect feedback/ });
+  await expect(child).toBeVisible();
+  await field("Comment").fill("Send on Monday");
+  await button("Post").click();
+  await expect(page.getByText("Send on Monday")).toBeVisible();
+  await field("Attach file").setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("abc"),
+  });
+  await expect(page.getByRole("link", { name: /notes.txt/ })).toBeVisible();
+  await child.click();
+  await expect(field("Title")).toHaveValue("Collect feedback");
+  await page.getByRole("button", { name: /Open PIL-/ }).click();
+  await expect(field("Title")).toHaveValue("First preview");
+  await expect(page.getByText("Send on Monday")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await button("Filters").click();
+  await field("Priority filter").selectOption("High");
+  await expect(page.getByText("Collect feedback")).toHaveCount(0);
+  await expect(page.getByText("First preview")).toBeVisible();
+});
+test("small screens support keyboard status changes and project navigation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Toggle sidebar" }).click();
+  await page.getByRole("button", { name: "Website Redesign" }).click();
+  const card = page.getByRole("button", { name: /Audit the landing page/ });
+  await card.press("Enter");
+  await page
+    .getByRole("combobox", { name: "Status", exact: true })
+    .selectOption("In Progress");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(
+    page
+      .getByRole("region", { name: "In Progress" })
+      .getByText("Audit the landing page"),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Summary" }).click();
+  await expect(page.getByText("0 of 1 completed")).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
+test("dependencies show blockers, reject cycles and clear when the prerequisite is done", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Design System" }).click();
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Publish library");
+  await page.getByText("Depends on (0)").click();
+  await page.getByRole("checkbox", { name: /Document button states/ }).check();
+  await page.getByRole("button", { name: "Create task" }).click();
+  await expect(page.getByText("Blocked")).toBeVisible();
+  await page.getByText("Document button states", { exact: true }).click();
+  await page.getByText("Depends on (0)").click();
+  const dependency = page.getByRole("checkbox", { name: /Publish library/ });
+  await dependency.check();
+  const save = page.getByRole("button", { name: "Save changes" });
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("cycle");
+  await dependency.uncheck();
+  await page.getByRole("combobox", { name: "Status" }).selectOption("Done");
+  await save.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText("Blocked")).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByText("Publish library")).toBeVisible();
+});
+test("a failed refresh retries only the read after a confirmed save", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Title", { exact: true }).fill("Only once");
+  await page.route("**/api/workspace", (route) => route.abort(), { times: 1 });
+  await page.getByRole("button", { name: "Create task" }).click();
+  await expect(page.getByText(/saved/i).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create task" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Retry refresh" }).click();
+  await expect(page.getByText("Only once", { exact: true })).toHaveCount(1);
+});
+test("owner filter stays visible after reassigning the last matching task", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Filters" }).click();
+  const owner = page.getByLabel("Owner filter");
+  await owner.selectOption("Sofia Lopez");
+  await page.getByText("Test offline sync").click();
+  await page.getByRole("combobox", { name: "Owner", exact: true }).fill("You");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("No matching tasks")).toBeVisible();
+  await expect(owner).toHaveValue("Sofia Lopez");
+  await page.getByRole("button", { name: "Clear" }).click();
+  await expect(page.getByText("Test offline sync")).toBeVisible();
+});
+test("pending submissions preserve the next comment and subtask drafts", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByText("Set up push notifications", { exact: true }).click();
+  for (const [field, button, route] of [
+    ["Comment", "Post", "**/comments"],
+    ["Subtask title", "Add subtask", "**/api/tasks"],
+  ]) {
+    const input = page.getByLabel(field, { exact: true });
+    const submit = page.getByRole("button", { name: button, exact: true });
+    const original = "Submitted " + field;
+    const next = "Next " + field;
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(
+      route,
+      async (intercepted) => {
+        await hold;
+        await intercepted.continue();
+      },
+      { times: 1 },
+    );
+    await input.fill(original);
+    const request = page.waitForRequest(route);
+    await submit.click();
+    await request;
+    try {
+      await input.fill(next);
+    } finally {
+      release();
+    }
+    await expect(
+      page.getByRole("dialog").getByText(original, { exact: false }).first(),
+    ).toBeVisible();
+    await expect(input).toHaveValue(next, { timeout: 1000 });
+    await input.clear();
+  }
+});
+test("full saves lock fields until the submitted form closes", async ({
+  page,
+}) => {
+  await page.goto("/");
+  for (const [button, field, route] of [
+    ["Project settings", "Project name", "**/api/projects/1"],
+    ["New task", "Title", "**/api/tasks"],
+  ]) {
+    await page.getByRole("button", { name: button, exact: true }).click();
+    const input = page.getByLabel(field, { exact: true });
+    const text = field === "Title" ? "Lock while saving" : "Orbit Mobile";
+    await input.fill(text);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(
+      route,
+      async (r) => {
+        await hold;
+        await r.continue();
+      },
+      { times: 1 },
+    );
+    const request = page.waitForRequest(route);
+    await page
+      .getByRole("button", {
+        name: field === "Title" ? "Create task" : "Save changes",
+      })
+      .click();
+    await request;
+    try {
+      await input.focus();
+      await page.keyboard.insertText("late edit");
+      expect(await input.inputValue()).toBe(text);
+    } finally {
+      release();
+    }
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  }
+});
+test("organization dashboards and permission inspector reflect project changes", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await btn("Workspaces").click();
+  await page.getByLabel("Organization name").fill("Paper Studio");
+  await btn("Create organization").click();
+  await expect(page.getByText("Paper Studio", { exact: true })).toBeVisible();
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: "New project" })
+    .click();
+  await page.getByLabel("Project name").fill("Outline");
+  await btn("Create project").click();
+  await expect(page.getByRole("heading", { name: "Outline" })).toBeVisible();
+  await btn("Organization").click();
+  await btn("Teams").click();
+  await page.getByLabel("Team name").fill("Editors");
+  await btn("Save team").click();
+  await expect(page.getByText("0 of 0 tasks completed")).toBeVisible();
+  await btn("Inspector").click();
+  await page
+    .getByRole("dialog")
+    .getByRole("combobox", { name: "Project", exact: true })
+    .selectOption({ label: "Outline" });
+  await expect(page.getByText("Edit tasks · Allowed")).toBeVisible();
+  await btn("Audit").click();
+  await expect(page.getByText("team · Success")).toBeVisible();
+  const download = page.waitForEvent("download");
+  await btn("Export CSV").click();
+  expect((await download).suggestedFilename()).toEqual("relay-audit.csv");
+  await page.keyboard.press("Escape");
+  await btn("Workspaces").click();
+  await page.getByRole("button", { name: /Personal.*Personal/ }).click();
+  await expect(page.getByText("Design the onboarding flow")).toBeVisible();
+  await expect(page.getByText("Outline", { exact: true })).toHaveCount(0);
+});
+test("email sign-in screen opens a verified account and exposes account security", async ({
+  page,
+  context,
+}) => {
+  await context.clearCookies();
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("tester@example.org");
+  await page.getByLabel("Password", { exact: true }).fill("test-only-784512");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Account security" }).click();
+  await expect(page.getByText("Email and password")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Set up authenticator" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page.getByLabel("Email address")).toBeVisible();
+});
+test("new accounts choose a username and can request a fresh verification link", async ({
+  page,
+  context,
+}) => {
+  await context.clearCookies();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByLabel("Full name").fill("User");
+  await page.getByLabel(/^Username/).fill("new_user");
+  await page.getByLabel("Email address").fill("new_user@example.org");
+  await page.getByLabel("Password", { exact: true }).fill("test-only-784512");
+  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Resend verification email" }).click();
+  await expect(page.getByText(/latest verification link/)).toBeVisible();
+});
+test("an existing user can change their username and sign in with it", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/");
+  const security = page.getByRole("button", { name: "Account security" });
+  await security.click();
+  await page.getByLabel(/^Username/).fill("Relay_Tester");
+  await page.getByRole("button", { name: "Save username" }).click();
+  await expect(security).toContainText("@relay_tester");
+  await context.clearCookies();
+  await page.reload();
+  await page.getByLabel("Email address or username").fill("RELAY_TESTER");
+  await page.getByLabel("Password", { exact: true }).fill("test-only-784512");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(security).toContainText("@relay_tester");
+});
+test("first project survives a failed refresh in an empty workspace", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Workspaces" }).click();
+  await page.getByLabel("Organization name").fill("Empty");
+  await page.getByRole("button", { name: "Create organization" }).click();
+  await expect(page.getByText("Empty", { exact: true })).toBeVisible();
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: "New project" })
+    .click();
+  await page.getByLabel("Project name").fill("First");
+  await page.route("**/api/workspace", (r) => r.abort(), { times: 1 });
+  await page.getByRole("button", { name: "Create project" }).click();
+  await page.getByRole("button", { name: "Retry refresh" }).click();
+  await expect(
+    page.getByRole("heading", { name: "First", exact: true }),
+  ).toBeVisible();
+});
+
+test("context actions target the clicked project, respect permission and support keyboard and Home", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const nav = page.getByRole("navigation");
+  const web = nav.getByRole("button", {
+    name: "Website Redesign",
+    exact: true,
+  });
+  const menu = page.getByRole("menu", { name: "Website Redesign" });
+  await web.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Project settings" }).click();
+  const name = page.getByLabel("Project name", { exact: true });
+  await expect(name).toHaveValue("Website Redesign");
+  await name.press("Enter");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Orbit Mobile", exact: true }),
+  ).toBeVisible();
+  await web.press("Shift+F10");
+  await expect(menu.getByRole("menuitem", { name: "Summary" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("menuitem", { name: "List" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(web).toBeFocused();
+  await web.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Star project" }).click();
+  await expect(web).toHaveCount(2);
+  await page.reload();
+  await expect(web).toHaveCount(2);
+  await web.first().click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Unstar project" }).click();
+  await expect(web).toHaveCount(1);
+  await nav.getByRole("button", { name: "Home" }).click();
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: /Website Redesign/ })
+    .click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Backlog" }).click();
+  await expect(page.getByRole("tab", { name: "Backlog" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(
+    page.getByRole("heading", { name: "Website Redesign", exact: true }),
+  ).toBeVisible();
+  await page.route("**/api/workspace", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const id of Object.keys(json.permissions))
+      json.permissions[id] = ["view"];
+    await route.fulfill({ response, json });
+  });
+  await page.reload();
+  await web.click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await expect(
+    menu.getByRole("menuitem", { name: "Project settings" }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("heading", { name: "Website Redesign", exact: true })
+    .click();
+  await expect(menu).toHaveCount(0);
+});
+
+test("Enter saves the right editor, keeps line breaks and submits quick entries independently", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const field = (name: string) =>
+    page.getByRole("textbox", { name, exact: true });
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await field("Project name").fill("Keyboard project");
+  await field("Project goal").fill("First line");
+  await field("Project goal").press("Shift+Enter");
+  await field("Project goal").pressSequentially("Second line");
+  await field("Project goal").press("Enter");
+  await expect(
+    page.getByRole("heading", { name: "Keyboard project" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  await field("Title").press("Enter");
+  await expect(field("Title")).toBeVisible();
+  await field("Title").fill("Prepare report");
+  await field("Title").press("Enter");
+  await page.getByText("Prepare report", { exact: true }).click();
+  await field("Title").fill("Finish report");
+  await field("Comment").fill("Review draft");
+  await field("Comment").press("Enter");
+  await expect(page.getByText("Review draft", { exact: true })).toBeVisible();
+  await field("Subtask title").fill("Check sources");
+  await field("Title").press("Enter");
+  await expect(page.getByRole("alert")).toContainText("Post or clear");
+  await field("Subtask title").press("Enter");
+  await expect(
+    page.getByRole("dialog").getByRole("button", { name: /Check sources/ }),
+  ).toBeVisible();
+  await expect(field("Title")).toHaveValue("Finish report");
+  await field("Description").fill("One");
+  await field("Description").press("Shift+Enter");
+  await field("Description").pressSequentially("Two");
+  await field("Description").press("Enter");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.reload();
+  await page
+    .getByRole("button", { name: /Open parent .*Finish report/ })
+    .click();
+  await expect(field("Description")).toHaveValue("One\nTwo");
+  await expect(page.getByText("Review draft", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("dialog").getByRole("button", { name: /Check sources/ }),
+  ).toHaveCount(1);
+});
+
+test("board links span columns, remain navigable when filtered and reflect completed subtasks", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const progress = page.getByRole("button", {
+    name: /Subtasks of .*1 of 2 done/,
+  });
+  await progress.click();
+  await page
+    .getByRole("button", {
+      name: /Open subtask .*Handle expired sessions, To Do/,
+    })
+    .click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
+    "Handle expired sessions",
+  );
+  await page.keyboard.press("Escape");
+  await progress.click();
+  await page.getByPlaceholder("Search tasks").fill("Handle expired");
+  await page
+    .getByRole("button", { name: /Open parent .*Build sign-in/ })
+    .click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
+    "Build sign-in and sign-up screens",
+  );
+  await page.keyboard.press("Escape");
+  const done = page.getByRole("region", { name: "Done", exact: true });
+  await page
+    .getByRole("button", { name: /Handle expired sessions/ })
+    .dragTo(done.getByText("Done", { exact: true }));
+  await expect(done.getByText("Handle expired sessions")).toBeVisible();
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: /Subtasks of .*2 of 2 done/ }),
+  ).toBeVisible();
+});

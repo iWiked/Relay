@@ -1,0 +1,93 @@
+# Relay
+
+A local project tracker for learning full-stack engineering, team permissions and eventually agent coordination. Plan work in a backlog, drag tasks through the workflow and inspect the same records in a list and dashboard.
+
+![Relay board with the subtasks of a sample task expanded](docs/board.png)
+
+## Get started
+
+The project uses React, TypeScript, Express, Better Auth and SQLite. The tested environment is Windows with Node 20.19.5 and npm.
+
+```sh
+npm ci
+npm run dev
+```
+
+1. Open [Relay](http://127.0.0.1:4321) using this exact origin. Choose **Create account**, a username and a unique password of at least 12 characters. Sign in with either email or username. Password recovery always uses email.
+2. Without Resend or SMTP, verification and reset mail is delivered to text files under `.data/mail`. Open the latest message addressed to you and visit its link. Then sign in. This is a private development mailbox for one trusted machine. It does not prove ownership of a real inbox.
+3. If upgrading, open **Workspaces** and enter the code in `.data/claim.txt` to claim the original projects once. Confirm you are signed into the intended account. Each new account starts with a separate empty Personal workspace.
+4. Use the workspace selector under Relay to create an organization, accept invitations or request access. Standard organizations start private. Before creating a company, select **Account security** at the bottom of the sidebar, enroll an authenticator and securely store the recovery codes.
+5. Use **Organization** inside a shared workspace for people, teams, access, custom roles, policies, the permission inspector and the audit log. Log out and sign in again before a sensitive change if more than ten minutes have elapsed. Open another browser profile to test a different member.
+
+The server binds to loopback. Use `npm run build` then `npm start` to serve compiled assets locally. Refresh after editing the client in development. Restart after server changes.
+
+## Board shortcuts
+
+- Right-click a project in the sidebar or on Home, press Shift+F10 with the project focused, or use its three-dot button. Jump between views, star the project or open its settings if your role permits editing.
+- Open a subtask's parent from the strip above the card title. Expand **Subtasks** on a parent card to see progress and open children across stages, including the backlog. Filters affect which cards appear on the board. Completion counts include all direct children.
+- Press Enter in task or project text fields to save. Shift+Enter adds a line to a description or goal. In **Comment** and **Subtask title**, Enter submits only that entry and keeps the editor open.
+
+## Configuration and data
+
+Usernames are unique across Relay, case-insensitive and stored in lowercase. Use 3–24 letters, digits or underscores and start with a letter. Existing and social accounts get a generated username. Change it under **Account security** in the sidebar. Memberships and existing assignments survive renames.
+
+### Personal setup on Windows
+
+Run `npm run setup` in the Relay folder. The Windows form accepts one or more credential pairs and shows the callback addresses for your local port. Press **Save settings**, restart Relay and refresh the page. The form stores settings in `%LOCALAPPDATA%\Relay\providers.dat` using [Windows user encryption](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.protecteddata). Programs running as you can decrypt the file. Keep your Windows account private. Clear both fields to disable a service. Revoke obsolete keys in the provider dashboard.
+
+1. For real mail to yourself, sign up with the inbox you want to use. Create a [Resend API key](https://resend.com/api-keys) with [Sending access](https://resend.com/docs/dashboard/api-keys/permissions). Enter that inbox and key. Relay sends from `onboarding@resend.dev` and only to the [address registered with Resend](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain). Mail for other users will fail. For multiple recipients use SMTP instead. New accounts can request a fresh verification link on the sign-in screen after registration. A locally verified account stays verified and can test inbox delivery using **Forgot password?**. Open local email links on the computer running Relay.
+2. For [Google](https://console.cloud.google.com/auth/clients), select or create a project, configure Google Auth Platform branding and audience, and add your account as a test user if prompted. Use the existing **Web application** client or create one if needed. Register the Google callback shown in Relay and the JavaScript origin described below. Enter the client ID and secret.
+3. For [GitHub](https://github.com/settings/applications/new), register an OAuth app named Relay with the local origin as its homepage and the GitHub callback shown in Relay. Generate a client secret and enter both values. No repository access is needed for login.
+
+### Google One Tap and account linking
+
+In [Google Cloud Clients](https://console.cloud.google.com/auth/clients), edit the same web client used for the Google button. Save these two separate entries for the default Relay port.
+
+| Google setting | Value |
+| --- | --- |
+| Authorized JavaScript origins | `http://127.0.0.1:4321` |
+| Authorized redirect URIs | `http://127.0.0.1:4321/api/auth/callback/google` |
+
+Use the exact origin in your browser. A different host or port is a different origin. The button can work while One Tap returns an origin error. Allow time for Google settings to propagate, then reload Relay. No new secret or paid identity service is required. [Google’s setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid) specifies HTTPS for One Tap. This project uses local HTTP, where the prompt may be unavailable. Relay always keeps the redirect button available.
+
+- A first successful Google sign-in with a verified email creates a Relay user with a generated username and personal workspace. Both sign-in paths use the same Google subject identifier. Relay still checks two-factor authentication when enabled.
+- If an unlinked provider matches an existing email, sign in with the existing method and complete any second factor. Within ten minutes open **Account security → Sign-in methods → Link** and authorize the same verified address. This applies to Google and GitHub. Existing links need no changes.
+- [Automatic sign-in](https://developers.google.com/identity/gsi/web/guides/automatic-sign-in-sign-out) depends on prior consent, a Google session, account selection, browser privacy settings and FedCM cooldowns. Clicking or typing in the login form cancels One Tap. Signing out pauses prompts in this browser for ten minutes. Manual sign-in still works.
+- The sign-in screen loads Google's GIS script only when Google is configured and Relay offers a prompt. Relay sends the public client ID and a five-minute browser challenge. Better Auth verifies the Google ID token on the server. Restarting the server expires pending challenges. Refresh or use the button to try again.
+
+### Environment configuration
+
+The server also reads environment variables at startup. They override saved fields. Keep secrets out of Git and Vite client variables. Set both values for each service and use only one mail transport.
+
+| Integration | Variables | Local callback |
+| --- | --- | --- |
+| Google | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | `http://127.0.0.1:4321/api/auth/callback/google` |
+| GitHub | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | `http://127.0.0.1:4321/api/auth/callback/github` |
+| Personal email | `RELAY_INBOX`, `RESEND_API_KEY` | Resend account inbox only |
+| SMTP | `SMTP_URL`, `MAIL_FROM` | For other senders |
+
+Register a separate OAuth app for each provider. Provider buttons appear when both values are set. To connect an existing account, sign in first, then link the provider under **Account security** with the same verified email. The password reset flow can also establish a password for social accounts. When changing `PORT`, update both provider callbacks and the Google JavaScript origin. External mail delivery and live provider exchanges need separate testing with real credentials.
+
+SQLite stores users, sessions, workspaces, activity and attachments of up to 10 MB each under `.data/relay.sqlite`. Preserve the associated `.data/auth.key` when backing up. Stop Relay before a filesystem backup. The database, key, local mail and claim code are ignored by Git. Keep the entire folder private, including cloud-sync copies. Run this project on a trusted local computer. A production deployment would require a separate review, real email, HTTPS, managed secrets and a different host configuration.
+
+## Study the code
+
+- [The access model](src/access.ts) defines a workspace, its membership graph, and the permission evaluator. [The directory](server/directory.ts) enforces membership and policies and records administrative events. Project activity stays separate.
+- [Identity](server/identity.ts) handles verified sessions and authenticator proofs. [The HTTP API](server/api.ts) resolves the caller's workspace and permissions before handling projects, tasks and files. The client never grants permission by hiding a button.
+- [The board](src/views.tsx) sends a stage change with a revision number. The server commits the task and activity together. A stale edit returns HTTP 409. After a successful write the client reads the visible workspace again. Other tabs must refresh to see it.
+- The [phase two plan](docs/phase-2.md) covers decisions and test boundaries. [The original brief](docs/foundation.md) documents the first milestone. [The glossary](GLOSSARY.md) defines the shared terms.
+
+Organization task owners use member email addresses and team names. Personal projects retain the original free-text owners. Comments, attachments and subtask creation save immediately. The Development action copies a suggested Git branch name. Live GitHub changes and in-product agent actions remain future work.
+
+## Verify locally
+
+```sh
+npx playwright install chromium
+npm run check
+```
+
+This runs the TypeScript build, HTTP tests and browser tests. Windows uses Edge when installed. Set `RELAY_BROWSER=chromium` to select Playwright Chromium. The browser suite starts its own server on port 4389 with an in-memory database and a test-only verified identity. HTTP tests use isolated databases, including a legacy migration fixture. No external email or OAuth accounts are needed.
+
+## Current limits
+
+Workspace policy and membership are stored as a validated SQLite JSON document, updated transactionally by a single server. The client loads all visible tasks together. Both choices favor a small local project. Audit history expires after one calendar year with hourly cleanup. Restricted reads are recorded when the server delivers a workspace snapshot, which can include several projects. There is no claim of tamper resistance against someone with direct database access. Companies are self-declared. Public discovery is available to signed-in Relay users.

@@ -1,0 +1,1158 @@
+import { URI, TOTP } from "otpauth";
+import express from "express";
+import test, { type TestContext } from "node:test";
+import { generateKeyPairSync, sign } from "node:crypto";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { workspace } from "../server/api";
+
+import { providerConfig } from "../server/providers";
+import type { Config } from "../server/identity";
+
+async function start(
+  path: string,
+  failNotice = false,
+  integrations: Pick<Config, "providers" | "inbox"> = {},
+) {
+  let link = "";
+  const outer = express();
+  const server = outer.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw Error("Expected TCP port");
+  const port = addr.port;
+  const origin = "http://127.0.0.1:" + port;
+  const { app, close } = await workspace(path, {
+    baseURL: origin,
+    ...integrations,
+    claim: "test-claim",
+    secret: "test-only-long-ephemeral-config-71e0b18d",
+    deliver: async (msg) => {
+      if (failNotice && msg.subject === "Your Relay password changed")
+        throw Error("test mail unavailable");
+      link = msg.url;
+    },
+  });
+  outer.use(app);
+  const base = "http://127.0.0.1:" + port + "/api/";
+  const credentials = {
+    email: "one@example.org",
+    password: "Testing-only-5742",
+  };
+  async function auth(path: string, data: object) {
+    return fetch(base + "auth/" + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(data),
+    });
+  }
+  const signup = await auth("sign-up/email", { ...credentials, name: "You" });
+  if (link)
+    await fetch(base + "auth/verify-email" + new URL(link).search, {
+      redirect: "manual",
+    });
+  const signin = await auth("sign-in/email", credentials);
+  if (!signin.ok) {
+    server.close();
+    close();
+    throw Error(
+      "Test sign-in failed " + signin.status + " signup " + signup.status,
+    );
+  }
+  const cookie = signin.headers
+    .getSetCookie()
+    .map((s) => s.split(";")[0])
+    .join("; ");
+  async function request(
+    route: string,
+    body?: unknown,
+    method = body ? "POST" : "GET",
+  ) {
+    return fetch("http://127.0.0.1:" + port + "/api/" + route, {
+      method,
+      headers: { "Content-Type": "application/json", cookie },
+      body: JSON.stringify(body),
+    });
+  }
+  return {
+    request,
+    cookie,
+    base,
+    auth,
+    origin,
+    credentials,
+    latest: () => link,
+    stop: () => {
+      server.close();
+      close();
+    },
+  };
+}
+test("task changes and creator persist across server restart", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-"));
+  const path = join(dir, "db");
+  let api = await start(path);
+  t.after(() => {
+    api.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const project = await (
+    await api.request("projects", { name: "Launch", goal: "Ship v1" })
+  ).json();
+  const task = await (
+    await api.request("tasks", { projectId: project.id, title: "Deploy" })
+  ).json();
+  assert.equal(task.creator, "You");
+  const saved = await api.request(
+    "tasks/" + task.id,
+    { revision: task.revision, stage: "Review", owner: "Lee" },
+    "PATCH",
+  );
+  assert.equal(saved.status, 200);
+  api.stop();
+  api = await start(path);
+  const data = await (await api.request("workspace")).json();
+  assert.equal(data.tasks[0].stage, "Review");
+  assert.equal(data.tasks[0].owner, "Lee");
+  assert.equal(data.projects[0].goal, "Ship v1");
+  assert.equal(data.activity.length, 3);
+});
+test("links stay inside a project, reject loops, and do not overwrite later edits", async (t) => {
+  const api = await start(":memory:");
+  t.after(api.stop);
+  const call = api.request;
+  for (const name of ["One", "Two"]) await call("projects", { name });
+  const a = await (await call("tasks", { projectId: 1, title: "Plan" })).json();
+  const b = await (
+    await call("tasks", {
+      projectId: 1,
+      title: "Build",
+      parentId: a.id,
+      dependencies: [a.id],
+    })
+  ).json();
+  assert.equal(b.parentId, a.id);
+  for (const changes of [
+    { parentId: b.id },
+    { dependencies: [b.id] },
+    { dependencies: [a.id] },
+    { due: "2026-01-01", start: "2026-01-02" },
+    { title: " " },
+    { creator: "Other" },
+  ]) {
+    assert.equal(
+      (await call("tasks/1", { revision: 1, ...changes }, "PATCH")).status,
+      400,
+    );
+  }
+  assert.equal(
+    (await call("tasks", { projectId: 2, title: "Leak", parentId: 1 })).status,
+    400,
+  );
+  assert.equal(
+    (await call("tasks/1", { revision: 1, stage: "Done" }, "PATCH")).status,
+    200,
+  );
+  assert.equal(
+    (await call("tasks/1", { revision: 1, stage: "Review" }, "PATCH")).status,
+    409,
+  );
+  const data = await (await call("workspace")).json();
+  assert.equal(data.tasks.length, 2);
+  assert.equal(data.tasks[0].stage, "Done");
+  assert.equal(data.activity.length, 5);
+});
+test("comments and downloads belong to an existing task", async (t) => {
+  const { request, stop, cookie } = await start(":memory:");
+  t.after(stop);
+  await request("projects", { name: "Plan" });
+  await request("tasks", { projectId: 1, title: "Spec" });
+  assert.equal((await request("tasks/1/comments", { body: "  " })).status, 400);
+  assert.equal(
+    (await request("tasks/1/comments", { body: "Looks good" })).status,
+    201,
+  );
+  const data = await (await request("workspace")).json();
+  assert.equal(data.comments[0].body, "Looks good");
+  const upload = await fetch(
+    new URL("tasks/1/files?name=test.txt", (await request("workspace")).url),
+    {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream", cookie },
+      body: "test",
+    },
+  );
+  assert.equal(upload.status, 201);
+  const download = await request("files/1");
+  assert.match(
+    download.headers.get("content-disposition") ?? "",
+    /^attachment/,
+  );
+  assert.equal(await download.text(), "test");
+});
+test("renaming a project preserves the goal unless explicitly cleared", async (t) => {
+  const { request, stop, cookie } = await start(":memory:");
+  t.after(stop);
+  await request("projects", { name: "Initial", goal: "Send invitations" });
+  const saved = await request(
+    "projects/1",
+    { name: "Preview", revision: 1 },
+    "PATCH",
+  );
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).goal, "Send invitations");
+  const cleared = await request(
+    "projects/1",
+    { revision: 2, goal: "" },
+    "PATCH",
+  );
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json()).name, "Preview");
+  assert.equal(
+    (await (await request("workspace")).json()).projects[0].goal,
+    "",
+  );
+});
+test("signed-out requests and cross-workspace identifiers cannot return protected records", async (t) => {
+  const api = await start(":memory:");
+  t.after(api.stop);
+  const p = await (await api.request("projects", { name: "Private" })).json();
+  assert.equal((await fetch(api.base + "workspace")).status, 401);
+  const org = await (
+    await api.request("organizations", { name: "Outside", kind: "Standard" })
+  ).json();
+  const other = await fetch(api.base + "tasks", {
+    method: "POST",
+    headers: {
+      cookie: api.cookie,
+      "x-workspace": String(org.id),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ projectId: p.id, title: "Oops" }),
+  });
+  assert.equal(other.status, 404);
+});
+type Api = Awaited<ReturnType<typeof start>>;
+function sessionCookie(response: Response) {
+  return response.headers
+    .getSetCookie()
+    .map((s) => s.split(";")[0])
+    .filter((x) => !x.endsWith("="))
+    .join("; ");
+}
+function client(a: Api, cookie: string, space?: number) {
+  return async (route: string, body?: object, method = body ? "POST" : "GET") =>
+    fetch(a.base + route, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        origin: a.origin,
+        cookie,
+        ...(space ? { "x-workspace": String(space) } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+}
+async function account(a: Api, email: string) {
+  const input = { email, password: "Another-secure-test-234", name: "Jordan" };
+  assert.equal((await a.auth("sign-up/email", input)).status, 200);
+  const url = a.latest();
+  await fetch(url, { redirect: "manual" });
+  const login = await a.auth("sign-in/email", input);
+  assert.equal(login.status, 200);
+  return sessionCookie(login);
+}
+test("verified accounts, single-use invitations, access restrictions and suspension isolate files and history", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const b = await account(a, "second@example.org");
+  const profile = await (await client(a, b)("me")).json();
+  const { id } = await (
+    await a.request("organizations", { name: "Studio", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id),
+    other = client(a, b, id);
+  const project = await (await owner("projects", { name: "Budget" })).json();
+  const task = await (
+    await owner("tasks", { title: "Forecast", projectId: project.id })
+  ).json();
+  const upload = await fetch(
+    a.base + "tasks/" + task.id + "/files?name=data.txt",
+    {
+      method: "POST",
+      headers: {
+        cookie: a.cookie,
+        "x-workspace": String(id),
+        "content-type": "application/octet-stream",
+      },
+      body: "sensitive",
+    },
+  );
+  assert.equal(upload.status, 201);
+  assert.equal((await other("workspace")).status, 403);
+  assert.equal((await client(a, b)("files/1")).status, 404);
+  assert.equal(
+    (
+      await owner("manage", {
+        op: "invite",
+        email: profile.user.email,
+        role: "Administrator",
+      })
+    ).status,
+    200,
+  );
+  const invite = (await (await client(a, b)("me")).json()).invitations[0]
+    .invite;
+  assert.equal((await client(a, b)("join", { id, invite })).status, 200);
+  assert.equal((await client(a, b)("join", { id, invite })).status, 403);
+  assert.equal((await other("files/1")).status, 200);
+  const o = await (await owner("management")).json();
+  const access = { ...o.projects[project.id], restricted: true };
+  assert.equal(
+    (await owner("manage", { op: "project", id: project.id, access })).status,
+    200,
+  );
+  const hidden = await (await other("workspace")).json();
+  for (const key of ["projects", "tasks", "files", "comments", "activity"])
+    assert.deepEqual(hidden[key], []);
+  assert.equal((await other("files/1")).status, 404);
+  assert.equal(
+    (await other("tasks/1", { revision: 1, title: "Changed" }, "PATCH")).status,
+    404,
+  );
+  assert.equal(
+    (
+      await other("manage", {
+        op: "project",
+        id: project.id,
+        access: { ...access, restricted: false },
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await owner("manage", {
+        op: "membership",
+        id: profile.user.id,
+        state: "Suspended",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await other("workspace")).status, 403);
+  assert.equal((await client(a, b)("workspace")).status, 200);
+  assert.ok(
+    (await (await owner("audit")).json()).some(
+      (x: { event: string }) => x.event === "membership",
+    ),
+  );
+});
+test("company enrollment requires TOTP, then signed-out recovery code login restores access", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const input = { kind: "Company", name: "Umbrella" };
+  const session = client(a, a.cookie);
+  assert.equal((await session("organizations", input)).status, 403);
+  const enroll = await session("auth/two-factor/enable", {
+    password: a.credentials.password,
+  });
+  assert.equal(enroll.status, 200);
+  const { totpURI, backupCodes } = await enroll.json();
+  const otp = URI.parse(totpURI);
+  assert.ok(otp instanceof TOTP);
+  const verified = await session("auth/two-factor/verify-totp", {
+    code: otp.generate(),
+  });
+  assert.equal(verified.status, 200);
+  const signed = client(a, sessionCookie(verified) || a.cookie);
+  assert.equal((await signed("me")).status, 200);
+  assert.equal((await signed("organizations", input)).status, 200);
+  const { user } = await (await signed("me")).json();
+  await signed("auth/sign-out", {});
+  const usernameLogin = await a.auth("sign-in/username", {
+    username: user.username,
+    password: a.credentials.password,
+  });
+  assert.equal((await usernameLogin.json()).twoFactorRedirect, true);
+  assert.equal(
+    (await client(a, sessionCookie(usernameLogin))("me")).status,
+    401,
+  );
+  const first = await a.auth("sign-in/email", a.credentials);
+  assert.equal((await first.json()).twoFactorRedirect, true);
+  const challenge = client(a, sessionCookie(first));
+  assert.equal((await challenge("me")).status, 401);
+  const recovered = await challenge("auth/two-factor/verify-backup-code", {
+    code: backupCodes[0],
+  });
+  assert.equal(recovered.status, 200);
+  const restored = client(a, sessionCookie(recovered));
+  assert.equal((await restored("me")).status, 200);
+});
+test("role inheritance uses scoped deny precedence, including mandatory section restrictions", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const b = await account(a, "engineer@example.org");
+  const m = (await (await client(a, b)("me")).json()).user;
+  const { id } = await (
+    await a.request("organizations", {
+      name: "Engineering",
+      kind: "Standard",
+      discoverable: true,
+      confirm: true,
+    })
+  ).json();
+  const owner = client(a, a.cookie, id),
+    other = client(a, b, id);
+  assert.equal((await client(a, b)("join", { id, request: true })).status, 200);
+  async function manage(data: object) {
+    assert.equal((await owner("manage", data)).status, 200);
+  }
+  await manage({ op: "approve", id: m.id });
+  const p = await (await owner("projects", { name: "Release" })).json();
+  const create = () => other("tasks", { title: "Ship", projectId: p.id });
+  assert.equal((await create()).status, 201);
+  await manage({
+    op: "role",
+    role: {
+      name: "Planner",
+      rules: { createTasks: "Allow", editProjects: "Deny" },
+    },
+  });
+  const assignment = {
+    subject: m.id,
+    role: "Planner",
+    target: String(p.id),
+    level: "Project",
+  };
+  await manage({ op: "assign", assignment });
+  await manage({
+    op: "assign",
+    assignment: { ...assignment, role: "Manager" },
+  });
+  const scoped = await (await other("inspect?project=" + p.id)).json();
+  for (const key of ["createProjects", "manageTeams", "invite"]) {
+    assert.equal(
+      scoped.find((x: { action: string }) => x.action === key).allow,
+      false,
+    );
+  }
+  assert.equal((await other("projects", { name: "Outside" })).status, 403);
+  await manage({ op: "assign", assignment: { ...assignment, role: "Viewer" } });
+  assert.equal((await create()).status, 403);
+  const why = await (await other("inspect?project=" + p.id)).json();
+  assert.equal(
+    why.find((x: { action: string }) => x.action === "createTasks").allow,
+    false,
+  );
+  await manage({
+    op: "section",
+    section: { name: "Secret", restricted: true, grants: [] },
+  });
+  const o = await (await owner("management")).json();
+  await manage({
+    op: "project",
+    id: p.id,
+    access: { ...o.projects[p.id], section: o.sections[0].id, grants: [m.id] },
+  });
+  assert.equal((await create()).status, 404);
+});
+test("local import is explicit, one-time, and preserves legacy tasks and attachments", async (t) => {
+  const { default: Database } = await import("better-sqlite3");
+  const dir = mkdtempSync(join(tmpdir(), "relay-import-"));
+  const file = join(dir, "original");
+  const legacy = new Database(file);
+  legacy.exec(`
+ CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT,goal TEXT,key TEXT UNIQUE,revision INTEGER DEFAULT 1);
+ CREATE TABLE tasks(id INTEGER PRIMARY KEY,projectId INTEGER,fields TEXT,creator TEXT,revision INTEGER DEFAULT 1);
+ CREATE TABLE activity(id INTEGER PRIMARY KEY,projectId INTEGER,taskId INTEGER,message TEXT,time TEXT);
+ CREATE TABLE files(id INTEGER PRIMARY KEY,taskId INTEGER,name TEXT,content BLOB);
+ INSERT INTO projects VALUES(1,'Original','Goal','ORI',1);
+ INSERT INTO activity VALUES(1,1,1,'created ORI-1','2025-01-01');
+ INSERT INTO files VALUES(1,1,'a.txt',x'4142');`);
+  const { defaults } = await import("../src/model");
+  legacy
+    .prepare("INSERT INTO tasks VALUES(1,1,?,'You',3)")
+    .run(JSON.stringify({ ...defaults, title: "Original task" }));
+  legacy.close();
+  const a = await start(file);
+  t.after(() => {
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  assert.equal((await a.request("files/1")).status, 404);
+  assert.equal((await a.request("claim", { code: "invalid" })).status, 403);
+  assert.equal((await a.request("claim", { code: "test-claim" })).status, 200);
+  assert.equal((await a.request("claim", { code: "test-claim" })).status, 409);
+  const state = await (await a.request("workspace")).json();
+  assert.equal(state.tasks[0].revision, 3);
+  assert.equal(state.activity[0].actor, "You");
+  assert.equal(await (await a.request("files/1")).text(), "AB");
+});
+test("team access follows membership and primary transfer requires an active owner", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const b = await account(a, "a2@example.org");
+  const m = (await (await client(a, b)("me")).json()).user;
+  const { id } = await (
+    await a.request("organizations", { name: "Team project", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id),
+    peer = client(a, b, id);
+  async function manage(input: object, code = 200) {
+    const res = await owner("manage", input);
+    assert.equal(res.status, code);
+  }
+  await manage({ op: "invite", email: m.email, role: "Member" });
+  const invite = (await (await client(a, b)("me")).json()).invitations[0]
+    .invite;
+  await client(a, b)("join", { id, invite });
+  await manage({ op: "transfer", id: m.id }, 403);
+  const p = await (
+    await owner("projects", { name: "P", visibility: "Team" })
+  ).json();
+  await manage({
+    op: "team",
+    team: {
+      name: "Design",
+      users: [m.id],
+      managers: [],
+      department: "",
+      description: "",
+    },
+  });
+  const o = await (await owner("management")).json();
+  await manage({
+    op: "project",
+    id: p.id,
+    access: { ...o.projects[p.id], teams: [o.teams[0].id] },
+  });
+  assert.equal((await (await peer("workspace")).json()).projects.length, 1);
+  await manage({ op: "membership", id: m.id, state: "Suspended" });
+  await manage({
+    op: "team",
+    team: { ...o.teams[0], description: "New description", users: [] },
+  });
+  await manage({ op: "membership", id: m.id, state: "Active" });
+  assert.equal(
+    (await (await peer("workspace")).json()).projects.length,
+    1,
+    "Suspension must preserve team access across edits",
+  );
+  await manage({ op: "team", team: { ...o.teams[0], users: [] } });
+  assert.equal((await (await peer("workspace")).json()).projects.length, 0);
+  await manage({
+    op: "project",
+    id: p.id,
+    access: {
+      ...o.projects[p.id],
+      visibility: "Organization",
+      teams: [o.teams[0].id],
+    },
+  });
+  await manage({
+    op: "assign",
+    assignment: {
+      role: "Viewer",
+      level: "Team",
+      target: o.teams[0].id,
+      subject: m.id,
+    },
+  });
+  assert.equal(
+    (await peer("tasks", { projectId: p.id, title: "Scope test" })).status,
+    403,
+  );
+  await manage({ op: "membership", id: m.id, role: "Owner" });
+  assert.equal(
+    (await peer("manage", { op: "membership", id: m.id, state: "Removed" }))
+      .status,
+    403,
+  );
+  await manage({ op: "transfer", id: m.id });
+  await manage({ op: "delete", confirm: "Team project" }, 403);
+  assert.equal(
+    (await peer("manage", { op: "delete", confirm: "Team project" })).status,
+    200,
+  );
+  assert.equal((await owner("workspace")).status, 404);
+});
+test("password reset invalidates existing sessions and accepts only the new password", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const r = await a.auth("request-password-reset", {
+    email: a.credentials.email,
+    redirectTo: a.origin + "/",
+  });
+  assert.equal(r.status, 200);
+  const redirect = await fetch(a.latest(), { redirect: "manual" });
+  const token = new URL(redirect.headers.get("location")!).searchParams.get(
+    "token",
+  );
+  assert.ok(token);
+  const next = "New-test-password-2026";
+  assert.equal(
+    (await a.auth("reset-password", { token, newPassword: next })).status,
+    200,
+  );
+  assert.equal((await a.request("me")).status, 401);
+  assert.equal((await a.auth("sign-in/email", a.credentials)).status, 401);
+  assert.equal(
+    (
+      await a.auth("sign-in/email", {
+        email: a.credentials.email,
+        password: next,
+      })
+    ).status,
+    200,
+  );
+});
+test("a failed notification cannot turn a committed password reset into a failure", async (t) => {
+  const a = await start(":memory:", true);
+  t.after(a.stop);
+  await a.auth("request-password-reset", {
+    email: a.credentials.email,
+    redirectTo: a.origin + "/",
+  });
+  const redirect = await fetch(a.latest(), { redirect: "manual" });
+  const token = new URL(redirect.headers.get("location")!).searchParams.get(
+    "token",
+  );
+  const next = "Another-reset-test-49";
+  assert.equal(
+    (await a.auth("reset-password", { token, newPassword: next })).status,
+    200,
+  );
+  const login = await a.auth("sign-in/email", {
+    email: a.credentials.email,
+    password: next,
+  });
+  assert.equal(login.status, 200);
+  const state = await (await client(a, sessionCookie(login))("me")).json();
+  assert.ok(
+    state.security.some(
+      (r: { event: string }) => r.event === "Security notification failed",
+    ),
+  );
+});
+test("removing a member while uploading rejects the pending commit and invitation replay", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const b = await account(a, "upload@example.org"),
+    person = client(a, b);
+  const m = (await (await person("me")).json()).user;
+  const { id } = await (
+    await a.request("organizations", { name: "Collab", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const p = await (await owner("projects", { name: "Shared" })).json();
+  await owner("manage", { op: "invite", email: m.email, role: "Member" });
+  const invite = (await (await person("me")).json()).invitations[0].invite;
+  await person("join", { id, invite });
+  const task = await (
+    await owner("tasks", { title: "Review", owner: m.email, projectId: p.id })
+  ).json();
+  const { request } = await import("node:http");
+  const upload = request(
+    a.base + "tasks/" + task.id + "/files?name=example.txt",
+    {
+      method: "POST",
+      headers: {
+        cookie: b,
+        "x-workspace": String(id),
+        "content-type": "application/octet-stream",
+      },
+    },
+  );
+  const response = once(upload, "response");
+  upload.write("start");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    (await owner("manage", { op: "membership", id: m.id, state: "Removed" }))
+      .status,
+    200,
+  );
+  upload.end("end");
+  const [result] = await response;
+  result.resume();
+  assert.equal(result.statusCode, 403);
+  assert.equal((await person("join", { id, invite })).status, 403);
+  const state = await (await owner("workspace")).json();
+  assert.equal(state.files.length, 0);
+  assert.equal(state.tasks[0].owner, "");
+});
+test("administrators can suspend and restore custom roles without replacing them", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Roles", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  await owner("manage", {
+    op: "role",
+    role: { name: "Reader", rules: { view: "Allow" } },
+  });
+  async function add(email: string, role: string) {
+    const cookie = await account(a, email);
+    const who = client(a, cookie);
+    await owner("manage", { op: "invite", email, role });
+    const info = await (await who("me")).json();
+    assert.equal(
+      (await who("join", { id, invite: info.invitations[0].invite })).status,
+      200,
+    );
+    return { id: info.user.id, call: client(a, cookie, id) };
+  }
+  const admin = await add("admin@example.org", "Administrator");
+  const reader = await add("reader@example.net", "Reader");
+  for (const state of ["Suspended", "Active"]) {
+    assert.equal(
+      (
+        await admin.call("manage", {
+          op: "membership",
+          id: reader.id,
+          state,
+          role: "Reader",
+        })
+      ).status,
+      200,
+    );
+  }
+  const info = await (await reader.call("management")).json();
+  assert.equal(info.me.role, "Reader");
+  const o = await (await owner("management")).json();
+  assert.equal(
+    (
+      await owner("manage", {
+        op: "settings",
+        settings: { ...o.settings, domains: ["example.org"] },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await owner("manage", { op: "membership", id: reader.id, role: "Owner" }))
+      .status,
+    403,
+  );
+});
+test("usernames are unique across accounts, editable, and preserve verification", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { user } = await (await a.request("me")).json();
+  assert.match(user.username, /^user_[a-f0-9]{12}$/);
+  const signup = {
+    name: "Another",
+    email: "another@example.org",
+    username: "Hello_2",
+    password: a.credentials.password,
+  };
+  for (const username of ["ab", "2foo", "foo.bar", "a".repeat(25)])
+    assert.equal((await a.request("username", { username })).status, 400);
+  const created = await a.auth("sign-up/email", signup);
+  assert.equal(created.status, 200);
+  assert.equal((await created.json()).user.username, "hello_2");
+  const login = { username: "HELLO_2", password: signup.password };
+  assert.equal((await a.auth("sign-in/username", login)).status, 403);
+  await fetch(a.latest(), { redirect: "manual" });
+  assert.equal((await a.auth("sign-in/username", login)).status, 200);
+  assert.equal(
+    (
+      await a.auth("sign-up/email", {
+        ...signup,
+        email: "third@example.org",
+        username: "hello_2",
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (await a.request("username", { username: "hEllo_2" })).status,
+    409,
+  );
+  assert.equal(
+    (await a.request("username", { username: "bad input" })).status,
+    400,
+  );
+  assert.equal(
+    (await a.request("username", { username: "Mine", id: "someone" })).status,
+    400,
+  );
+  assert.equal((await a.request("username", { username: "Mine" })).status, 200);
+  assert.equal((await (await a.request("me")).json()).user.username, "mine");
+  const m = await (await a.request("management")).json();
+  assert.equal(m.me.username, "mine");
+  assert.equal(m.members[0].username, "mine");
+  assert.equal(
+    (await a.auth("sign-in/username", { ...login, username: user.username }))
+      .status,
+    401,
+  );
+  assert.equal((await a.auth("sign-in/email", a.credentials)).status, 200);
+});
+
+test("legacy users get stable usernames during migration", async (t) => {
+  const { default: Database } = await import("better-sqlite3");
+  const dir = mkdtempSync(join(tmpdir(), "relay-"));
+  const path = join(dir, "legacy.sqlite");
+  t.after(() => rmSync(dir, { recursive: true }));
+  const db = new Database(path);
+  db.exec(
+    "CREATE TABLE user(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,emailVerified INTEGER NOT NULL,image TEXT,createdAt INTEGER NOT NULL,updatedAt INTEGER NOT NULL,twoFactorEnabled INTEGER); INSERT INTO user VALUES('old','You','old@example.org',1,NULL,1,1,0),('old2','You','other@example.org',1,NULL,1,1,0)",
+  );
+  db.close();
+  const read = () => {
+    const db = new Database(path);
+    const names = db
+      .prepare("SELECT username FROM user WHERE id LIKE 'old%' ORDER BY id")
+      .pluck()
+      .all() as string[];
+    db.close();
+    return names;
+  };
+  (await start(path)).stop();
+  const first = read();
+  assert.equal(new Set(first).size, 2);
+  for (const name of first) assert.match(name, /^user_[a-f0-9]{12}$/);
+  (await start(path)).stop();
+  assert.deepEqual(read(), first);
+});
+
+test("personal mail sends only to the configured inbox and reports provider failures", async () => {
+  const settings = {
+    RELAY_INBOX: "Me@example.org",
+    RESEND_API_KEY: "dummy-key",
+  };
+  assert.throws(() => providerConfig({ RELAY_INBOX: settings.RELAY_INBOX }));
+  let attempts = 0;
+  const cfg = providerConfig(settings, async (url, options) => {
+    attempts++;
+    assert.equal(url, "https://api.resend.com/emails");
+    assert.equal(
+      new Headers(options?.headers).get("authorization"),
+      "Bearer dummy-key",
+    );
+    assert.equal(options?.redirect, "error");
+    const body = JSON.parse(String(options?.body));
+    assert.deepEqual(body.to, ["me@example.org"]);
+    assert.match(body.text, /verify-email/);
+    return Response.json({ id: "success" });
+  });
+  const msg = {
+    email: "me@example.org",
+    subject: "Verify",
+    url: "http://127.0.0.1:4321/api/auth/verify-email",
+  };
+  await assert.rejects(
+    cfg.deliver!({ ...msg, email: "another@example.org" }),
+    /configured Resend inbox/,
+  );
+  await cfg.deliver!(msg);
+  assert.equal(attempts, 1);
+  const fail = providerConfig(
+    settings,
+    async () => new Response("sensitive text", { status: 403 }),
+  );
+  await assert.rejects(fail.deliver!(msg), /could not send email/);
+});
+
+test("provider setup exposes only capabilities and uses registered OAuth callbacks", async (t) => {
+  const { providers, inbox } = providerConfig({
+    GOOGLE_CLIENT_ID: "google-id",
+    GOOGLE_CLIENT_SECRET: "google-secret",
+    GITHUB_CLIENT_ID: "github-id",
+    GITHUB_CLIENT_SECRET: "github-secret",
+    RELAY_INBOX: "one@example.org",
+    RESEND_API_KEY: "dummy",
+  });
+  const a = await start(":memory:", false, { providers, inbox });
+  t.after(a.stop);
+  assert.deepEqual(await (await a.request("setup")).json(), {
+    local: false,
+    personalMail: true,
+    providers: ["google", "github"],
+  });
+  assert.equal(
+    (
+      await a.auth("sign-up/email", {
+        ...a.credentials,
+        name: "Test",
+        email: "other@example.org",
+      })
+    ).status,
+    400,
+  );
+  for (const provider of ["google", "github"]) {
+    const response = await a.auth("sign-in/social", {
+      provider,
+      callbackURL: a.origin + "/",
+      disableRedirect: true,
+    });
+    assert.equal(response.status, 200);
+    const target = new URL((await response.json()).url);
+    assert.equal(
+      target.hostname,
+      provider === "google" ? "accounts.google.com" : "github.com",
+    );
+    assert.equal(
+      target.searchParams.get("redirect_uri"),
+      a.base + "auth/callback/" + provider,
+    );
+    assert.equal(target.searchParams.get("client_id"), provider + "-id");
+    assert.ok(!target.href.includes("-secret"));
+  }
+});
+
+// Exercise Better Auth's real Google verification and callback code with a local issuer fixture.
+async function googleFixture(t: TestContext) {
+  const clientId = "relay-test.apps.googleusercontent.com";
+  const a = await start(":memory:", false, {
+    providers: { google: { clientId, clientSecret: "test-only-secret" } },
+  });
+  t.after(a.stop);
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+  });
+  const key = {
+    ...publicKey.export({ format: "jwk" }),
+    kid: "fixture",
+    alg: "RS256",
+    use: "sig",
+  };
+  const encode = (data: object) =>
+    Buffer.from(JSON.stringify(data)).toString("base64url");
+  function issue(claims: object) {
+    const now = Math.floor(Date.now() / 1000);
+    const payload = {
+      iss: "https://accounts.google.com",
+      aud: clientId,
+      iat: now,
+      exp: now + 300,
+      sub: "123456",
+      name: "Taylor",
+      email: "taylor@example.org",
+      email_verified: true,
+      ...claims,
+    };
+    const data = encode({ alg: "RS256", kid: key.kid }) + "." + encode(payload);
+    return (
+      data +
+      "." +
+      sign("sha256", Buffer.from(data), privateKey).toString("base64url")
+    );
+  }
+  let redirectToken = "";
+  const realFetch = globalThis.fetch;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.href === "https://www.googleapis.com/oauth2/v3/certs")
+        return Response.json({ keys: [key] });
+      if (url.href === "https://oauth2.googleapis.com/token")
+        return Response.json({
+          id_token: redirectToken,
+          access_token: "fixture",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      assert.equal(url.origin, a.origin, "Unexpected external request");
+      return realFetch(input, init);
+    },
+  );
+  async function prompt(claims: object = {}) {
+    const response = await a.auth("google/prompt", {});
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.clientId, clientId);
+    assert.equal(data.clientSecret, undefined);
+    assert.ok(data.nonce);
+    const cookie = sessionCookie(response);
+    const body = {
+      provider: "google",
+      idToken: {
+        nonce: data.nonce,
+        token: issue({ nonce: data.nonce, ...claims }),
+      },
+    };
+    return {
+      body,
+      cookie,
+      login: () => client(a, cookie)("auth/sign-in/social", body),
+    };
+  }
+  async function redirect(claims: object, link = false) {
+    redirectToken = issue(claims);
+    const start = await client(a, link ? a.cookie : "")(
+      link ? "auth/link-social" : "auth/sign-in/social",
+      {
+        provider: "google",
+        callbackURL: a.origin + "/",
+        disableRedirect: true,
+      },
+    );
+    assert.equal(start.status, 200);
+    const target = new URL((await start.json()).url);
+    const callback = new URL(target.searchParams.get("redirect_uri")!);
+    callback.searchParams.set("state", target.searchParams.get("state")!);
+    callback.searchParams.set("code", "test-code");
+    return fetch(callback, {
+      headers: {
+        cookie: [link ? a.cookie : "", sessionCookie(start)]
+          .filter(Boolean)
+          .join("; "),
+      },
+      redirect: "manual",
+    });
+  }
+  return { a, prompt, redirect };
+}
+
+test("first Google One Tap creates a personal account and returning Google sign-ins use the same ID", async (t) => {
+  const { a, prompt, redirect } = await googleFixture(t);
+  const first = await (await prompt()).login();
+  assert.equal(first.status, 200);
+  const me = await (await client(a, sessionCookie(first))("me")).json();
+  assert.equal(me.user.email, "taylor@example.org");
+  assert.match(me.user.username, /^user_/);
+  assert.ok(me.personal);
+  const returning = await (await prompt()).login();
+  assert.equal(returning.status, 200);
+  assert.equal((await returning.json()).user.id, me.user.id);
+  const fallback = await redirect({});
+  assert.equal(fallback.headers.get("location"), a.origin + "/");
+  assert.equal(
+    (await (await client(a, sessionCookie(fallback))("me")).json()).personal,
+    me.personal,
+  );
+});
+
+test("matching emails require verified explicit linking, then Google One Tap reuses the original account", async (t) => {
+  const { a, prompt, redirect } = await googleFixture(t);
+  const existing = { email: a.credentials.email };
+  const first = await (await prompt(existing)).login();
+  assert.equal(first.status, 401);
+  assert.equal((await first.json()).message, "account not linked");
+  const blocked = await redirect(existing);
+  assert.equal(
+    blocked.headers.get("location"),
+    a.origin + "/?error=account_not_linked",
+  );
+  assert.equal(
+    (await a.auth("link-social", { provider: "google" })).status,
+    401,
+  );
+  const accounts = async () =>
+    (await (await a.request("auth/list-accounts")).json()).map(
+      (x: { providerId: string }) => x.providerId,
+    );
+  assert.deepEqual(await accounts(), ["credential"]);
+  const linked = await redirect(existing, true);
+  assert.equal(linked.headers.get("location"), a.origin + "/");
+  assert.deepEqual((await accounts()).sort(), ["credential", "google"]);
+  const result = await (await prompt(existing)).login();
+  assert.equal(result.status, 200);
+  assert.equal(
+    (await result.json()).user.id,
+    (await (await a.request("me")).json()).user.id,
+  );
+  assert.equal((await a.auth("sign-in/email", a.credentials)).status, 200);
+});
+
+test("Google button provisions a new user, explicit sign-out pauses One Tap but permits button sign-in", async (t) => {
+  const { a, redirect, prompt } = await googleFixture(t);
+  const login = await redirect({});
+  assert.equal(login.headers.get("location"), a.origin + "/");
+  const signed = client(a, sessionCookie(login));
+  const original = await (await signed("me")).json();
+  assert.equal(original.user.email, "taylor@example.org");
+  assert.deepEqual(await (await signed("auth/google/prompt", {})).json(), {
+    enabled: false,
+  });
+  const pending = await prompt();
+  const out = await signed("auth/sign-out", {});
+  const paused = client(a, sessionCookie(out));
+  assert.match(sessionCookie(out), /signed_out=1/);
+  assert.deepEqual(await (await paused("auth/google/prompt", {})).json(), {
+    enabled: false,
+  });
+  assert.equal(
+    (
+      await client(a, pending.cookie + "; " + sessionCookie(out))(
+        "auth/sign-in/social",
+        pending.body,
+      )
+    ).status,
+    401,
+  );
+  assert.equal((await signed("me")).status, 401);
+  const manual = await paused("auth/sign-in/social", { provider: "google" });
+  assert.equal(manual.status, 200);
+  assert.equal(
+    new URL((await manual.json()).url).hostname,
+    "accounts.google.com",
+  );
+});
+
+test("a successfully used Google credential cannot be replayed", async (t) => {
+  const { prompt } = await googleFixture(t);
+  const attempt = await prompt();
+  assert.equal((await attempt.login()).status, 200);
+  assert.equal((await attempt.login()).status, 401);
+});
+test("One Tap rejects a missing browser challenge and a mismatched token nonce", async (t) => {
+  const { a, prompt } = await googleFixture(t);
+  const p = await prompt({ nonce: "another-browser" });
+  assert.equal((await a.auth("sign-in/social", p.body)).status, 401);
+  assert.equal((await p.login()).status, 401);
+});
+test("Google tokens must have a matching audience and a verified email", async (t) => {
+  const { prompt } = await googleFixture(t);
+  assert.equal(
+    (await (await prompt({ aud: "another-client" })).login()).status,
+    401,
+  );
+  assert.equal(
+    (await (await prompt({ email_verified: false })).login()).status,
+    403,
+  );
+});
+test("Google sign-in preserves Relay two-factor protection on a linked account", async (t) => {
+  const { a, redirect, prompt } = await googleFixture(t);
+  const existing = { email: a.credentials.email };
+  const linked = await redirect(existing, true);
+  assert.equal(linked.headers.get("location"), a.origin + "/");
+  const session = client(a, a.cookie);
+  const enroll = await session("auth/two-factor/enable", {
+    password: a.credentials.password,
+  });
+  const { totpURI, backupCodes } = await enroll.json();
+  const otp = URI.parse(totpURI);
+  assert.ok(otp instanceof TOTP);
+  const verified = await session("auth/two-factor/verify-totp", {
+    code: otp.generate(),
+  });
+  assert.equal(verified.status, 200);
+  const login = await (await prompt(existing)).login();
+  assert.equal(login.status, 200);
+  const pending = client(a, sessionCookie(login));
+  assert.equal((await pending("me")).status, 428);
+  assert.equal(
+    (await pending("auth/link-social", { provider: "google" })).status,
+    403,
+  );
+  const proof = await pending("auth/two-factor/verify-backup-code", {
+    code: backupCodes[0],
+  });
+  assert.equal(proof.status, 200);
+  assert.equal(
+    (await client(a, sessionCookie(proof) || sessionCookie(login))("me"))
+      .status,
+    200,
+  );
+});

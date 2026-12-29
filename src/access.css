@@ -1,0 +1,238 @@
+.login {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: linear-gradient(135deg, #eeedff, #fafbff 52%, #e9f4ff);
+}
+.loginBox {
+  width: min(410px, 100%);
+  background: white;
+  border: 1px solid #e0e2ef;
+  padding: 34px;
+  border-radius: 21px;
+  box-shadow: 0 12px 50px #35316910;
+}
+.wordmark {
+  display: flex;
+  align-items: center;
+  font-size: 20px;
+  letter-spacing: -0.6px;
+  gap: 9px;
+  font-weight: 720;
+  margin-bottom: 30px;
+}
+.wordmark svg {
+  background: #604ce2;
+  color: white;
+  padding: 6px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+}
+.loginBox p {
+  margin: 8px 0 24px;
+}
+.usernameHelp {
+  font-size: 12px;
+  font-weight: 400;
+  color: #585e74;
+  line-height: 1.4;
+}
+.profile small {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.loginBox .stack {
+  padding: 0;
+  margin-bottom: 18px;
+}
+.loginBox .stack input,
+.loginBox button.primary,
+.loginBox .outline {
+  min-height: 43px;
+}
+.loginBox .outline {
+  width: 100%;
+  margin: 12px 0;
+}
+.loginBox .between {
+  margin-top: 24px;
+}
+.loginBox small {
+  display: block;
+  margin-top: 25px;
+}
+.workspaceButton {
+  margin: 5px 0 12px;
+  padding: 9px 10px;
+  width: 100%;
+  font-size: 13px;
+  gap: 9px;
+  color: #353649;
+  border: 1px solid #e1e3ed;
+  background: white;
+  border-radius: 8px;
+}
+.workspaceButton span,
+.profile span:last-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.workspaceButton svg:last-child {
+  margin-left: auto;
+}
+.profile:hover,
+.workspaceButton:hover {
+  background: #edecfa;
+}
+.notice {
+  display: block;
+  border-radius: 8px;
+  padding: 13px;
+  background: #f1eeff;
+  color: #5443ae;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.notice.import {
+  margin: 20px 0;
+}
+.orgLayout {
+  display: grid;
+  grid-template-columns: 175px minmax(0, 1fr);
+  height: min(700px, 80dvh);
+  min-height: 0;
+}
+.orgNav {
+  background: #f8f9fc;
+  padding: 14px;
+  overflow: auto;
+  border-right: 1px solid var(--line);
+}
+.orgNav button {
+  width: 100%;
+  font-size: 13.5px;
+  border-radius: 8px;
+  padding: 11px;
+  margin: 1px 0;
+  color: #434964;
+}
+.orgNav button.chosen,
+.orgNav button:hover {
+  background: #ebe9ff;
+  color: #5440d4;
+}
+.orgBody,
+dialog .adminStack {
+  overflow: auto;
+  min-width: 0;
+  scrollbar-gutter: stable;
+}
+.orgBody > [role="alert"],
+.adminStack > [role="alert"] {
+  position: sticky;
+  top: 0;
+  padding: 13px;
+  background: #ffedf0;
+  z-index: 2;
+  margin-right: 0;
+  flex: none;
+}
+.orgBody .adminStack {
+  overflow: visible;
+}
+.adminStack section + section,
+.adminStack form + section {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+.adminStack section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.adminStack section h3,
+.adminStack h4 {
+  margin: 0;
+}
+.adminStack summary {
+  cursor: pointer;
+  color: #5042ba;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.adminStack form:not(.pair) {
+  display: grid;
+  gap: 13px;
+}
+.adminStack details form {
+  padding-top: 12px;
+}
+.adminStack .between select {
+  width: auto;
+}
+.adminStack .between {
+  overflow-wrap: anywhere;
+  gap: 14px;
+}
+.adminStack .between small {
+  flex-shrink: 0;
+  max-width: 63%;
+}
+.adminStack .tick:not(.outline) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 470;
+}
+.tick input {
+  accent-color: #604ce2;
+}
+.checks {
+  display: grid;
+  gap: 7px;
+  max-height: 175px;
+  overflow: auto;
+}
+.adminStack pre {
+  margin: 0;
+  background: #f5f6fc;
+  padding: 12px;
+  border-radius: 7px;
+  white-space: pre-wrap;
+}
+.adminStack details[open] p {
+  margin: 9px 0;
+  font-size: 13px;
+}
+.adminStack .text {
+  flex: none;
+}
+@media (max-width: 700px) {
+  .orgLayout {
+    display: flex;
+    flex-direction: column;
+  }
+  .orgNav {
+    display: flex;
+    flex: none;
+    overflow-x: auto;
+    padding: 5px;
+  }
+  .adminStack .between {
+    flex-wrap: wrap;
+  }
+  .loginBox {
+    padding: 22px;
+  }
+  .orgBody .adminStack {
+    padding: 15px;
+  }
+  .login {
+    padding: 12px;
+  }
+}
