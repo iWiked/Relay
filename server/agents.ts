@@ -1,5 +1,8 @@
+import { cloudProvider, type OpenAIConfig } from "./openai";
 import { randomUUID } from "node:crypto";
-import type { Express } from "express";
+import { modelInput, localName, type ModelProvider, type Draft } from "./ai";
+import type { AISettings } from "../src/agents";
+import type { Express, Request } from "express";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import {
@@ -35,6 +38,7 @@ import { propose, validateGraph } from "./planner";
 const id = z.number().int().positive();
 const identifier = z.string().min(1).max(64);
 const hour = 3600000;
+const manual = { agentId: identifier, taskId: id, revision: id, version: id };
 const edit = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("agent"),
@@ -50,16 +54,30 @@ const edit = z.discriminatedUnion("op", [
     limit: level,
     supervisor: z.string().trim().max(64),
   }),
+  z.strictObject({ op: z.literal("run"), ...manual }),
+  z.strictObject({ op: z.literal("preview"), ...manual }),
+  z.strictObject({ op: z.literal("openai"), ...manual, ticket: z.uuid() }),
   z.strictObject({
-    op: z.literal("run"),
+    op: z.literal("ai"),
+    model: z.union([z.literal(""), localName]),
+    dailyLimit: z.number().int().min(1).max(50),
+    revision: z.number().int().nonnegative(),
+  }),
+  z.strictObject({ op: z.literal("warmup"), settingsRevision: id }),
+  z.strictObject({
+    op: z.literal("generate"),
     agentId: identifier,
     taskId: id,
     revision: id,
     version: id,
+    settingsRevision: id,
   }),
   z.strictObject({ op: z.literal("decide"), runId: id, approve: z.boolean() }),
 ]);
 type Services = {
+  provider: ModelProvider;
+  cloud?: OpenAIConfig;
+  refresh: (req: Request, space: number) => Promise<Context>;
   project: (pid: number) => Project;
   tasks: (pid: number) => Task[];
   create: (input: unknown, c: Context) => Task;
@@ -121,6 +139,7 @@ export function agentService(
   service: Services,
 ) {
   db.exec(`
+ CREATE TABLE IF NOT EXISTS agent_ai(projectId INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,model TEXT NOT NULL,revision INTEGER NOT NULL,dailyLimit INTEGER NOT NULL,day TEXT NOT NULL DEFAULT '',used INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS agent_workspace(space INTEGER PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, revision INTEGER NOT NULL, ceiling INTEGER NOT NULL, supervisor TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS agent_project(projectId INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,revision INTEGER NOT NULL,ceiling INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS agent_versions(projectId INTEGER REFERENCES projects(id) ON DELETE CASCADE, agentId TEXT, version INTEGER, body TEXT NOT NULL, PRIMARY KEY(projectId,agentId,version));
@@ -130,6 +149,7 @@ export function agentService(
  CREATE INDEX IF NOT EXISTS agent_runs_project ON agent_runs(projectId,agentId,created);
  CREATE INDEX IF NOT EXISTS agent_due ON agent_triggers(nextDue);
  `);
+  const cloud = cloudProvider(db, service.cloud);
   function policy(scope: "workspace" | "project", key: number): Policy {
     const row = db
       .prepare(
@@ -298,7 +318,23 @@ export function agentService(
         .map((p) => [p.id, p.revision]),
     ]);
   }
-  function start(
+  function start(...args: Parameters<typeof prepare>) {
+    return runRules(prepare(...args));
+  }
+  function runRules(prepared: ReturnType<typeof prepare>) {
+    return persist(
+      prepared,
+      propose(
+        prepared.agent,
+        prepared.lib.skills,
+        prepared.t,
+        prepared.project,
+        prepared.peers,
+        prepared.planning,
+      ),
+    );
+  }
+  function prepare(
     event: Activation,
     lib: Library,
     agent: Agent,
@@ -334,17 +370,32 @@ export function agentService(
         "A plan for this revision is already awaiting review.",
         409,
       );
-    const { steps, summary } = propose(
-      agent,
-      lib.skills,
-      t,
+    return {
+      context,
+      events,
       project,
+      t,
       peers,
+      agent,
+      lib,
+      pid,
       planning,
-    );
+      path,
+      event,
+      actor,
+    };
+  }
+  function persist(
+    prepared: ReturnType<typeof prepare>,
+    output: ReturnType<typeof propose> | Draft,
+  ) {
+    const { context, events, t, agent, pid, planning, path, event, actor } =
+      prepared;
+    const { steps, summary } = output;
     if (planning) validateGraph(steps);
     events.push(planning ? "plan.proposed" : "advice.ready");
     const body: SavedProposal = {
+      ...("usage" in output ? { usage: output.usage } : {}),
       agent: agent.name,
       version: agent.version,
       trigger: triggersByEvent[event],
@@ -465,6 +516,178 @@ export function agentService(
   }
 
   const path = "/api/projects/:id/agents";
+  function settings(pid: number): AISettings {
+    const row = db
+      .prepare(
+        "SELECT model,revision,dailyLimit,CASE WHEN day=date('now') THEN used ELSE 0 END AS used FROM agent_ai WHERE projectId=?",
+      )
+      .get(pid) as AISettings | undefined;
+    return row ?? { model: "", revision: 0, dailyLimit: 10, used: 0 };
+  }
+  function requireOwner(c: Context, pid: number) {
+    access(c, pid);
+    if (!isOwner(c.me))
+      throw new Invalid("Only owners can configure local models.", 403);
+  }
+  app.get(path + "/models", async (req, res) => {
+    const pid = id.parse(Number(req.params.id)),
+      c = context(res);
+    requireOwner(c, pid);
+    const models = await service.provider.models();
+    requireOwner(await service.refresh(req, c.id), pid);
+    res.json({ models });
+  });
+  type Generate = Extract<z.infer<typeof edit>, { op: "generate" | "openai" }>;
+  type Manual = Extract<
+    z.infer<typeof edit>,
+    { op: "generate" | "run" | "preview" | "openai" }
+  >;
+  function checkRequest(c: Context, pid: number, input: Manual) {
+    access(c, pid);
+    check(c, "runAgents", pid);
+    const ai = settings(pid);
+    if (
+      input.op === "generate" &&
+      (!ai.model || ai.revision !== input.settingsRevision)
+    )
+      conflict();
+    const lib = library(c.id, pid);
+    const agent = lib.agents.find((a) => a.id === input.agentId);
+    const peers = service.tasks(pid);
+    const task = peers.find((t) => t.id === input.taskId);
+    if (
+      !agent ||
+      !task ||
+      agent.version !== input.version ||
+      task.revision !== input.revision
+    )
+      conflict();
+    const ready = prepare(
+      "run.requested",
+      lib,
+      agent,
+      c.org,
+      task,
+      peers,
+      c.me,
+    );
+    const scope = JSON.stringify([
+      c.id,
+      c.me.id,
+      pid,
+      agent.id,
+      task.id,
+      ready.context,
+    ]);
+    return { ai, ready, scope };
+  }
+  function payload(ready: ReturnType<typeof prepare>) {
+    return modelInput(
+      ready.agent,
+      ready.lib.skills,
+      ready.t,
+      ready.project,
+      ready.planning,
+    );
+  }
+  // Warm-ups and generations share a single slot. Never hold SQLite open while waiting for a model.
+  let generating = false;
+  function checkIdle() {
+    if (generating)
+      throw new Invalid(
+        "A model is busy. Try again after its run finishes.",
+        429,
+      );
+  }
+  async function warmup(c: Context, pid: number, revision: number) {
+    requireOwner(c, pid);
+    check(c, "runAgents", pid);
+    checkIdle();
+    const ai = settings(pid);
+    if (!ai.model || ai.revision !== revision) conflict();
+    generating = true;
+    try {
+      await service.provider.prepare(ai.model);
+      if (settings(pid).revision !== revision) conflict();
+      return { ok: true };
+    } finally {
+      generating = false;
+    }
+  }
+  async function generate(
+    req: Request,
+    c: Context,
+    pid: number,
+    input: Generate,
+  ) {
+    checkIdle();
+    // Reserve once before I/O. The automatic warm-up is part of this attempt.
+    const { ai, ready, reservation } = db.transaction(() => {
+      const request = checkRequest(c, pid, input);
+      if (input.op === "openai") {
+        const reservation = cloud.reserve(c, request.scope, input.ticket);
+        service.audit(c, "Model attempt", cloud.model, "", "Confirmed", pid);
+        return { ...request, reservation };
+      }
+      const { ai } = request;
+      if (ai.used >= ai.dailyLimit)
+        throw new Invalid(
+          "Daily model limit reached. It resets at 00:00 UTC.",
+          429,
+        );
+      db.prepare(
+        "UPDATE agent_ai SET used=?,day=date('now') WHERE projectId=?",
+      ).run(ai.used + 1, pid);
+      service.audit(
+        c,
+        "Model attempt",
+        ai.model,
+        String(ai.used),
+        String(ai.used + 1),
+        pid,
+      );
+      return { ...request, reservation: undefined };
+    })();
+    function checkFresh(fresh: Context) {
+      if (
+        fresh.actor.id !== c.actor.id ||
+        fresh.actor.session !== c.actor.session
+      )
+        conflict();
+      const updated = checkRequest(fresh, pid, input);
+      if (updated.ready.context !== ready.context) conflict();
+      return updated;
+    }
+    generating = true;
+    try {
+      let draft: Draft;
+      if (reservation) {
+        draft = await cloud.generate(payload(ready), reservation);
+      } else {
+        const model = await service.provider.prepare(ai.model);
+        // Loading can take minutes. Verify access and task freshness before disclosing any text.
+        const currentRequest = checkFresh(await service.refresh(req, c.id));
+        draft = await model.generate(payload(currentRequest.ready));
+      }
+      const fresh = await service.refresh(req, c.id);
+      return db.transaction(() => {
+        const updated = checkFresh(fresh);
+        const saved = persist(updated.ready, draft);
+        service.audit(
+          fresh,
+          "Agent run",
+          String(saved.id),
+          ready.agent.name,
+          ready.t.key,
+          pid,
+        );
+        return saved;
+      })();
+    } finally {
+      generating = false;
+    }
+  }
+
   app.get(path, (req, res) => {
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
@@ -492,49 +715,73 @@ export function agentService(
       .all(pid) as [string, string][];
     res.json({
       ...lib,
+      ai: settings(pid),
+      cloud: cloud.budget(c),
       versions: manage ? versions(pid, true) : [],
       runs,
       triggerErrors: Object.fromEntries(errors),
     });
   });
-  app.post(path, (req, res) => {
+  app.post(path, async (req, res) => {
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
-    const result = db.transaction(() => {
-      access(c, pid);
-      const input = edit.parse(req.body);
-      const lib = library(c.id, pid);
-      if (input.op === "run") {
-        check(c, "runAgents", pid);
-        const agent = lib.agents.find((a) => a.id === input.agentId);
-        const peers = service.tasks(pid);
-        const task = peers.find((t) => t.id === input.taskId);
-        if (
-          !agent ||
-          !task ||
-          task.revision !== input.revision ||
-          agent.version !== input.version
-        )
-          conflict();
-        const result = start(
-          "run.requested",
-          lib,
-          agent,
-          c.org,
-          task,
-          peers,
-          c.me,
+    access(c, pid);
+    const input = edit.parse(req.body);
+    if (input.op === "warmup") {
+      res.json(await warmup(c, pid, input.settingsRevision));
+      return;
+    }
+    if (input.op === "preview") {
+      const { scope, ready } = checkRequest(c, pid, input);
+      res.json(cloud.preview(c, scope, payload(ready)));
+      return;
+    }
+    if (input.op === "generate" || input.op === "openai") {
+      res.json(await generate(req, c, pid, input));
+      return;
+    }
+    if (input.op === "ai") {
+      requireOwner(c, pid);
+      if (
+        input.model &&
+        !(await service.provider.models()).includes(input.model)
+      )
+        throw new Invalid("Select an installed local Ollama model.", 409);
+      const fresh = await service.refresh(req, c.id);
+      db.transaction(() => {
+        requireOwner(fresh, pid);
+        const before = settings(pid);
+        if (before.revision !== input.revision) conflict();
+        db.prepare(
+          "INSERT INTO agent_ai(projectId,model,dailyLimit,revision) VALUES(?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET model=excluded.model,dailyLimit=excluded.dailyLimit,revision=excluded.revision",
+        ).run(pid, input.model, input.dailyLimit, input.revision + 1);
+        service.audit(
+          fresh,
+          "AI settings changed",
+          "Ollama",
+          before.model + " / " + before.dailyLimit,
+          input.model + " / " + input.dailyLimit,
+          pid,
         );
+      })();
+      res.json({ ok: true });
+      return;
+    }
+    const result = db.transaction(() => {
+      if (input.op === "run") {
+        const { ready } = checkRequest(c, pid, input);
+        const result = runRules(ready);
         service.audit(
           c,
           "Agent run",
           String(result.id),
-          agent.name,
-          task.key,
+          ready.agent.name,
+          ready.t.key,
           pid,
         );
         return result;
       }
+      const lib = library(c.id, pid);
       if (input.op === "decide")
         return decide(c, pid, lib, input.runId, input.approve);
       check(c, "manageAgents", pid);

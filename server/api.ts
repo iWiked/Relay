@@ -30,11 +30,18 @@ import {
   differences,
   notify,
 } from "./task-data";
+import type { OpenAIConfig } from "./openai";
+import { ollama } from "./ai";
 import { agentService } from "./agents";
 import { actions, inspect } from "../src/access";
 const number = z.coerce.number().int().positive();
 const revision = z.number().int().positive();
-export async function workspace(path: string, config: Config) {
+export async function workspace(
+  path: string,
+  config: Config,
+  modelProvider = ollama(),
+  cloud?: OpenAIConfig,
+) {
   const local = new URL(config.baseURL);
   if (
     !["127.0.0.1", "localhost"].includes(local.hostname) ||
@@ -598,6 +605,9 @@ export async function workspace(path: string, config: Config) {
     check(c, action, pid);
   }
   const agents = agentService(app, db, {
+    provider: modelProvider,
+    cloud,
+    refresh: async (req, space) => spaces.current(await actor(req), space),
     project: getProject,
     tasks: projectTasks,
     create: (input, c) => saveTask(input, undefined, c),

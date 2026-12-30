@@ -22,6 +22,7 @@ import {
   type Agent,
   type Run,
 } from "./agents";
+import { CloudReview, dollars, ModelSettings } from "./ai-settings";
 import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
@@ -83,6 +84,21 @@ function Review({
         <GitBranch />
         {run.route.join(" → ")} · v{run.version} · {run.by}
       </div>
+      <small>
+        {run.usage
+          ? run.usage.provider +
+            " · " +
+            run.usage.model +
+            " · " +
+            (run.usage.inputTokens ?? "—") +
+            " input tokens · " +
+            (run.usage.outputTokens ?? "—") +
+            " output tokens" +
+            (run.usage.costMicros === undefined
+              ? ""
+              : " · " + dollars(run.usage.costMicros, 6) + " estimated")
+          : "Local rules"}
+      </small>
       {run.summary.map((line, i) => (
         <p key={i}>{line}</p>
       ))}
@@ -228,6 +244,14 @@ export function Agents({
       history.current?.scrollIntoView({ block: "start" });
     } else header.current?.scrollIntoView({ block: "nearest" });
   }, [graphId]);
+  const [cloudRequest, review] = useState<{
+    agentId: string;
+    version: number;
+    taskId: number;
+    revision: number;
+  }>();
+  const [settings, configure] = useState(false);
+  const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
   useEffect(() => {
     if (!manage && !canRun) return;
@@ -268,6 +292,8 @@ export function Agents({
         )}
       </div>
     );
+  const { ai, cloud } = panel;
+  const paid = cloud && cloud.limitMicros > 0;
   const agents = panel.agents;
   const agent = agents.find((a) => a.id === agentId) ?? agents[0];
   const chain = lineage(agent, agents);
@@ -303,6 +329,31 @@ export function Agents({
         pick(result.id);
     }
     show(undefined);
+    configure(false);
+  }
+  async function modelRun() {
+    if (!task || locked) return;
+    generate(true);
+    try {
+      const result = await change(path, {
+        op: "generate",
+        agentId: agent.id,
+        version: agent.version,
+        taskId: task.id,
+        revision: task.revision,
+        settingsRevision: ai.revision,
+      });
+      if (
+        result &&
+        typeof result === "object" &&
+        "id" in result &&
+        typeof result.id === "number"
+      )
+        select(result.id);
+      else refresh((n) => n + 1);
+    } finally {
+      generate(false);
+    }
   }
   function selectAgent(a: Agent) {
     pick(a.id);
@@ -314,7 +365,13 @@ export function Agents({
         <h2>
           {graphId === undefined ? "Agent library" : "Communication graph"}
         </h2>
-        <span className="agentLocal">Local rules · No API costs</span>
+        <span className="agentLocal">
+          {paid
+            ? "OpenAI · Confirm each request"
+            : ai.model
+              ? "Ollama configured · Local only"
+              : "Local rules · No API costs"}
+        </span>
         <button
           className="icon"
           aria-label="Refresh agents"
@@ -429,6 +486,20 @@ export function Agents({
                   <Settings2 />
                 </button>
               ))}
+              {org.me.role === "Owner" && (
+                <button
+                  aria-label="AI settings"
+                  disabled={locked}
+                  onClick={() => {
+                    clear();
+                    configure(true);
+                  }}
+                >
+                  <span>AI settings</span>
+                  <b>{paid ? "Enabled" : ai.model ? "Ollama" : "Off"}</b>
+                  <Settings2 />
+                </button>
+              )}
               <small>The lowest limit in the supervisor chain applies.</small>
             </section>
           </div>
@@ -533,6 +604,70 @@ export function Agents({
                           : "Disabled"}
                     </button>
                   </div>
+                  {paid && (
+                    <div className="agentRow">
+                      <button
+                        className="outline"
+                        disabled={
+                          locked ||
+                          !task ||
+                          !cap ||
+                          cloud.usedMicros + cloud.reserveMicros >
+                            cloud.limitMicros
+                        }
+                        onClick={() => {
+                          clear();
+                          if (task)
+                            review({
+                              agentId: agent.id,
+                              version: agent.version,
+                              taskId: task.id,
+                              revision: task.revision,
+                            });
+                        }}
+                      >
+                        Review OpenAI request
+                      </button>
+                      <small>
+                        {dollars(cloud.usedMicros, 6)} of{" "}
+                        {dollars(cloud.limitMicros)} this month ·{" "}
+                        {dollars(cloud.reserveMicros)} required per request
+                      </small>
+                    </div>
+                  )}
+                  {ai.model && (
+                    <div className="agentRow">
+                      <button
+                        className="outline"
+                        disabled={
+                          locked || !task || !cap || ai.used >= ai.dailyLimit
+                        }
+                        onClick={modelRun}
+                      >
+                        <Bot />
+                        {generating ? "Running locally…" : "Run with Ollama"}
+                      </button>
+                      <small>
+                        {ai.model} · {ai.used}/{ai.dailyLimit} attempts today
+                        {ai.used >= ai.dailyLimit
+                          ? " · Resets at midnight UTC"
+                          : ""}
+                      </small>
+                    </div>
+                  )}
+                  {generating && (
+                    <small role="status">
+                      Loading {ai.model} if needed, then drafting. The first run
+                      may take several minutes.
+                    </small>
+                  )}
+                  {ai.model && (
+                    <small>
+                      Ollama reads the task title, description, priority, goal,
+                      skills and instructions. The default button uses local
+                      rules.
+                    </small>
+                  )}
                   <small>
                     {cap === 2
                       ? "Tasks only change after approval. Use - [ ] lines in a task description for parallel implementation steps."
@@ -588,6 +723,40 @@ export function Agents({
             )}
           </div>
         </div>
+      )}
+      {cloudRequest && (
+        <CloudReview
+          {...{ path, space }}
+          input={cloudRequest}
+          busy={locked}
+          close={() => review(undefined)}
+          confirm={async (ticket) => {
+            const result = await change(path, {
+              op: "openai",
+              ...cloudRequest,
+              ticket,
+            });
+            if (
+              result &&
+              typeof result === "object" &&
+              "id" in result &&
+              typeof result.id === "number"
+            )
+              select(result.id);
+            else refresh((n) => n + 1);
+            review(undefined);
+          }}
+        />
+      )}
+      {settings && (
+        <ModelSettings
+          {...{ ai, cloud, path, space, error, save }}
+          busy={locked}
+          close={() => {
+            configure(false);
+            clear();
+          }}
+        />
       )}
       {dialog && (
         <AgentEditor

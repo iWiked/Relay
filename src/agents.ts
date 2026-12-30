@@ -64,7 +64,28 @@ export type Trigger = "Manual" | "Task created" | "Schedule";
 export type Activation = "run.requested" | "schedule.due" | "task.created";
 export type RunEvent =
   Activation | "supervisor.routed" | "plan.proposed" | "advice.ready";
+export type AISettings = {
+  model: string;
+  revision: number;
+  dailyLimit: number;
+  used: number;
+};
+export type CloudBudget = {
+  limitMicros: number;
+  usedMicros: number;
+  reserveMicros: number;
+  model: string;
+};
+export type Preview = { ticket: string; content: string; budget: CloudBudget };
+export type ModelUsage = {
+  provider: "Ollama" | "OpenAI";
+  costMicros?: number;
+  model: string;
+  inputTokens?: number;
+  outputTokens?: number;
+};
 export type Proposal = {
+  usage?: ModelUsage;
   agent: string;
   version: number;
   source: string;
@@ -86,6 +107,8 @@ export type Run = Proposal & {
   decision: null | { by: string; at: number; created: number[] };
 };
 export type AgentPanel = Library & {
+  ai: AISettings;
+  cloud?: CloudBudget;
   runs: Run[];
   versions: Agent[];
   triggerErrors: Record<string, string>;

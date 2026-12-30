@@ -38,6 +38,51 @@ Use the second selector to jump to a node. Click a predecessor or successor in t
 
 The [graph builder](../src/agent-graph.ts) derives the layout from the library and stored runs. [The interactive view](../src/agent-map.tsx) uses the same authorized response as the library. The graph is read-only. Refresh to see changes from other sessions. The displayed route records routing decisions and dependencies. There is no live stream of messages between AI workers.
 
+## Phase 3.3 · Local models
+
+Relay defaults to its built-in planner. The optional [Ollama adapter](../server/ai.ts) connects to `http://127.0.0.1:11434` from the server. It does not install models, accept custom endpoints, follow redirects, call external tools or use cloud credentials. Use a trusted local Ollama installation. For an additional safeguard, disable cloud features in Ollama itself using its [local-only setting](https://docs.ollama.com/faq).
+
+1. Start Ollama with a local text model installed. The adapter expects a local GGUF model with a simple name and tag, completion support and local model metadata. It filters remote models and checks metadata before sending task content.
+2. As workspace owner, open **Agents → AI settings → Find local models**. Pick a model and a daily project allowance of 1–50 attempts. The default allowance is 10. Save the settings. Selecting **Off** disables new model calls without requiring Ollama to be running.
+3. Select an agent and task. **Run with Ollama** requests a draft. The usual **Get suggestions** and **Propose plan** buttons and all automatic triggers still use Relay's local rules.
+4. Inspect the result, model name and token counts where available. Open **Trace run** to see provider information on the agent. Approve or reject a proposed plan using the same permissions and revision checks as a rules-based plan.
+
+### What goes to the model
+
+Relay includes the selected task's title, description and priority, project goal, selected skills, agent instructions and whether planning is allowed. It excludes other tasks, comments, attachments, membership records and account credentials. Free text can still contain sensitive information. Project users with agent access can read the saved output. Review generated text before approval.
+
+The adapter uses [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs) and validates the returned JSON again on the server. A model can supply advice and phase descriptions. Relay computes the dependency edges, chooses the parent and enforces human approval. The server rechecks the session, access, agent, project, settings and task revisions after inference. It discards a stale response without writing a proposal.
+
+### Model warm-up
+
+**Run with Ollama** checks whether the saved model is already loaded with room for at least 8,192 tokens. If needed, Relay sends an [empty chat request](https://docs.ollama.com/faq) to load the model before sending any task content. It rechecks access, settings and task revisions after loading. The entire run uses one attempt.
+
+To load a model ahead of time, save it, reopen **AI settings** and choose **Warm up model**. This owner-only action sends no task text, creates no run and uses no daily attempts. It checks the current runtime on each click. Ollama can unload models while idle. Loading does not guarantee that GPU setup for the first prompt is complete.
+
+Loading has a separate three-minute timeout. The first draft after a cold load, restart or model change has up to three minutes for inference. After a successful draft, the next one on the same warm model has 90 seconds. If inference or validation fails, the next manual attempt gets three minutes again. If the model is evicted, Relay warms it again on demand. There is no background warm-up, cloud fallback or automatic retry.
+
+### Resource limits
+
+Local inference has no API fee. The Ollama project quota counts attempts, including failures, and resets at midnight UTC. Changing or disabling the model preserves the counter. One model request may run at a time per Relay server. Local generation has a maximum of 640 output tokens for advice or 2,048 for planning. A failure leaves the ordinary local-rules buttons available. Automatic retries are off.
+
+## Optional OpenAI
+
+The cloud path is disabled at a **$0 monthly cap**. Relay ignores generic OpenAI environment variables and does not reuse ChatGPT or Codex sign-in. No API key is needed for the built-in planner or Ollama.
+
+To opt in later, supply all three environment variables to the Relay server process and restart it. These are separate from Relay's sign-in provider settings. Keep keys out of source files, screenshots, chat, browser storage and task descriptions.
+
+| Server setting | Purpose |
+| --- | --- |
+| `RELAY_OPENAI_API_KEY` | A dedicated OpenAI API project key, kept on the server. |
+| `RELAY_OPENAI_OWNER_EMAIL` | The verified email whose personal workspace may use the key. Organizations cannot use it. |
+| `RELAY_OPENAI_MONTHLY_CENTS` | Integer US cents per UTC calendar month across this installation. Defaults to `0`. Return it to `0` and restart to disable cloud calls. |
+
+**Review OpenAI request** prepares a local preview. Inspect the task fields, project goal, instructions and skills. Cancel to keep the information local. **Send to OpenAI** uses a one-time, session-bound confirmation valid for two minutes. Any relevant task, policy or agent revision change requires a new preview. There is no automatic cloud fallback or background cloud execution.
+
+Relay uses [GPT-5 mini](https://developers.openai.com/api/docs/models/gpt-5-mini) through the [Responses API](https://developers.openai.com/api/docs/guides/structured-outputs) with structured output, no tools, a 4,096-token output ceiling and `store: false`. Review the provider's [data controls](https://developers.openai.com/api/docs/guides/your-data) before sending private information. The same server-side validation, permissions and human task approval apply to local and cloud drafts.
+
+Relay reserves $0.03 in SQLite before sending. If there is less than $0.03 available, it blocks the call. After a completed response it estimates usage at $0.25 per million input tokens and $2 per million output tokens with no caching discount. A failed or interrupted request without reliable usage retains its reservation. Relay never retries automatically. This is a local estimate using the rates in [the adapter](../server/openai.ts). Provider rates can change, and other clients using the key are outside Relay's budget. Check the API project's own usage for actual billing.
+
 ## Autonomy and access
 
 | Level | Behavior |
@@ -71,14 +116,16 @@ Automatic triggers are off by default. Configure them in **Edit agent → Automa
 
 ## Review and persistence
 
-`GET /api/projects/:id/agents` returns the project library, all pending runs and the latest 30 runs. Use **Refresh agents** for changes made elsewhere. The same endpoint accepts POST operations `policy`, `agent`, `skill`, `run` and `decide`.
+`GET /api/projects/:id/agents` returns the project library, all pending runs and the latest 30 runs. Use **Refresh agents** for changes made elsewhere. POST to the same endpoint with `policy`, `agent` or `skill` to configure agents, `run` for local rules or `decide` for a human decision.
+
+Owners can list installed Ollama models with `GET /api/projects/:id/agents/models`. Use `ai` to save the model and daily limit, `warmup` to load it or `generate` to request a draft. The optional OpenAI path uses `preview` followed by `openai` with the one-time confirmation.
 
 The server stores the proposed steps, actor, route and revisions in SQLite. Approval accepts a run ID and decision only. It rechecks the parent, dependencies, existing children, project, policies and supervisor chain. Reject an outdated proposal and request a new one. A single transaction saves the decision, subtasks, dependency links, activity and audit entry. A failed write rolls the whole approval back. A second approval cannot replay a completed run.
 
-Run history can contain old task titles and generated instructions. It is separate from the annual audit retention policy. Runs persist across restart and are deleted with their parent task or project. The planner uses current task fields, existing dependencies, children and the project goal. It does not read attachment contents, send task data to a model or use cross-project memory.
+Run history can contain old task titles and generated instructions. It is separate from the annual audit retention policy. Runs persist across restart and are deleted with their parent task or project. The planner uses current task fields, existing dependencies, children and the project goal. The default rules do not read attachment contents, send data to a model or use cross-project memory.
 
 ## Verification and boundaries
 
 Run `npm run check` to build and run the API and browser suites. The agent cases cover parallel steps, stale approvals, policy limits, role changes, automatic triggers, restart, rollback, mobile configuration and desktop review.
 
-This milestone uses local deterministic rules. A future model provider would need explicit data-sharing controls, output validation, budgets and failure handling. External tools, independent AI workers and autonomous changes are outside this release.
+The tests use a simulated Ollama transport and a disposable browser fixture. They validate request boundaries, approval, quota behavior, stale responses and the interface without requiring a model download. A live local model needs separate verification. OpenAI tests use simulated HTTP responses, including a zero-cap check, one-time approvals, cost accounting and restart recovery. No paid API calls are made during tests. External tools, independent AI workers and autonomous changes remain outside this release.

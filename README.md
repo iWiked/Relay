@@ -110,7 +110,7 @@ Open an unfinished task and choose **Open in Agents → Propose plan**. Review t
 
 Choose **Agents → Graph** to explore the current supervisor hierarchy, or **Trace run** to follow a saved route from its trigger to the proposed tasks. Select a step to see its prerequisites and open an approved subtask.
 
-The [agent architecture guide](docs/phase-3.md) explains project supervisors, reusable skills, events and dependency graphs. Phase 3.1 runs entirely on local rules. It requires no AI key, sends no task data to a model and starts with automatic triggers off.
+The [agent architecture guide](docs/phase-3.md) explains project supervisors, reusable skills, events and dependency graphs. Local rules are the default, require no key and keep automatic triggers off. For optional local inference, a workspace owner can open **Agents → AI settings → Find local models** with Ollama running. Choose an installed local text model and daily attempt limit, then save. Relay warms the model automatically when needed. Reopen **AI settings** and choose **Warm up model** to load it in advance without using a daily attempt. Only **Run with Ollama** sends the selected task context to the local model. OpenAI is optional for a designated personal workspace and has a **$0 monthly cap** until explicitly configured. See [local model setup](docs/phase-3.md#phase-33--local-models) and [OpenAI configuration](docs/phase-3.md#optional-openai).
 
 ## Verify locally
 

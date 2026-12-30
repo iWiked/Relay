@@ -1,3 +1,4 @@
+import type { ModelProvider } from "./ai";
 import type { workspace } from "./api";
 import type { Stage, Task } from "../src/model";
 
@@ -169,3 +170,33 @@ export function seed(store: Awaited<ReturnType<typeof workspace>>) {
     owner: "Maya Chen",
   });
 }
+
+// The disposable browser fixture must never probe or run host models.
+export const fixtureModel: ModelProvider = {
+  models: async () => ["fixture:local"],
+  async prepare(model) {
+    return {
+      async generate(input) {
+        return {
+          summary: ["Confirm the release checklist."],
+          steps: input.planning
+            ? [
+                {
+                  phase: "Verify",
+                  title: "Check the release",
+                  description: "Review on both platforms.",
+                  needs: [],
+                },
+              ]
+            : [],
+          usage: {
+            provider: "Ollama",
+            model,
+            inputTokens: 120,
+            outputTokens: 30,
+          },
+        };
+      },
+    };
+  },
+};

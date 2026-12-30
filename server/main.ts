@@ -1,10 +1,11 @@
 import express from "express";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
+import { openAIConfig } from "./openai";
 import { workspace } from "./api";
 import { localConfig, type Config } from "./identity";
 import { randomBytes } from "node:crypto";
-import { seed } from "./sample";
+import { seed, fixtureModel } from "./sample";
 
 const dev = process.argv.includes("--dev");
 const testing = process.argv.includes("--test-workspace");
@@ -43,7 +44,12 @@ const cfg: Config = testing
       },
     }
   : localConfig(baseURL);
-const store = await workspace(testing ? ":memory:" : ".data/relay.sqlite", cfg);
+const store = await workspace(
+  testing ? ":memory:" : ".data/relay.sqlite",
+  cfg,
+  testing ? fixtureModel : undefined,
+  testing ? undefined : openAIConfig(process.env),
+);
 if (testing) {
   seed(store);
   const email = "tester@example.org";

@@ -116,7 +116,13 @@ export function trace(run: Run) {
       parents: [nodes.at(-1)!.id],
       label: last ? "Agent · v" + run.version : "Supervisor",
       detail: last
-        ? ["Run #" + run.id + " · v" + run.version, run.events[2]]
+        ? [
+            "Run #" + run.id + " · v" + run.version,
+            run.usage
+              ? run.usage.provider + " · " + run.usage.model
+              : "Local rules",
+            run.events[2],
+          ]
         : [run.events[1], "Routed to " + run.route[i + 1]],
     });
   });

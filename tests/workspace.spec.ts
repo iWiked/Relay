@@ -1066,3 +1066,89 @@ test("Agent graph · keyboard selection, zoom and return to library on mobile", 
     page.getByRole("heading", { name: "Project supervisor" }),
   ).toBeVisible();
 });
+
+test("AI settings · an owner can enable manual drafts, review usage and turn the model off", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await expect(btn("Run with Ollama")).toHaveCount(0);
+  await btn("AI settings").click();
+  await expect(
+    page.getByText("OpenAI · $0.00 monthly cap", { exact: true }),
+  ).toBeVisible();
+  await expect(btn("Review OpenAI request")).toHaveCount(0);
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await field("Daily attempts per project").fill("1");
+  await btn("Save AI settings").click();
+  await btn("AI settings").click();
+  await btn("Warm up model").click();
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText(
+    "fixture:local is ready",
+  );
+  await expect(page.getByText(/0 local attempts used today/)).toBeVisible();
+  await btn("Cancel").click();
+  await field("Choose task for agent").selectOption({ index: 1 });
+  await btn("Run with Ollama").click();
+  await expect(page.getByText("Confirm the release checklist.")).toBeVisible();
+  await expect(
+    page.getByText(/Ollama · fixture:local · 120 input tokens/),
+  ).toBeVisible();
+  await expect(btn("Run with Ollama")).toBeDisabled();
+  await expect(btn("Propose plan")).toBeEnabled();
+  await btn("Reject").click();
+  await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+  await btn("AI settings").click();
+  await page.getByRole("combobox", { name: "Ollama model" }).selectOption("");
+  await btn("Save AI settings").click();
+  await expect(btn("Run with Ollama")).toHaveCount(0);
+});
+
+test("OpenAI · preview, cancel and explicit consent use separate requests", async ({
+  page,
+}) => {
+  const budget = {
+    model: "test",
+    limitMicros: 100000,
+    usedMicros: 0,
+    reserveMicros: 30000,
+  };
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const actions: string[] = [];
+  await page.route("**/api/projects/*/agents", async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      const response = await route.fetch();
+      return route.fulfill({
+        response,
+        json: { ...(await response.json()), cloud: budget },
+      });
+    }
+    const { op, ticket } = req.postDataJSON();
+    actions.push(op);
+    if (op === "preview")
+      return route.fulfill({
+        json: { ticket: "test-confirm", content: "Sample context", budget },
+      });
+    expect(ticket).toBe("test-confirm");
+    return route.fulfill({ json: { id: 1 } });
+  });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await page.getByLabel("Choose task for agent").selectOption({ index: 1 });
+  await btn("Review OpenAI request").click();
+  await expect(page.getByLabel("Data sent to OpenAI")).toHaveValue(
+    "Sample context",
+  );
+  await btn("Cancel").click();
+  expect(actions).toEqual(["preview"]);
+  await btn("Review OpenAI request").click();
+  await btn("Send to OpenAI").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(actions).toEqual(["preview", "preview", "openai"]);
+});

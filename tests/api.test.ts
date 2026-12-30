@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { snapshot, emptyFilters } from "../src/model";
 import { fromTemplate, type AgentPanel } from "../src/agents";
+import { openAIConfig, type OpenAIConfig } from "../server/openai";
+import { ollama, type ModelProvider } from "../server/ai";
 import { validateGraph } from "../server/planner";
 import { workspace } from "../server/api";
 
@@ -20,6 +22,8 @@ async function start(
   path: string,
   failNotice = false,
   integrations: Pick<Config, "providers" | "inbox"> = {},
+  modelProvider?: ModelProvider,
+  cloud?: OpenAIConfig,
 ) {
   let link = "";
   const outer = express();
@@ -29,17 +33,22 @@ async function start(
   if (!addr || typeof addr === "string") throw Error("Expected TCP port");
   const port = addr.port;
   const origin = "http://127.0.0.1:" + port;
-  const { app, close, tickAgents } = await workspace(path, {
-    baseURL: origin,
-    ...integrations,
-    claim: "test-claim",
-    secret: "test-only-long-ephemeral-config-71e0b18d",
-    deliver: async (msg) => {
-      if (failNotice && msg.subject === "Your Relay password changed")
-        throw Error("test mail unavailable");
-      link = msg.url;
+  const { app, close, tickAgents } = await workspace(
+    path,
+    {
+      baseURL: origin,
+      ...integrations,
+      claim: "test-claim",
+      secret: "test-only-long-ephemeral-config-71e0b18d",
+      deliver: async (msg) => {
+        if (failNotice && msg.subject === "Your Relay password changed")
+          throw Error("test mail unavailable");
+        link = msg.url;
+      },
     },
-  });
+    modelProvider,
+    cloud,
+  );
   outer.use(app);
   const base = "http://127.0.0.1:" + port + "/api/";
   const credentials = {
@@ -1656,8 +1665,12 @@ test("Phase 2.5 batches roll back late validation failures and cannot cross proj
   assert.equal(activity.length, 6);
 });
 
-async function agentProject(t: TestContext) {
-  const a = await start(":memory:");
+async function agentProject(
+  t: TestContext,
+  provider?: ModelProvider,
+  cloud?: OpenAIConfig,
+) {
+  const a = await start(":memory:", false, {}, provider, cloud);
   t.after(a.stop);
   const call = a.request;
   await call("projects", { name: "Launch", goal: "Ship the app" });
@@ -1923,8 +1936,19 @@ test("Agents · saved proposals survive restart and failed approval rolls back e
     db.close();
   }
 });
-test("Agents · a suspended manager cannot keep triggering new proposals", async (t) => {
-  const a = await start(":memory:");
+test("Agents · a suspended manager cannot keep triggering new proposals or save an in-flight draft", async (t) => {
+  let suspend!: () => Promise<Response>;
+  let suspensionStatus: number | undefined;
+  const provider = fixtureModel(async () => {
+    suspensionStatus = (await suspend()).status;
+    return {
+      summary: ["Check the release."],
+      steps: [
+        { phase: "Verify", title: "Check", description: "Review scope." },
+      ],
+    };
+  });
+  const a = await start(":memory:", false, {}, provider);
   t.after(a.stop);
   const { id } = await (
     await a.request("organizations", { name: "Launch", kind: "Standard" })
@@ -1948,24 +1972,509 @@ test("Agents · a suspended manager cannot keep triggering new proposals", async
     id: "planner",
     body: { ...fromTemplate(0), onCreate: true, cooldown: 0 },
   };
+  assert.equal((await lead(path + "/models")).status, 403);
+  assert.equal(
+    (await lead(path, { op: "warmup", settingsRevision: 1 })).status,
+    403,
+  );
+  assert.equal((await lead(path, { ...aiSettings, model: "" })).status, 403);
   assert.equal((await lead(path, input)).status, 200);
   const create = (title: string) =>
     owner("tasks", { projectId: project.id, title });
-  assert.equal((await create("Before")).status, 201);
+  const before = await create("Before");
+  assert.equal(before.status, 201);
+  const task = await before.json();
   const runs = async () =>
     ((await (await owner(path)).json()) as AgentPanel).runs;
   assert.equal((await runs()).length, 1);
-  assert.equal(
-    (
-      await owner("manage", {
-        op: "membership",
-        id: profile.user.id,
-        state: "Suspended",
-      })
-    ).status,
-    200,
-  );
+  assert.equal((await owner(path, aiSettings)).status, 200);
+  suspend = () =>
+    owner("manage", {
+      op: "membership",
+      id: profile.user.id,
+      state: "Suspended",
+    });
+  // The Planner already has a pending proposal. Use a second agent on the same task.
+  const draft = await lead(path, {
+    op: "generate",
+    agentId: "supervisor",
+    version: 1,
+    taskId: task.id,
+    revision: task.revision,
+    settingsRevision: 1,
+  });
+  assert.equal(suspensionStatus, 200);
+  assert.equal(draft.status, 403);
+  assert.equal((await runs()).length, 1);
   assert.equal((await lead(path)).status, 403);
   assert.equal((await create("After")).status, 201);
   assert.equal((await runs()).length, 1);
+});
+
+const aiSettings = {
+  op: "ai",
+  model: "qwen3.5:4b",
+  dailyLimit: 2,
+  revision: 0,
+};
+function fixtureModel(
+  reply: (request: Record<string, unknown>) => unknown | Promise<unknown>,
+  control: {
+    resident?: () => number;
+    warm?: (request: unknown) => Promise<Response> | Response;
+  } = {},
+) {
+  return ollama(async (url, init) => {
+    assert.equal(init?.redirect, "error");
+    const root = "http://127.0.0.1:11434/api/";
+    if (url === root + "tags")
+      return Response.json({
+        models: [aiSettings.model, "other:cloud"].map((name) => ({
+          name,
+          details: { format: "gguf" },
+        })),
+      });
+    if (url === root + "show")
+      return Response.json({
+        capabilities: ["completion", "thinking"],
+        model_info: { "general.architecture": "test" },
+      });
+    if (url === root + "ps") {
+      const context = control.resident?.();
+      return Response.json({
+        models: context
+          ? [{ name: aiSettings.model, context_length: context }]
+          : [],
+      });
+    }
+    assert.equal(url, root + "chat");
+    const request = JSON.parse(String(init?.body));
+    if (!request.messages)
+      return (
+        control.warm?.(request) ??
+        Response.json({ done: true, done_reason: "load" })
+      );
+    const data = await reply(request);
+    return Response.json({
+      done: true,
+      done_reason: "stop",
+      message: { role: "assistant", content: JSON.stringify(data) },
+      prompt_eval_count: 150,
+      eval_count: 42,
+    });
+  });
+}
+test("AI · settings are opt-in, requests exclude unrelated data and only approval creates tasks", async (t) => {
+  let seen = "";
+  const provider = fixtureModel((request) => {
+    seen = JSON.stringify(request);
+    return {
+      summary: ["Check both clients."],
+      steps: ["Verify", "Work", "Work"].map((phase, i) => ({
+        phase,
+        title: "Proposal " + i,
+        description: "Details",
+      })),
+    };
+  });
+  const { run, agents, create, read, tasks, call } = await agentProject(
+    t,
+    provider,
+  );
+  await create("Release", { description: "Test both", owner: "Private Name" });
+  await create("Unrelated title");
+  const ask = { ...run, op: "generate", settingsRevision: 1 };
+  assert.equal((await agents(ask)).status, 409);
+  assert.equal(
+    (await agents({ ...aiSettings, model: "bad:cloud" })).status,
+    400,
+  );
+  assert.deepEqual(await (await call("projects/1/agents/models")).json(), {
+    models: [aiSettings.model],
+  });
+  assert.equal((await agents(aiSettings)).status, 200);
+  assert.equal((await agents(aiSettings)).status, 409);
+  assert.equal((await agents(ask)).status, 200);
+  assert.match(seen, /Test both/);
+  assert.doesNotMatch(seen, /Private Name|Unrelated title|one@example/);
+  const panel = await read();
+  const draft = panel.runs[0];
+  assert.equal(draft.usage?.outputTokens, 42);
+  assert.deepEqual(
+    draft.steps.map((s) => s.needs),
+    [[], [], [0, 1]],
+  );
+  assert.equal((await tasks()).length, 2);
+  assert.equal((await agents(ask)).status, 409);
+  assert.equal((await read()).ai.used, 1);
+  assert.equal(
+    (await agents({ op: "decide", runId: draft.id, approve: true })).status,
+    200,
+  );
+  assert.deepEqual((await tasks()).at(-1)?.dependencies, [3, 4]);
+});
+test("AI · invalid replies count toward the daily cap and cannot write or override task fields", async (t) => {
+  const provider = fixtureModel(() => ({
+    summary: ["Test"],
+    steps: [
+      { title: "Extra", description: "Text", phase: "Work", owner: "someone" },
+    ],
+  }));
+  const { agents, run, read, create, tasks } = await agentProject(t, provider);
+  await create("Original");
+  await agents({ ...aiSettings, dailyLimit: 1 });
+  const ask = { ...run, op: "generate", settingsRevision: 1 };
+  assert.equal((await agents(ask)).status, 502);
+  assert.equal((await agents(ask)).status, 429);
+  assert.equal(
+    (await agents({ ...aiSettings, revision: 1, dailyLimit: 1 })).status,
+    200,
+  );
+  assert.equal((await agents({ ...ask, settingsRevision: 2 })).status, 429);
+  assert.equal((await read()).runs.length, 0);
+  assert.equal((await tasks()).length, 1);
+  assert.equal((await agents(run)).status, 200);
+  assert.equal((await read()).runs[0].usage, undefined);
+});
+test("AI · task revisions are checked again after inference, with no simultaneous requests", async (t) => {
+  let release!: () => void, entered!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const provider = fixtureModel(async () => {
+    entered();
+    await pending;
+    return { summary: ["Ask for a date."] };
+  });
+  const { agents, create, read, run, call } = await agentProject(t, provider);
+  await create("Original");
+  await agents(aiSettings);
+  await agents({
+    op: "policy",
+    scope: "project",
+    revision: 0,
+    limit: 1,
+    supervisor: "",
+  });
+  const ask = { ...run, op: "generate", settingsRevision: 1 };
+  const first = agents(ask);
+  await Promise.race([
+    started,
+    first.then(() => {
+      throw Error("Unexpected early response");
+    }),
+  ]);
+  try {
+    assert.equal((await agents(ask)).status, 429);
+    assert.equal(
+      (await call("tasks/1", { title: "Changed", revision: 1 }, "PATCH"))
+        .status,
+      200,
+    );
+  } finally {
+    release();
+  }
+  assert.equal((await first).status, 409);
+  assert.equal((await read()).runs.length, 0);
+  assert.equal((await agents({ ...ask, revision: 2 })).status, 200);
+  const advice = (await read()).runs[0];
+  assert.equal(advice.state, "Suggested");
+  assert.deepEqual(advice.steps, []);
+});
+
+test("AI · remote aliases and unavailable models stop before sending the task", async (t) => {
+  let attempted = false;
+  const provider = ollama(async (url) => {
+    if (String(url).endsWith("/tags"))
+      return Response.json({
+        models: [{ name: aiSettings.model, details: { format: "gguf" } }],
+      });
+    if (String(url).endsWith("/show"))
+      return Response.json({
+        remote_host: "https://example.org",
+        capabilities: ["completion"],
+        model_info: { "general.architecture": "test" },
+      });
+    attempted = true;
+    throw Error("Unexpected call");
+  });
+  const { agents, run, create, read } = await agentProject(t, provider);
+  await create("Private task");
+  assert.equal(
+    (await agents({ ...aiSettings, model: "missing:latest" })).status,
+    409,
+  );
+  assert.equal((await agents(aiSettings)).status, 200);
+  assert.equal(
+    (await agents({ ...run, op: "generate", settingsRevision: 1 })).status,
+    409,
+  );
+  assert.equal(attempted, false);
+  assert.equal((await read()).runs.length, 0);
+});
+
+function paidFixture(
+  cents: number,
+  send: typeof fetch,
+  email = "one@example.org",
+) {
+  return openAIConfig(
+    {
+      RELAY_OPENAI_OWNER_EMAIL: email,
+      RELAY_OPENAI_API_KEY: "test-only",
+      RELAY_OPENAI_MONTHLY_CENTS: String(cents),
+    },
+    send,
+  );
+}
+test("OpenAI · no key use at zero cap or for a different account", async (t) => {
+  let calls = 0;
+  const send = async () => {
+    calls++;
+    return Response.json({});
+  };
+  assert.equal(openAIConfig({}), undefined);
+  assert.throws(() => openAIConfig({ RELAY_OPENAI_MONTHLY_CENTS: "-1" }));
+  for (const config of [
+    paidFixture(0, send),
+    paidFixture(500, send, "other@example.org"),
+  ]) {
+    const { create, agents, run, read } = await agentProject(
+      t,
+      undefined,
+      config,
+    );
+    await create("Private");
+    assert.equal((await read()).cloud?.limitMicros, 0);
+    assert.equal((await agents({ ...run, op: "preview" })).status, 403);
+    assert.equal(
+      (
+        await agents({
+          ...run,
+          op: "openai",
+          ticket: "e091c30a-0d39-4ad8-acda-f77778df4332",
+        })
+      ).status,
+      403,
+    );
+  }
+  assert.equal(calls, 0);
+});
+test("OpenAI · preview is local, one-use, revision-bound and bills only reported token estimates", async (t) => {
+  const calls: string[] = [];
+  const cloud = paidFixture(4, async (url, init) => {
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    assert.equal(init?.redirect, "error");
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.store, false);
+    assert.equal(body.text.format.strict, true);
+    calls.push(body.input);
+    return Response.json({
+      status: "completed",
+      output: [
+        { type: "reasoning" },
+        {
+          type: "message",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ summary: ["Check deadline."] }),
+            },
+          ],
+        },
+      ],
+      usage: { input_tokens: 120, output_tokens: 20 },
+    });
+  });
+  const { create, call, agents, run, read } = await agentProject(
+    t,
+    undefined,
+    cloud,
+  );
+  await create("Original", { owner: "Not shared" });
+  await agents({
+    op: "policy",
+    scope: "project",
+    revision: 0,
+    limit: 1,
+    supervisor: "",
+  });
+  const old = await (await agents({ ...run, op: "preview" })).json();
+  await call("tasks/1", { title: "Changed", revision: 1 }, "PATCH");
+  const updated = { ...run, revision: 2 };
+  assert.equal(
+    (await agents({ ...updated, op: "openai", ticket: old.ticket })).status,
+    409,
+  );
+  const preview = await (await agents({ ...updated, op: "preview" })).json();
+  assert.equal(calls.length, 0);
+  assert.doesNotMatch(JSON.stringify(preview), /test-only|Not shared/);
+  const request = { ...updated, op: "openai", ticket: preview.ticket };
+  assert.equal((await agents(request)).status, 200);
+  assert.equal((await agents(request)).status, 409);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0]), JSON.parse(preview.content));
+  const panel = await read();
+  assert.equal(panel.cloud?.usedMicros, 70);
+  assert.equal(panel.runs[0].usage?.costMicros, 70);
+  assert.equal(panel.runs[0].state, "Suggested");
+});
+test("OpenAI · failures retain budget across restart, suppress raw errors and never retry", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-budget-"));
+  const path = join(dir, "db");
+  let calls = 0;
+  const config = paidFixture(3, async () => {
+    calls++;
+    throw Error("sensitive provider error");
+  });
+  let a = await start(path, false, {}, undefined, config);
+  t.after(() => {
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await a.request("projects", { name: "Check" });
+  await a.request("tasks", { projectId: 1, title: "Test" });
+  const send = (body: object) => a.request("projects/1/agents", body);
+  const input = {
+    op: "preview",
+    taskId: 1,
+    agentId: "planner",
+    revision: 1,
+    version: 1,
+  };
+  const { ticket } = await (await send(input)).json();
+  const r = await send({ ...input, op: "openai", ticket });
+  assert.equal(r.status, 502);
+  assert.doesNotMatch(await r.text(), /sensitive provider error/);
+  a.stop();
+  a = await start(path, false, {}, undefined, config);
+  assert.equal((await send(input)).status, 429);
+  assert.equal(calls, 1);
+});
+
+test("Ollama · cold starts, context changes and eviction get a separate loading and initial draft timeout", async (t) => {
+  const timing = t.mock.method(
+    AbortSignal,
+    "timeout",
+    () => new AbortController().signal,
+  );
+  let resident = 0;
+  const warmups: unknown[] = [];
+  const provider = fixtureModel(() => ({ summary: ["Ready"] }), {
+    resident: () => resident,
+    warm: (body) => {
+      warmups.push(body);
+      resident = 8192;
+      return Response.json({ done: true, done_reason: "load" });
+    },
+  });
+  const input = {
+    planning: false,
+    goal: "Private goal",
+    task: {
+      title: "Private title",
+      description: "Private details",
+      priority: "Medium" as const,
+    },
+    instructions: "",
+    skills: [],
+  };
+  async function run() {
+    const model = await provider.prepare(aiSettings.model);
+    await model.generate(input);
+  }
+  await run();
+  await run();
+  resident = 4096;
+  await run();
+  resident = 0;
+  await run();
+  assert.equal(warmups.length, 3);
+  for (const body of warmups)
+    assert.deepEqual(body, {
+      model: aiSettings.model,
+      options: { num_ctx: 8192 },
+      stream: false,
+    });
+  assert.deepEqual(
+    timing.mock.calls
+      .map((c) => c.arguments[0])
+      .filter((n) => n !== undefined && n > 5000),
+    [180000, 180000, 90000, 180000, 180000, 180000, 180000],
+  );
+});
+test("Ollama · manual warm-up needs a saved model, uses no quota and recovers after failure", async (t) => {
+  let loads = 0;
+  const provider = fixtureModel(() => ({ summary: ["Unexpected"] }), {
+    warm: () =>
+      Response.json(
+        ++loads === 1 ? { done: false } : { done: true, done_reason: "load" },
+      ),
+  });
+  const { agents, read } = await agentProject(t, provider);
+  const warm = { op: "warmup", settingsRevision: 1 };
+  assert.equal((await agents(warm)).status, 409);
+  await agents(aiSettings);
+  assert.equal((await agents({ ...warm, model: "other:1" })).status, 400);
+  assert.equal((await agents(warm)).status, 502);
+  assert.equal((await agents(warm)).status, 200);
+  const panel = await read();
+  assert.equal(panel.ai.used, 0);
+  assert.equal(panel.runs.length, 0);
+  assert.equal(loads, 2);
+});
+test("Ollama · a task edited during warm-up never reaches the model", async (t) => {
+  let entered!: () => void, release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let sent = false;
+  const provider = fixtureModel(
+    () => {
+      sent = true;
+      return { summary: ["Unexpected"] };
+    },
+    {
+      warm: async () => {
+        entered();
+        await gate;
+        return Response.json({ done: true, done_reason: "load" });
+      },
+    },
+  );
+  const { agents, call, create, run, read } = await agentProject(t, provider);
+  await create("Original");
+  await agents(aiSettings);
+  const attempt = agents({ ...run, op: "generate", settingsRevision: 1 });
+  await Promise.race([
+    waiting,
+    attempt.then(() => {
+      throw Error("Unexpected early response");
+    }),
+  ]);
+  try {
+    assert.equal(
+      (await agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+    assert.equal(
+      (await call("tasks/1", { revision: 1, title: "Changed" }, "PATCH"))
+        .status,
+      200,
+    );
+  } finally {
+    release();
+  }
+  assert.equal((await attempt).status, 409);
+  assert.equal(sent, false);
+  const panel = await read();
+  assert.equal(panel.ai.used, 1);
+  assert.equal(panel.runs.length, 0);
 });
