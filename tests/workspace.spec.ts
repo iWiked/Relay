@@ -1704,10 +1704,12 @@ test("Agent delegation · supervisor asks a direct report and explicitly saves i
     .getByLabel("Note text")
     .fill("Validate CSV against the signed interface contract.");
   await btn("Save note").click();
+  await expect(dialog.getByRole("status")).toHaveText("Note saved.");
   await expect(
     dialog.getByText("Run #" + source + " ·", { exact: false }),
   ).toBeVisible();
   await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
   await page.getByRole("button", { name: /View proposal #/ }).click();
   await expect(btn("Reject")).toBeEnabled();
 });
