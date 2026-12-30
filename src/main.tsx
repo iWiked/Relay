@@ -20,6 +20,7 @@ import "@fontsource-variable/inter/index.css";
 import "./style.css";
 import "./dialog.css";
 import "./planning.css";
+import { Agents } from "./agent-panel";
 import { WorkspaceTools } from "./workspace-tools";
 import { snapshot, type Project, type Task, type Workspace } from "./model";
 import { Avatar, Modal, ProjectIcon } from "./ui";
@@ -62,6 +63,7 @@ function App({ s }: { s: Session }) {
   const preferences = "relay." + profile.user.id + "." + space;
   const [data, setData] = useState<Workspace>();
   const [requestedPage, setPage] = useState<Page>("Board");
+  const [agentTask, targetTask] = useState<number>();
   const [projectId, setProjectId] = useState(1);
   const [error, report] = useState("");
   const [busy, setBusy] = useState(false);
@@ -181,6 +183,7 @@ function App({ s }: { s: Session }) {
   };
   function go(target: Page, id = projectId) {
     close();
+    targetTask(undefined);
     setPage(target);
     setProjectId(id);
     localStorage.setItem(preferences + ".project", String(id));
@@ -471,6 +474,26 @@ function App({ s }: { s: Session }) {
                 {data.projects.map((p) => item(p, true))}
               </div>
             </>
+          ) : page === "Agents" ? (
+            <Agents
+              key={project.id + ":" + (agentTask ?? "")}
+              refreshWorkspace={async () => {
+                setBusy(true);
+                try {
+                  setData(await load(space));
+                } catch (e) {
+                  report(
+                    e instanceof Error ? e.message : "Unable to refresh Relay.",
+                  );
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              {...{ space, org, data, project, change, error, open }}
+              taskId={agentTask}
+              clear={() => report("")}
+              busy={busy || needsRefresh}
+            />
           ) : page === "Summary" ? (
             <>
               <p className="objective">{project.goal}</p>
@@ -560,6 +583,10 @@ function App({ s }: { s: Session }) {
             data={data}
             s={s}
             edit={dialog.edit}
+            plan={(task) => {
+              go("Agents", task.projectId);
+              targetTask(task.id);
+            }}
             open={open}
             close={close}
             change={change}

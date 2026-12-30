@@ -11,6 +11,8 @@ export const actions = [
   "invite",
   "manageTeams",
   "audit",
+  "runAgents",
+  "manageAgents",
 ] as const;
 export type Action = (typeof actions)[number];
 export const roles = [
@@ -157,6 +159,8 @@ const builtins: Record<string, readonly Action[]> = {
     "comment",
     "attach",
     "manageTeams",
+    "runAgents",
+    "manageAgents",
   ],
   Member: [
     "view",
@@ -165,6 +169,7 @@ const builtins: Record<string, readonly Action[]> = {
     "assignTasks",
     "comment",
     "attach",
+    "runAgents",
   ],
   Viewer: ["view"],
   Guest: ["view"],

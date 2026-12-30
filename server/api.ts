@@ -30,6 +30,7 @@ import {
   differences,
   notify,
 } from "./task-data";
+import { agentService } from "./agents";
 import { actions, inspect } from "../src/access";
 const number = z.coerce.number().int().positive();
 const revision = z.number().int().positive();
@@ -596,6 +597,13 @@ export async function workspace(path: string, config: Config) {
       throw new Invalid("Project not found", 404);
     check(c, action, pid);
   }
+  const agents = agentService(app, db, {
+    project: getProject,
+    tasks: projectTasks,
+    create: (input, c) => saveTask(input, undefined, c),
+    read: spaces.read,
+    audit: spaces.audit,
+  });
   personalRoutes(app, db, (c, pid) => authorize(c, pid, "view"));
   app.get("/api/workspace", (_, res) => res.json(read(context(res))));
   app.post("/api/projects", (req, res) =>
@@ -620,9 +628,11 @@ export async function workspace(path: string, config: Config) {
     })();
     res.json(getProject(current.id));
   });
-  app.post("/api/tasks", (req, res) =>
-    res.status(201).json(saveTask(req.body, undefined, context(res))),
-  );
+  app.post("/api/tasks", (req, res) => {
+    const task = saveTask(req.body, undefined, context(res));
+    agents.created(task);
+    res.status(201).json(task);
+  });
   app.post("/api/tasks/batch", (req, res) =>
     res.json(batch(req.body, context(res))),
   );
@@ -751,7 +761,9 @@ export async function workspace(path: string, config: Config) {
     app,
     auth,
     spaces,
+    tickAgents: agents.tick,
     close: () => {
+      agents.stop();
       spaces.stop();
       db.close();
     },

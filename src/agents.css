@@ -1,0 +1,369 @@
+.agentPage {
+  max-width: 1320px;
+  margin-top: 22px;
+  overflow-wrap: anywhere;
+}
+.agentPage small,
+.agentForm small,
+.agentForm p,
+.agentPage p,
+.agentPath {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.agentPage h2 {
+  letter-spacing: -0.4px;
+}
+.agentRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.agentHeader {
+  margin-bottom: 18px;
+}
+.agentHeader .icon,
+.agentLaunch h2,
+.historyPicker small {
+  margin-right: auto;
+}
+.agentLocal,
+.runState,
+.agentBadge {
+  background: var(--soft);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 540;
+  color: #525d74;
+}
+.agentLocal,
+.runState.Approved {
+  background: #e2f6ef;
+  color: #156e52;
+}
+.agentLayout {
+  display: grid;
+  grid-template-columns: minmax(226px, 25%) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.agentSide,
+.agentMain {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.agentBox {
+  padding: 20px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.agentList {
+  padding: 8px;
+  gap: 4px;
+}
+.agentList button {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  text-align: left;
+  min-width: 0;
+}
+.agentList button[aria-pressed="true"],
+.agentBadge,
+.agentGlyph,
+.runState.Suggested {
+  color: #533fc2;
+  background: var(--lav);
+}
+.agentList button:not([aria-pressed="true"]):hover,
+.planStep:hover {
+  background: var(--soft);
+}
+.agentList button strong,
+.agentList button small,
+.planStep small {
+  display: block;
+}
+.agentList button strong,
+.planStep strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.agentPolicy {
+  gap: 10px;
+  padding: 16px;
+}
+.agentPolicy h3 {
+  gap: 6px;
+  margin: 0;
+}
+.agentPolicy button {
+  font-size: 12px;
+  text-transform: capitalize;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.agentPolicy button b {
+  margin-left: auto;
+  font-weight: 560;
+}
+.agentPolicy button:enabled:hover,
+.proposal h2 button:hover {
+  color: var(--brand);
+}
+.agentPolicy button svg {
+  width: 14px;
+}
+.agentGlyph {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+.agentGlyph svg,
+.agentList svg {
+  width: 20px;
+  height: 20px;
+}
+.agentLaunch h2 {
+  flex: 1;
+  min-width: 110px;
+}
+.agentLaunch > .agentRow:first-child {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+}
+.agentPath {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.agentPicker select {
+  flex: 1;
+  min-width: min(210px, 100%);
+}
+.agentPicker + small {
+  margin-top: -6px;
+}
+.agentEmpty {
+  place-items: center;
+  background: var(--soft);
+  padding: 36px 16px;
+  gap: 6px;
+  text-align: center;
+  border: 1px dashed #d7d9e3;
+}
+.agentEmpty svg {
+  color: #8e85c9;
+  width: 24px;
+  height: 24px;
+}
+.historyPicker select {
+  width: auto;
+  max-width: min(100%, 340px);
+}
+.runState.Pending {
+  color: #8a5500;
+  background: #fff3d9;
+}
+.proposal h2 button {
+  font-weight: 610;
+}
+.proposal p {
+  font-size: 13px;
+  color: #454e60;
+}
+.proposal p + p {
+  margin-top: -10px;
+}
+.planGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: stretch;
+}
+.planPhase {
+  min-width: 0;
+  flex: 1 1 172px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.planPhase h3 {
+  margin: 0 0 2px;
+  gap: 4px;
+}
+.planStep {
+  border: 1px solid var(--line);
+  background: white;
+  box-shadow: 0 1px 2px #171b3206;
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  gap: 8px;
+}
+.planStep > span {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--brand);
+  text-align: center;
+  color: white;
+  line-height: 20px;
+  font-size: 11px;
+}
+.planStep > div {
+  min-width: 0;
+}
+.planStep details,
+.planStep button {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--brand);
+}
+.planStep details p {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  font-size: 12px;
+}
+.runLog {
+  border-block: 1px solid var(--line);
+  padding: 12px 0;
+  font-size: 13px;
+}
+.runLog code {
+  font-size: 12px;
+}
+.runLog li {
+  margin-top: 6px;
+}
+.agentPair,
+.agentSkills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.agentForm .tick:not(.outline) {
+  flex-direction: row;
+  align-items: center;
+  cursor: pointer;
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.agentForm .tick small {
+  font-size: 11px;
+}
+.agentForm input[type="checkbox"] {
+  margin: 0;
+}
+.agentSkills {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  min-width: 0;
+  margin: 0;
+}
+.agentSkills legend {
+  font-size: 13px;
+  font-weight: 600;
+}
+.agentForm details > p,
+.agentForm details > .tick {
+  margin: 12px 0;
+}
+.agentForm footer {
+  position: sticky;
+  bottom: -22px;
+  background: white;
+  z-index: 1;
+  padding: 12px 0;
+}
+@media (max-width: 1020px) {
+  .agentLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agentSide {
+    gap: 10px;
+  }
+  .agentList {
+    display: flex;
+    overflow-x: auto;
+  }
+  .agentList button {
+    min-width: 175px;
+  }
+  .agentPolicy {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .agentPolicy button {
+    padding: 0;
+    border: 0;
+  }
+  .agentPolicy small {
+    display: none;
+  }
+}
+@media (max-width: 560px) {
+  .agentPage {
+    margin-top: 16px;
+  }
+  .agentBox:not(.agentList) {
+    padding: 14px;
+  }
+  .agentHeader h2 {
+    width: 100%;
+  }
+  .agentHeader {
+    gap: 7px;
+  }
+  .agentHeader .primary,
+  .agentHeader .outline {
+    padding: 0 10px;
+  }
+  .agentHeader .icon {
+    margin-left: auto;
+    margin-right: 0;
+  }
+  .agentPolicy h3 {
+    width: 100%;
+  }
+  .agentPolicy button {
+    gap: 4px;
+  }
+  .agentPair,
+  .agentSkills {
+    grid-template-columns: 1fr;
+  }
+  .agentForm footer {
+    bottom: -18px;
+  }
+  .agentPicker select,
+  .historyPicker select {
+    width: 100%;
+    flex-basis: 100%;
+  }
+  .agentPicker button {
+    width: 100%;
+  }
+  .planPhase {
+    flex-basis: 100%;
+  }
+}

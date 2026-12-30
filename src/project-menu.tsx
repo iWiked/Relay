@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   Columns3,
+  Bot,
   Archive,
   Trash2,
   CalendarDays,
@@ -22,6 +23,7 @@ export const tabs = [
   ["Backlog", Inbox],
   ["Timeline", GanttChart],
   ["Calendar", CalendarDays],
+  ["Agents", Bot],
   ["Archive", Archive],
   ["Trash", Trash2],
 ] as const;

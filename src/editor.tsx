@@ -238,6 +238,7 @@ type Props = {
   project: Project;
   data: Workspace;
   edit: Edit;
+  plan: (task: Task) => void;
   open: (t: Task) => void;
   close: () => void;
   change: Change;
@@ -249,6 +250,7 @@ export function Editor({
   project,
   data,
   edit,
+  plan,
   open,
   close,
   change,
@@ -562,6 +564,16 @@ export function Editor({
                 change={taskAction}
                 {...{ data, busy, close, dirty }}
               />
+            )}
+            {active && t && t.stage !== "Done" && can("runAgents") && (
+              <button
+                type="button"
+                className="outline"
+                disabled={busy}
+                onClick={() => leave(() => plan(t))}
+              >
+                Open in Agents
+              </button>
             )}
             <h3>Details</h3>
             <div>Creator · {t?.creator || s.profile.user.name}</div>

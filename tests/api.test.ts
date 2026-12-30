@@ -1,4 +1,5 @@
 import { URI, TOTP } from "otpauth";
+import Database from "better-sqlite3";
 import express from "express";
 import test, { type TestContext } from "node:test";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -8,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { snapshot, emptyFilters } from "../src/model";
+import { fromTemplate, type AgentPanel } from "../src/agents";
+import { validateGraph } from "../server/planner";
 import { workspace } from "../server/api";
 
 import { providerConfig } from "../server/providers";
@@ -26,7 +29,7 @@ async function start(
   if (!addr || typeof addr === "string") throw Error("Expected TCP port");
   const port = addr.port;
   const origin = "http://127.0.0.1:" + port;
-  const { app, close } = await workspace(path, {
+  const { app, close, tickAgents } = await workspace(path, {
     baseURL: origin,
     ...integrations,
     claim: "test-claim",
@@ -80,6 +83,7 @@ async function start(
   }
   return {
     request,
+    tickAgents,
     cookie,
     base,
     auth,
@@ -436,6 +440,22 @@ test("a comment-only member can post while the task and its revision stay unchan
   const task = await (
     await owner("tasks", { projectId: project.id, title: "Read draft" })
   ).json();
+  assert.equal(
+    (await reviewer("projects/" + project.id + "/agents")).status,
+    403,
+  );
+  assert.equal(
+    (
+      await reviewer("projects/" + project.id + "/agents", {
+        op: "run",
+        agentId: "planner",
+        version: 1,
+        taskId: task.id,
+        revision: 1,
+      })
+    ).status,
+    403,
+  );
   const path = "tasks/" + task.id;
   assert.equal(
     (await reviewer(path + "/comments", { body: "Looks good" })).status,
@@ -612,6 +632,7 @@ test("verified accounts, single-use invitations, access restrictions and suspens
     (await owner("manage", { op: "project", id: project.id, access })).status,
     200,
   );
+  assert.equal((await other("projects/" + project.id + "/agents")).status, 404);
   const hidden = await (await other("workspace")).json();
   for (const key of [
     "projects",
@@ -1633,4 +1654,318 @@ test("Phase 2.5 batches roll back late validation failures and cannot cross proj
   assert.equal(tasks[0].revision, 1);
   assert.equal(tasks[0].due, "");
   assert.equal(activity.length, 6);
+});
+
+async function agentProject(t: TestContext) {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const call = a.request;
+  await call("projects", { name: "Launch", goal: "Ship the app" });
+  const create = (title: string, extra = {}) =>
+    call("tasks", { projectId: 1, title, ...extra });
+  const agents = (body?: object) => call("projects/1/agents", body);
+  const read = async (): Promise<AgentPanel> => (await agents()).json();
+  const tasks = async () =>
+    snapshot.parse(await (await call("workspace")).json()).tasks;
+  const run = {
+    op: "run",
+    agentId: "planner",
+    taskId: 1,
+    revision: 1,
+    version: 1,
+  };
+  return { a, call, create, agents, read, tasks, run };
+}
+test("Agents · parallel proposals stay read-only until one human approval creates the graph", async (t) => {
+  const { agents, create, read, tasks, run } = await agentProject(t);
+  await create("Launch", {
+    description: "- [ ] Wire API\n- [ ] Build view\n- [x] Done",
+  });
+  assert.equal((await read()).runs.length, 0);
+  assert.equal((await agents(run)).status, 200);
+  const plan = (await read()).runs[0];
+  assert.equal(plan.state, "Pending");
+  assert.equal(plan.stale, false);
+  assert.deepEqual(plan.events, [
+    "run.requested",
+    "supervisor.routed",
+    "plan.proposed",
+  ]);
+  assert.deepEqual(plan.route, ["Project supervisor", "Planner"]);
+  assert.deepEqual(
+    plan.steps.map((s) => s.needs),
+    [[], [0], [0], [1, 2]],
+  );
+  assert.equal(plan.steps[1].title, "Wire API");
+  assert.throws(
+    () => validateGraph([{ ...plan.steps[0], needs: [0] }]),
+    /dependencies/,
+  );
+  assert.equal((await agents(run)).status, 409);
+  assert.equal((await tasks()).length, 1);
+  const approve = { op: "decide", runId: plan.id, approve: true };
+  assert.equal((await agents({ ...approve, steps: [] })).status, 400);
+  assert.equal((await agents(approve)).status, 200);
+  assert.equal((await agents(approve)).status, 409);
+  const children = (await tasks()).slice(1);
+  assert.deepEqual(
+    children.map((t) => t.dependencies),
+    [[], [2], [2], [3, 4]],
+  );
+  assert.ok(
+    children.every(
+      (t) => t.parentId === 1 && t.stage === "Backlog" && t.creator === "You",
+    ),
+  );
+  assert.deepEqual((await read()).runs[0].decision?.created, [2, 3, 4, 5]);
+});
+test("Agents · permissions and hierarchy enforce caps, immutable versions and cycle checks", async (t) => {
+  const { agents, create, read, tasks, run } = await agentProject(t);
+  await create("Launch");
+  const policy = {
+    op: "policy",
+    scope: "workspace",
+    revision: 0,
+    supervisor: "Relay lead",
+  };
+  assert.equal((await agents({ ...policy, limit: 3 })).status, 400);
+  assert.equal((await agents({ ...policy, limit: 1 })).status, 200);
+  assert.equal((await agents({ ...policy, limit: 0 })).status, 409);
+  assert.equal((await agents(run)).status, 200);
+  let panel = await read();
+  assert.equal(panel.runs[0].state, "Suggested");
+  assert.deepEqual(panel.runs[0].route, [
+    "Relay lead",
+    "Project supervisor",
+    "Planner",
+  ]);
+  assert.equal(panel.runs[0].steps.length, 0);
+  assert.equal(
+    (await agents({ op: "decide", runId: panel.runs[0].id, approve: true }))
+      .status,
+    409,
+  );
+  const lead = { ...fromTemplate(1), name: "Lead" };
+  const { id } = await (
+    await agents({ op: "agent", version: 0, body: lead })
+  ).json();
+  assert.ok(id);
+  assert.equal(
+    (
+      await agents({
+        op: "agent",
+        id,
+        version: 1,
+        body: { ...lead, reportsTo: id },
+      })
+    ).status,
+    400,
+  );
+  const edit = {
+    op: "agent",
+    id: "planner",
+    version: 1,
+    body: { ...fromTemplate(0), reportsTo: id, level: 0 },
+  };
+  assert.equal((await agents(edit)).status, 200);
+  assert.equal((await agents(edit)).status, 409);
+  assert.equal((await agents({ ...run, version: 2 })).status, 403);
+  panel = await read();
+  assert.equal(panel.versions.filter((a) => a.id === "planner").length, 2);
+  assert.equal((await tasks()).length, 1);
+});
+test("Agents · plans cannot cross projects or apply to changed parents, policies or siblings", async (t) => {
+  const { call, agents, create, read, tasks, run } = await agentProject(t);
+  await create("Release");
+  await call("projects", { name: "Other" });
+  const other = (body: object) => call("projects/2/agents", body);
+  assert.equal((await other(run)).status, 409);
+  const { id } = await (await agents(run)).json();
+  const decide = { op: "decide", runId: id, approve: true };
+  assert.equal((await other(decide)).status, 404);
+  await create("Existing child", { parentId: 1 });
+  assert.equal((await read()).runs[0].stale, true);
+  assert.equal((await agents(decide)).status, 409);
+  assert.equal((await agents({ ...decide, approve: false })).status, 200);
+  assert.equal((await read()).runs[0].state, "Rejected");
+  const next = await (await agents(run)).json();
+  await call("tasks/1", { title: "Different", revision: 1 }, "PATCH");
+  assert.equal((await agents({ ...decide, runId: next.id })).status, 409);
+  const last = await (await agents({ ...run, revision: 2 })).json();
+  assert.equal(
+    (
+      await agents({
+        op: "policy",
+        scope: "project",
+        revision: 0,
+        limit: 0,
+        supervisor: "",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await agents({ ...decide, runId: last.id })).status, 409);
+  assert.equal((await agents({ ...run, revision: 2 })).status, 403);
+  assert.equal((await tasks()).length, 2);
+});
+test("Agents · explicit event and hourly rules honor priority, cooldown, caps and no recursive planning", async (t) => {
+  const { a, create, agents, read, tasks } = await agentProject(t);
+  const body = {
+    ...fromTemplate(0),
+    onCreate: true,
+    everyHours: 1,
+    priority: "High",
+    cooldown: 5,
+    dailyLimit: 2,
+  };
+  const clock = Date.now();
+  assert.equal(
+    (await agents({ op: "agent", id: "planner", version: 1, body })).status,
+    200,
+  );
+  await create("Ignore");
+  assert.equal(
+    (
+      await create("Oversized", {
+        priority: "High",
+        description: "- [ ] Item\n".repeat(21),
+      })
+    ).status,
+    201,
+  );
+  assert.match((await read()).triggerErrors.planner, /20 steps/);
+  await a.request("tasks/2", { revision: 1, stage: "Done" }, "PATCH");
+  await create("Important", { priority: "High" });
+  await create("Another", { priority: "High" });
+  const first = await read();
+  assert.equal(first.runs.length, 1);
+  assert.deepEqual(first.triggerErrors, {});
+  assert.equal(first.runs[0].trigger, "Task created");
+  assert.equal(first.runs[0].taskId, 3);
+  assert.equal(
+    (await agents({ op: "decide", runId: first.runs[0].id, approve: true }))
+      .status,
+    200,
+  );
+  assert.equal((await read()).runs.length, 1);
+  const advance = t.mock.method(Date, "now", () => clock + 3700000);
+  a.tickAgents();
+  a.tickAgents();
+  advance.mock.mockImplementation(() => clock + 7400000);
+  a.tickAgents();
+  advance.mock.restore();
+  const pending = (await read()).runs;
+  assert.equal(pending.length, 2);
+  assert.equal(pending[0].trigger, "Schedule");
+  assert.equal(pending[0].taskId, 4);
+  assert.equal((await tasks()).length, 7);
+});
+
+test("Agents · saved proposals survive restart and failed approval rolls back every child", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-plan-"));
+  const path = join(dir, "db");
+  let api = await start(path);
+  t.after(() => {
+    api.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await api.request("projects", { name: "Launch" });
+  await api.request("tasks", { projectId: 1, title: "Release" });
+  const send = (body?: object) => api.request("projects/1/agents", body);
+  const read = async (): Promise<AgentPanel> => (await send()).json();
+  const { id } = await (
+    await send({
+      op: "skill",
+      body: {
+        name: "Demo",
+        step: "Demo {task}",
+        phase: "Verify",
+        description: "Share results internally.",
+      },
+    })
+  ).json();
+  const body = { ...fromTemplate(0), skills: ["scope", id] };
+  assert.equal(
+    (await send({ op: "agent", id: "planner", version: 1, body })).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send({
+        op: "run",
+        agentId: "planner",
+        version: 2,
+        taskId: 1,
+        revision: 1,
+      })
+    ).status,
+    200,
+  );
+  api.stop();
+  api = await start(path);
+  const panel = await read();
+  assert.ok(panel.skills.some((s) => s.id === id));
+  assert.equal(panel.runs[0].version, 2);
+  assert.equal(panel.runs[0].steps[1].title, "Demo Release");
+  const decision = { op: "decide", runId: panel.runs[0].id, approve: true };
+  const db = new Database(path);
+  try {
+    db.exec(
+      "CREATE TRIGGER stop_demo BEFORE INSERT ON tasks WHEN json_extract(NEW.fields,'$.title')='Demo Release' BEGIN SELECT RAISE(ABORT,'test'); END",
+    );
+    assert.equal((await send(decision)).status, 500);
+    assert.equal(db.prepare("SELECT count(*) FROM tasks").pluck().get(), 1);
+    assert.equal((await read()).runs[0].state, "Pending");
+    db.exec("DROP TRIGGER stop_demo");
+    assert.equal((await send(decision)).status, 200);
+    assert.equal(db.prepare("SELECT count(*) FROM tasks").pluck().get(), 3);
+  } finally {
+    db.close();
+  }
+});
+test("Agents · a suspended manager cannot keep triggering new proposals", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Launch", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const email = "lead@example.org";
+  const cookie = await account(a, email);
+  const lead = client(a, cookie, id);
+  const who = client(a, cookie);
+  await owner("manage", { op: "invite", role: "Manager", email });
+  const profile = await (await who("me")).json();
+  assert.equal(
+    (await who("join", { id, invite: profile.invitations[0].invite })).status,
+    200,
+  );
+  const project = await (await owner("projects", { name: "Feature" })).json();
+  const path = "projects/" + project.id + "/agents";
+  const input = {
+    op: "agent",
+    version: 1,
+    id: "planner",
+    body: { ...fromTemplate(0), onCreate: true, cooldown: 0 },
+  };
+  assert.equal((await lead(path, input)).status, 200);
+  const create = (title: string) =>
+    owner("tasks", { projectId: project.id, title });
+  assert.equal((await create("Before")).status, 201);
+  const runs = async () =>
+    ((await (await owner(path)).json()) as AgentPanel).runs;
+  assert.equal((await runs()).length, 1);
+  assert.equal(
+    (
+      await owner("manage", {
+        op: "membership",
+        id: profile.user.id,
+        state: "Suspended",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lead(path)).status, 403);
+  assert.equal((await create("After")).status, 201);
+  assert.equal((await runs()).length, 1);
 });

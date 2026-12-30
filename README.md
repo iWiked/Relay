@@ -2,7 +2,7 @@
 
 [![Relay CI](https://github.com/iWiked/Relay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iWiked/Relay/actions/workflows/ci.yml)
 
-A local project tracker for learning full-stack engineering, team permissions and eventually agent coordination. Plan work in a backlog, drag tasks through the workflow and inspect the same records in a list and dashboard.
+A local project tracker for learning full-stack engineering, team permissions and agent coordination. Plan work in a backlog, drag tasks through the workflow and inspect the same records in a list and dashboard.
 
 ![Relay board with the subtasks of a sample task expanded](docs/board.png)
 
@@ -102,7 +102,13 @@ SQLite stores users, sessions, workspaces, activity and attachments of up to 10 
 - [The board](src/views.tsx) sends a stage change with a revision number. The server commits the task and activity together. A stale edit returns HTTP 409. After a successful write the client reads the visible workspace again. Other tabs must refresh to see it.
 - The [phase two plan](docs/phase-2.md) covers decisions and test boundaries. [The original brief](docs/foundation.md) documents the first milestone. [The glossary](GLOSSARY.md) defines the shared terms.
 
-Organization task owners use member email addresses and team names. Personal projects retain the original free-text owners. Comments, attachments and subtask creation save immediately. The Development action copies a suggested Git branch name. Live GitHub changes and in-product agent actions remain future work.
+Organization task owners use member email addresses and team names. Personal projects retain the original free-text owners. Comments, attachments and subtask creation save immediately. The Development action copies a suggested Git branch name. Live GitHub changes remain future work.
+
+## Try a local agent
+
+Open an unfinished task and choose **Open in Agents → Propose plan**. Review the proposed steps and dependencies before approving them. Approval creates linked Backlog subtasks. Rejection leaves the task alone. Each unchecked Markdown item such as `- [ ] Check mobile` creates a separate work step with the default Planner.
+
+The [agent architecture guide](docs/phase-3.md) explains project supervisors, reusable skills, events and dependency graphs. Phase 3.1 runs entirely on local rules. It requires no AI key, sends no task data to a model and starts with automatic triggers off.
 
 ## Verify locally
 

@@ -46,3 +46,18 @@ A set of permission decisions applicable at a particular scope. An explicit deni
 
 **Audit event**
 A record of an administrative or security action. Ordinary changes to project work appear in the activity feed.
+
+**Agent**
+A versioned project configuration that uses skills to make suggestions or propose tasks.
+
+**Supervisor**
+An agent that can limit the scope and autonomy of agents reporting to it.
+
+**Skill**
+A reusable, fixed definition of a step in the Prepare, Work or Verify phase.
+
+**Run**
+One agent's recorded response to a manual request, task creation or scheduled check.
+
+**Proposal**
+A dependency graph of suggested subtasks. It requires human approval before Relay can add the subtasks to the Backlog.

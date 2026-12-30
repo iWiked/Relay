@@ -890,3 +890,80 @@ test("Phase 2.5 mentions open the correct task and stay read after reload", asyn
     page.getByRole("button", { name: /mentioned you on/ }),
   ).not.toContainText("New ·");
 });
+
+test("Agent library · a human can review a parallel plan before creating real backlog tasks", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await field("Project name").fill("Agent workshop");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Agent workshop" }),
+  ).toBeVisible();
+  await btn("New task").click();
+  await field("Title").fill("Deliver feature");
+  await field("Description").fill("- [ ] Check desktop\n- [ ] Check mobile");
+  await btn("Create task").click();
+  await page.getByText("Deliver feature", { exact: true }).click();
+  await btn("Open in Agents").click();
+  await expect(tab("Agents")).toHaveAttribute("aria-selected", "true");
+  await btn("Propose plan").click();
+  await expect(page.getByText("After 2, 3", { exact: true })).toBeVisible();
+  await tab("Backlog").click();
+  await expect(page.getByText("Your backlog is empty")).toBeVisible();
+  await tab("Agents").click();
+  await btn("Approve 4 subtasks").click();
+  await expect(page.getByRole("status")).toContainText("4 subtasks added");
+  await tab("Backlog").click();
+  await expect(page.getByRole("row")).toHaveCount(5);
+  await page.getByRole("button", { name: /Verify Deliver feature/ }).click();
+  await expect(page.getByText("Depends on (2)")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await tab("Agents").click();
+  await btn("Project policy").click();
+  await page
+    .getByRole("combobox", { name: "Maximum autonomy" })
+    .selectOption("1");
+  await btn("Save policy").click();
+  await expect(btn("Get suggestions")).toBeVisible();
+  await expect(btn("Propose plan")).toHaveCount(0);
+});
+test("Agent library · reusable skills, agent versions and disabling on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await btn("New skill").click();
+  await field("Skill name").fill("Test devices");
+  await field("Step title").fill("Try {task} on mobile");
+  await field("Step instructions").fill("Test a small screen");
+  await btn("Create skill").click();
+  await btn("New agent").click();
+  await field("Agent name").fill("Mobile QA");
+  await page.getByRole("checkbox", { name: /Test devices/ }).check();
+  await btn("Create agent").click();
+  await expect(page.getByRole("heading", { name: "Mobile QA" })).toBeVisible();
+  await field("Choose task for agent").selectOption({ index: 1 });
+  await btn("Propose plan").click();
+  await expect(page.getByText(/^Try .+ on mobile$/)).toBeVisible();
+  await btn("Reject").click();
+  await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+  await btn("Edit agent").click();
+  await page.getByRole("combobox", { name: "Autonomy" }).selectOption("0");
+  await btn("Save new version").click();
+  await expect(btn("Disabled")).toBeDisabled();
+  await btn("Edit agent").click();
+  await page.getByRole("combobox", { name: "Load version" }).selectOption("1");
+  await btn("Save new version").click();
+  await expect(btn("Propose plan")).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
