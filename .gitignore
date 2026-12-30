@@ -4,6 +4,10 @@ dist/
 test-results/
 playwright-report/
 .env*
+*.pfx
+*.p12
+*.key
+*.pem
 *.log
 *.tsbuildinfo
 .DS_Store

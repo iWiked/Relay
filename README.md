@@ -50,12 +50,23 @@ In [Google Cloud Clients](https://console.cloud.google.com/auth/clients), edit t
 | Authorized JavaScript origins | `http://127.0.0.1:4321` |
 | Authorized redirect URIs | `http://127.0.0.1:4321/api/auth/callback/google` |
 
-Use the exact origin in your browser. A different host or port is a different origin. The button can work while One Tap returns an origin error. Allow time for Google settings to propagate, then reload Relay. No new secret or paid identity service is required. [Google’s setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid) specifies HTTPS for One Tap. This project uses local HTTP, where the prompt may be unavailable. Relay always keeps the redirect button available.
+Use the exact address printed at startup. The redirect button can work while One Tap returns an origin error. Allow time for Google settings to propagate, then reload Relay. No new Google secret or paid identity service is required. [Google’s setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid) specifies HTTPS for One Tap. Relay keeps the manual redirect button available on both HTTP and HTTPS.
 
 - A first successful Google sign-in with a verified email creates a Relay user with a generated username and personal workspace. Both sign-in paths use the same Google subject identifier. Relay still checks two-factor authentication when enabled.
 - If an unlinked provider matches an existing email, sign in with the existing method and complete any second factor. Within ten minutes open **Account security → Sign-in methods → Link** and authorize the same verified address. This applies to Google and GitHub. Existing links need no changes.
 - [Automatic sign-in](https://developers.google.com/identity/gsi/web/guides/automatic-sign-in-sign-out) depends on prior consent, a Google session, account selection, browser privacy settings and FedCM cooldowns. Clicking or typing in the login form cancels One Tap. Signing out pauses prompts in this browser for ten minutes. Manual sign-in still works.
 - The sign-in screen loads Google's GIS script only when Google is configured and Relay offers a prompt. Relay sends the public client ID and a five-minute browser challenge. Better Auth verifies the Google ID token on the server. Restarting the server expires pending challenges. Refresh or use the button to try again.
+
+### Local HTTPS for One Tap
+
+HTTP remains the default. For a local HTTPS test, use the compiled app and a browser-trusted development certificate for `localhost` in a password-protected PFX file. Keep it outside the project. Relay does not install certificates or change the Windows trust store.
+
+1. On the same Google web client, add `https://localhost:4322` to **Authorized JavaScript origins** and `https://localhost:4322/api/auth/callback/google` to **Authorized redirect URIs**. Keep the existing HTTP entries.
+2. Run `npm run build`. In a dedicated shell, set `RELAY_TLS_PFX` to the certificate path and `RELAY_TLS_PASSPHRASE` to the password via a local secret manager or masked prompt. Leave `PORT` unset for the default HTTPS port.
+3. Stop the HTTP process before using the same database. Run `npm start` and open [Relay over HTTPS](https://localhost:4322/). Stop if the browser displays a certificate warning. Both modes bind only to the local machine. The test server uses its own HTTP origin.
+4. Use a browser signed into Google with Relay signed out. Check for a prompt or automatic login before interacting with the form. Success depends on Google consent, eligibility, browser policy and sign-out cooldowns.
+
+HTTPS changes the callback origin for **all** providers. Keep using the default HTTP mode for a GitHub OAuth app registered only for HTTP. To switch back, stop the HTTPS process and start Relay from a shell with neither TLS variable set. The two addresses have separate browser sessions.
 
 ### Environment configuration
 

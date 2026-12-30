@@ -47,8 +47,9 @@ function Add-RelayControl($type,$text,$x,$y,$width,$height) {
     $form.Controls.Add($control)
     return $control
 }
-$port = if ($env:PORT) { [int]$env:PORT } else { 4321 }
-$origin = 'http://127.0.0.1:' + $port
+$port = if ($env:PORT) { [int]$env:PORT } elseif ($env:RELAY_TLS_PFX) { 4322 } else { 4321 }
+$origin = if ($env:RELAY_TLS_PFX) { 'https://localhost:' + $port } else { 'http://127.0.0.1:' + $port }
+$origin = ([Uri]$origin).GetLeftPart([UriPartial]::Authority)
 $settings = Read-RelaySettings
 $fields = @{}
 function Add-RelayField($label,$key,$y,$masked) {

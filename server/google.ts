@@ -10,11 +10,16 @@ import {
 const challenge = "relay.google.challenge";
 const signedOut = "relay.google.signed_out";
 const lifetime = 5 * 60;
-const cookie = { path: "/", httpOnly: true, sameSite: "lax" } as const;
 
 // The browser receives only the public client ID and a one-use nonce.
 // Better Auth verifies the signed Google ID token, including that nonce.
 export function googlePrompt(clientId: string | undefined, origin: string) {
+  const cookie = {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: origin.startsWith("https:"),
+  } as const;
   const pending = new Map<string, number>();
   return {
     id: "relay-google",

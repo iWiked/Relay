@@ -46,8 +46,7 @@ function key(path: string) {
     });
   return readFileSync(path, "utf8").trim();
 }
-export function localConfig(port: number): Config {
-  const baseURL = "http://127.0.0.1:" + port;
+export function localConfig(baseURL: string): Config {
   const env = process.env;
   const { providers, inbox, deliver } = providerConfig({
     ...savedProviders(),

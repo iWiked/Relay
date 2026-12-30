@@ -223,6 +223,10 @@ test("Relay applies browser privacy defaults to successful and failed responses"
   const denied = await fetch(a.base + "workspace");
   assert.equal(ok.status, 200);
   assert.equal(denied.status, 401);
+  const wrongOrigin = await fetch(a.base + "workspace", {
+    headers: { origin: a.origin.replace("127.0.0.1", "localhost") },
+  });
+  assert.equal(wrongOrigin.status, 403);
   for (const { headers } of [ok, denied]) {
     assert.equal(headers.get("cache-control"), "no-store");
     assert.equal(headers.get("referrer-policy"), "strict-origin");
@@ -233,6 +237,53 @@ test("Relay applies browser privacy defaults to successful and failed responses"
     );
     assert.equal(headers.has("x-powered-by"), false);
   }
+});
+test("Google prompts use the configured HTTPS origin and secure cookies", async (t) => {
+  const baseURL = "https://localhost:4322";
+  const config: Config = {
+    baseURL,
+    secret: "test-only-local-https-configuration-0971",
+    providers: {
+      google: { clientId: "test-web-client", clientSecret: "test-only" },
+    },
+    deliver: async () => {},
+  };
+  await assert.rejects(
+    workspace(":memory:", { ...config, baseURL: "https://example.org" }),
+    /local origin/,
+  );
+  const store = await workspace(":memory:", config);
+  t.after(store.close);
+  const post = (route: string, origin: string) =>
+    store.auth.handler(
+      new Request(baseURL + "/api/auth/" + route, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: "{}",
+      }),
+    );
+  const prompt = await post("google/prompt", baseURL);
+  assert.equal(prompt.status, 200);
+  assert.equal((await prompt.json()).enabled, true);
+  assert.ok(
+    prompt.headers
+      .getSetCookie()
+      .some(
+        (c) => c.startsWith("relay.google.challenge=") && /; Secure/i.test(c),
+      ),
+  );
+  assert.equal(
+    (await post("google/prompt", "http://localhost:4322")).status,
+    403,
+  );
+  const signOut = await post("sign-out", baseURL);
+  assert.ok(
+    signOut.headers
+      .getSetCookie()
+      .some(
+        (c) => c.startsWith("relay.google.signed_out=") && /; Secure/i.test(c),
+      ),
+  );
 });
 test("a failed activity write rolls back the comment and keeps storage details private", async (t) => {
   const { default: Database } = await import("better-sqlite3");

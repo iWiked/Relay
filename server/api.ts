@@ -23,6 +23,13 @@ import { actions, inspect } from "../src/access";
 const number = z.coerce.number().int().positive();
 const revision = z.number().int().positive();
 export async function workspace(path: string, config: Config) {
+  const local = new URL(config.baseURL);
+  if (
+    !["127.0.0.1", "localhost"].includes(local.hostname) ||
+    !["http:", "https:"].includes(local.protocol) ||
+    local.origin !== config.baseURL
+  )
+    throw Error("Relay requires a local origin.");
   const db = new Database(path);
   db.exec(`
  CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT, goal TEXT, key TEXT UNIQUE, revision INTEGER DEFAULT 1);
@@ -304,10 +311,10 @@ export async function workspace(path: string, config: Config) {
       "Content-Security-Policy":
         "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
     });
-    const host = req.headers.host ?? "";
     if (
-      !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
-      (req.headers.origin && req.headers.origin !== "http://" + host)
+      req.headers.host !== local.host ||
+      req.protocol + ":" !== local.protocol ||
+      (req.headers.origin && req.headers.origin !== local.origin)
     ) {
       throw new Invalid("Local access only", 403);
     }

@@ -1,5 +1,6 @@
 import express from "express";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
 import { workspace } from "./api";
 import { localConfig, type Config } from "./identity";
 import { randomBytes } from "node:crypto";
@@ -7,20 +8,41 @@ import { seed } from "./sample";
 
 const dev = process.argv.includes("--dev");
 const testing = process.argv.includes("--test-workspace");
-const port = testing ? 4389 : Number(process.env.PORT || 4321);
+const pfx = testing ? undefined : process.env.RELAY_TLS_PFX;
+if (
+  !testing &&
+  (pfx !== undefined || process.env.RELAY_TLS_PASSPHRASE !== undefined) &&
+  (!pfx || !process.env.RELAY_TLS_PASSPHRASE)
+)
+  throw Error(
+    "Set both RELAY_TLS_PFX and RELAY_TLS_PASSPHRASE for local HTTPS.",
+  );
+if (dev && pfx) throw Error("Use npm run build and npm start for local HTTPS.");
+const port = testing ? 4389 : Number(process.env.PORT || (pfx ? 4322 : 4321));
+if (!Number.isInteger(port) || port < 1 || port > 65535)
+  throw Error("PORT must be an integer between 1 and 65535.");
+const baseURL = new URL(
+  (pfx ? "https://localhost:" : "http://127.0.0.1:") + port,
+).origin;
+const https = pfx
+  ? createHttpsServer({
+      pfx: readFileSync(pfx),
+      passphrase: process.env.RELAY_TLS_PASSPHRASE,
+    })
+  : undefined;
 if (!dev && !existsSync("dist/index.html"))
   throw Error("Run npm run build before starting Relay.");
 if (!testing) mkdirSync(".data", { recursive: true });
 let verification = "";
 const cfg: Config = testing
   ? {
-      baseURL: "http://127.0.0.1:" + port,
+      baseURL,
       secret: randomBytes(32).toString("hex"),
       deliver: async (m) => {
         verification = m.url;
       },
     }
-  : localConfig(port);
+  : localConfig(baseURL);
 const store = await workspace(testing ? ":memory:" : ".data/relay.sqlite", cfg);
 if (testing) {
   seed(store);
@@ -49,12 +71,18 @@ if (dev) {
       hmr: false,
       cors: false,
       fs: {
-        deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.data/**"],
+        deny: [
+          ".env",
+          ".env.*",
+          "*.{crt,pem,pfx,p12,key}",
+          "**/.git/**",
+          "**/.data/**",
+        ],
       },
     },
   });
   store.app.use(vite.middlewares);
 } else store.app.use(express.static("dist"));
-store.app.listen(port, "127.0.0.1", () =>
-  console.info("Relay at http://127.0.0.1:" + port),
-);
+const ready = () => console.info("Relay at " + baseURL);
+if (https) https.on("request", store.app).listen(port, "127.0.0.1", ready);
+else store.app.listen(port, "127.0.0.1", ready);
