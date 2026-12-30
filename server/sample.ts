@@ -190,6 +190,20 @@ export const fixtureModel: ModelProvider = {
     return {
       async generate(input) {
         return {
+          ...(input.exercise
+            ? {
+                file: {
+                  body: [
+                    "export function serializeCsv(headers, rows) {",
+                    '  const example = "<strong>CSV</strong>";',
+                    "  const escape = value => value.replaceAll('\"', '\"\"');",
+                    '  return [headers, ...rows].map(row => row.map(escape).join(",")).join("\\r\\n");',
+                    "}",
+                    "",
+                  ].join("\n"),
+                },
+              }
+            : {}),
           ...(input.brief
             ? {
                 brief: {
@@ -199,13 +213,14 @@ export const fixtureModel: ModelProvider = {
                 },
               }
             : {}),
-          summary: input.brief
-            ? []
-            : [
-                input.question
-                  ? "Check empty results and fields that contain commas."
-                  : "Confirm the release checklist.",
-              ],
+          summary:
+            input.brief || input.exercise
+              ? []
+              : [
+                  input.question
+                    ? "Check empty results and fields that contain commas."
+                    : "Confirm the release checklist.",
+                ],
           steps: input.planning
             ? [
                 {

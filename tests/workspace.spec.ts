@@ -2189,3 +2189,100 @@ test.describe(() => {
     ).toBeTruthy();
   });
 });
+
+async function draftPage(
+  page: import("@playwright/test").Page,
+  name: string,
+  mobile = false,
+) {
+  const { btn, open } = await workerPage(page, name);
+  await btn("Checklist workers").click();
+  await btn("Enable code drafts").click();
+  await expect(page.getByText("Code draft · Not granted")).toBeVisible();
+  await btn("New agent").click();
+  await page
+    .getByRole("combobox", { name: "Template", exact: true })
+    .selectOption({ label: "Developer" });
+  await page.getByLabel("Grant Code draft").check();
+  await btn("Create agent").click();
+  await expect(page.getByText("Code draft · Select a model")).toBeVisible();
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  await expect(page.getByText("Code draft · Enabled")).toBeVisible();
+  await open.first().click();
+  await btn("Assign worker").click();
+  const dialog = page.getByRole("dialog", {
+    name: "Worker assignment",
+    exact: true,
+  });
+  if (mobile) await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByLabel("Deliverable").selectOption("draft");
+  await dialog.getByText("Starter file", { exact: true }).click();
+  await expect(dialog.getByLabel("CSV starter")).toContainText("serializeCsv");
+  await dialog.getByLabel("Draft request").fill("Retain the header.");
+  await expect(dialog.getByLabel("Include task description")).not.toBeChecked();
+  await btn("Preview code draft").press("Enter");
+  const prompt = dialog.getByLabel("Outgoing code draft prompt");
+  await expect(prompt).toContainText("csv-v1");
+  await expect(prompt).toContainText("serializeCsv");
+  await expect(prompt).toContainText("Retain the header.");
+  await expect(prompt).not.toContainText("Quote CSV fields");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Send code draft to Ollama").press("Enter");
+  const result = dialog.getByRole("region", { name: "Code draft" });
+  await expect(result).toContainText("csv.js · csv-v1");
+  await expect(result).toContainText("Untested");
+  await expect(result.getByLabel("Line changes")).toContainText(
+    '+   const example = "<strong>CSV</strong>";',
+  );
+  await btn("Starter").press("Enter");
+  await expect(result.locator("pre")).not.toContainText("escape");
+  await btn("Proposed file").press("Enter");
+  await expect(result.locator("pre")).toContainText("<strong>CSV</strong>");
+  await expect(result.locator("pre strong")).toHaveCount(0);
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  return { btn, dialog };
+}
+test("Worker draft · inspect changes and reopen an accepted, untested file without updating the task", async ({
+  page,
+}) => {
+  const { btn, dialog } = await draftPage(page, "Review a file");
+  await btn("Accept code draft").press("Enter");
+  await expect(
+    dialog.getByText(/Developer · Code draft · Untested · Accepted/),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("combobox", { name: "Status", exact: true }),
+  ).toHaveValue("Backlog");
+  await btn("Assign worker").click();
+  await dialog
+    .getByText(/Developer · Code draft · Untested · Accepted/)
+    .click();
+  await expect(dialog.getByLabel("Line changes")).toContainText("escape");
+  await expect(btn("Accept code draft")).toHaveCount(0);
+});
+
+test("Worker draft · mobile file views fit and rejection records a reason", async ({
+  page,
+}) => {
+  const { btn, dialog } = await draftPage(page, "Mobile draft", true);
+  await btn("Changes").press("Enter");
+  await dialog
+    .getByLabel("Rejection reason (optional)")
+    .fill("Also escape commas.");
+  await btn("Reject code draft").click();
+  await dialog
+    .getByText(/Developer · Code draft · Untested · Rejected/)
+    .click();
+  await expect(dialog).toContainText("Also escape commas.");
+});

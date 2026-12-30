@@ -1,3 +1,4 @@
+import { replacement } from "./draft";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { Request } from "express";
@@ -14,7 +15,11 @@ type Source = {
   latest?: number;
 };
 type Command = BriefInput &
-  ({ op: "previewBrief" } | { op: "confirmBrief"; ticket: string });
+  (
+    | { op: "previewBrief" }
+    | { op: "previewDraft" }
+    | { op: "confirmBrief" | "confirmDraft"; ticket: string }
+  );
 type State = BriefAttempt["status"];
 type Row = Omit<BriefAttempt, "canCancel" | "canRetry" | "notes"> & {
   notes: string;
@@ -28,7 +33,7 @@ function hash(value: unknown) {
 }
 function stale(): never {
   throw new Invalid(
-    "Brief inputs changed or expired. Refresh worker activity and preview again.",
+    "Worker inputs changed or expired. Refresh worker activity and preview again.",
     409,
   );
 }
@@ -63,8 +68,16 @@ export function briefService(
  resultId INTEGER UNIQUE REFERENCES worker_checklists(id) ON DELETE CASCADE,
  UNIQUE(projectId,requestId));
  CREATE INDEX IF NOT EXISTS worker_brief_task ON worker_briefs(projectId,taskId,id);
- UPDATE worker_briefs SET status='Failed',reason='Relay restarted before the brief completed.',finished=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE status='Running';
+ UPDATE worker_briefs SET status='Failed',reason='Relay restarted before the worker completed.',finished=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE status='Running';
  `);
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('worker_briefs') WHERE name='fixtureVersion'",
+      )
+      .get()
+  )
+    db.exec("ALTER TABLE worker_briefs ADD COLUMN fixtureVersion TEXT");
   let occupied = false;
   const used = (pid: number, key: string) =>
     db
@@ -79,7 +92,11 @@ export function briefService(
     pid: number,
     taskId: number,
     canAssign: boolean,
-    eligible: (agentId: string, snapshot: string) => boolean,
+    eligible: (
+      agentId: string,
+      snapshot: string,
+      fixtureVersion?: string,
+    ) => boolean,
   ): BriefAttempt[] {
     const rows = db
       .prepare(
@@ -90,6 +107,7 @@ export function briefService(
     const manage = s.access(c, pid);
     return rows.map((r) => ({
       id: r.id,
+      fixtureVersion: r.fixtureVersion ?? undefined,
       handoffSource: r.handoffSource ?? undefined,
       requestId: r.actor === c.actor.id ? r.requestId : undefined,
       by: r.by,
@@ -109,7 +127,7 @@ export function briefService(
         (manage || (canAssign && r.actor === c.actor.id)),
       canRetry:
         canAssign &&
-        eligible(r.agentId, r.snapshot) &&
+        eligible(r.agentId, r.snapshot, r.fixtureVersion) &&
         r.attempt < 3 &&
         !retried.has(r.id) &&
         ["Failed", "Discarded", "Cancelled"].includes(r.status),
@@ -131,7 +149,9 @@ export function briefService(
     if (!write.changes) stale();
     s.audit(
       c,
-      "Worker brief " + status.toLowerCase(),
+      (lookup(pid, id)?.fixtureVersion
+        ? "Worker code draft "
+        : "Worker brief ") + status.toLowerCase(),
       String(id),
       "Running",
       status,
@@ -144,13 +164,13 @@ export function briefService(
     if (!s.access(c, pid)) {
       if (row.actor !== c.actor.id)
         throw new Invalid(
-          "Only the requester or an agent manager can cancel this brief.",
+          "Only the requester or an agent manager can cancel this request.",
           403,
         );
       check(c, "runAgents", pid);
       check(c, "editTasks", pid);
     }
-    finish(c, pid, id, "Cancelled", "Cancelled by a person. No brief saved.");
+    finish(c, pid, id, "Cancelled", "Cancelled by a person. No result saved.");
     // Drain any in-flight Ollama call under the shared lock. Disconnecting
     // the HTTP client would not confirm that generation had stopped.
     return { id, status: "Cancelled" };
@@ -172,7 +192,11 @@ export function briefService(
     function replay() {
       const prior = used(pid, input.requestId);
       if (!prior) return;
-      if (input.op !== "confirmBrief" || prior.receipt !== receipt) stale();
+      if (
+        (input.op !== "confirmBrief" && input.op !== "confirmDraft") ||
+        prior.receipt !== receipt
+      )
+        stale();
       return { id: prior.id, status: prior.status, resultId: prior.resultId };
     }
     function build(actor: Context, running?: number) {
@@ -183,6 +207,7 @@ export function briefService(
       if (
         input.retryOf &&
         (!attempt ||
+          (attempt.fixtureVersion ?? undefined) !== input.fixtureVersion ||
           (attempt.handoffSource ?? undefined) !== input.handoff?.sourceId ||
           attempt.taskId !== input.taskId ||
           attempt.agentId !== input.agentId ||
@@ -210,7 +235,7 @@ export function briefService(
       )
         stale();
       const scope = hash([
-        "brief",
+        input.fixtureVersion ? "draft" : "brief",
         pid,
         actor.id,
         actor.actor.id,
@@ -251,11 +276,12 @@ export function briefService(
             "The project's daily Ollama allowance is used up.",
             429,
           );
-        if (input.op === "previewBrief") {
+        if (input.op === "previewBrief" || input.op === "previewDraft") {
           const { ticket } = s.tickets.preview(session, next.scope, prompt);
           return {
             preview: {
               ticket,
+              fixture: next.payload.exercise?.fixture,
               remaining,
               content: prompt.content,
               model: prompt.model,
@@ -276,8 +302,8 @@ export function briefService(
         const id = Number(
           db
             .prepare(
-              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?)`,
+              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?)`,
             )
             .run(
               pid,
@@ -296,11 +322,14 @@ export function briefService(
               input.retryOf ?? null,
               next.attempt,
               input.handoff?.sourceId ?? null,
+              input.fixtureVersion ?? null,
             ).lastInsertRowid,
         );
         s.audit(
           fresh,
-          "Worker brief requested",
+          input.fixtureVersion
+            ? "Worker code draft requested"
+            : "Worker brief requested",
           String(id),
           String(input.taskId),
           input.agentId,
@@ -335,24 +364,28 @@ export function briefService(
         stale();
       validating = false;
       const draft = await model.generate(ready.payload, prompt);
-      const text = briefText.parse(draft.brief);
+      const fixture = ready.payload.exercise?.fixture;
       if (
+        (fixture ? draft.brief !== undefined : draft.file !== undefined) ||
         draft.steps.length ||
         draft.summary.length ||
         draft.usage.provider !== "Ollama" ||
         draft.usage.model !== prompt.model
       )
-        throw new Error("Invalid brief");
+        throw new Error("Invalid worker response");
+      const meta = {
+        usage: draft.usage,
+        settingsRevision: ready.ai.revision,
+        attemptId: id,
+      };
       const result = JSON.stringify({
         ...ready.base,
-        brief: {
-          text,
-          usage: draft.usage,
-          settingsRevision: ready.ai.revision,
-          attemptId: id,
-        },
+        ...(fixture
+          ? { draft: { ...meta, fixture, body: replacement(draft.file) } }
+          : { brief: { ...meta, text: briefText.parse(draft.brief) } }),
       });
-      if (Buffer.byteLength(result) > 8192) throw new Error("Brief too large");
+      if (Buffer.byteLength(result) > 8192)
+        throw new Error("Worker result too large");
       validating = true;
       const final = await s.refresh(req, c.id);
       return db
@@ -385,8 +418,10 @@ export function briefService(
       const live = lookup(pid, id);
       if (live?.status === "Cancelled") return { id, status: "Cancelled" };
       const reason = validating
-        ? "Access or context changed, or the preview expired. No brief saved."
-        : "Ollama did not return a valid brief. Check the model or shorten the request.";
+        ? "Access or context changed, or the preview expired. No result saved."
+        : input.fixtureVersion
+          ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
+          : "Ollama did not return a valid brief. Check the model or shorten the request.";
       if (live?.status === "Running")
         db.transaction(() =>
           finish(c, pid, id, validating ? "Discarded" : "Failed", reason),

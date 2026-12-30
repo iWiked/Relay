@@ -250,6 +250,11 @@ export function agentService(
   ) {
     const old = lib.agents.find((a) => a.id === input.id);
     if ((input.id && !old) || input.version !== (old?.version ?? 0)) conflict();
+    if (input.body.codeDraft && !old?.codeDraft && !workerPolicy(pid).drafts)
+      throw new Invalid(
+        "An owner must enable code drafts before granting access.",
+        409,
+      );
     if (input.body.brief && !old?.brief && !workerPolicy(pid).briefs)
       throw new Invalid(
         "An owner must enable Ollama briefs before granting access.",

@@ -1,6 +1,14 @@
 import type { NoteRef } from "./memory";
 import type { ModelUsage } from "./agents";
+export type Exercise = {
+  version: string;
+  file: string;
+  instructions: string;
+  starter: string;
+};
+export type ChangeLine = { kind: "same" | "removed" | "added"; text: string };
 export type WorkerPolicy = {
+  drafts?: boolean;
   enabled: boolean;
   revision: number;
   briefs?: boolean;
@@ -32,13 +40,24 @@ export type WorkerTrace = {
   id: number;
   agent: string;
   by: string;
-  kind: "Brief" | "Checklist";
+  kind: "Brief" | "Checklist" | "Code draft" | "Draft attempt";
+  draftAttempt?: Pick<
+    BriefAttempt,
+    | "id"
+    | "model"
+    | "fixtureVersion"
+    | "status"
+    | "reason"
+    | "retryOf"
+    | "created"
+  >;
   stale: string;
   decision: WorkerRecord["decision"];
   transfer?: Transfer;
   attempts: string[];
 };
 export type BriefAttempt = {
+  fixtureVersion?: string;
   handoffSource?: number;
   id: number;
   requestId?: string;
@@ -57,8 +76,12 @@ export type BriefAttempt = {
   notes: NoteRef[];
   reason: string;
 };
-export type BriefInput = ChecklistInput & { retryOf?: number };
+export type BriefInput = ChecklistInput & {
+  retryOf?: number;
+  fixtureVersion?: string;
+};
 export type BriefPreview = {
+  fixture?: Exercise;
   ticket: string;
   content: string;
   model: string;
@@ -106,6 +129,13 @@ export type Checklist = {
   checks: ChecklistItem[];
   noteSourceRevisions?: (number | null)[];
   notes?: NoteRef[];
+  draft?: {
+    fixture: Exercise;
+    body: string;
+    usage: ModelUsage;
+    settingsRevision: number;
+    attemptId: number;
+  };
   brief?: {
     text: BriefText;
     usage: ModelUsage;
@@ -124,6 +154,7 @@ export type ChecklistPreview = {
   skills: string[];
 };
 export type WorkerRecord = Checklist & {
+  changes?: ChangeLine[];
   handoff?: Transfer;
   outgoing?: Transfer;
   id: number;
@@ -152,8 +183,10 @@ export type WorkerActivity = {
     version: number;
     reason: string;
     briefReason: string;
+    draftReason: string;
   }[];
   briefs: boolean;
+  fixture?: Exercise;
   model: string;
   attempts: BriefAttempt[];
   history: WorkerRecord[];

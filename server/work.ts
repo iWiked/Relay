@@ -1,3 +1,4 @@
+import { csv, changes } from "./draft";
 import { handoffService, handoff } from "./handoff";
 import type { WorkerTrace } from "../src/work";
 import { briefService } from "./brief";
@@ -44,6 +45,7 @@ const commands = z.discriminatedUnion("op", [
     revision: z.number().int().nonnegative(),
     enabled: z.boolean(),
     briefs: z.boolean().optional(),
+    drafts: z.boolean().optional(),
   }),
   z.strictObject({
     op: z.literal("previewBrief"),
@@ -53,6 +55,19 @@ const commands = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("confirmBrief"),
     ...assignment,
+    retryOf: id.optional(),
+    ticket: z.uuid(),
+  }),
+  z.strictObject({
+    op: z.literal("previewDraft"),
+    ...assignment,
+    fixtureVersion: z.literal(csv.version),
+    retryOf: id.optional(),
+  }),
+  z.strictObject({
+    op: z.literal("confirmDraft"),
+    ...assignment,
+    fixtureVersion: z.literal(csv.version),
     retryOf: id.optional(),
     ticket: z.uuid(),
   }),
@@ -194,16 +209,28 @@ export function workerRoutes(
     db.exec(
       "ALTER TABLE worker_policy ADD COLUMN briefs INTEGER NOT NULL DEFAULT 0",
     );
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('worker_policy') WHERE name='drafts'",
+      )
+      .get()
+  )
+    db.exec(
+      "ALTER TABLE worker_policy ADD COLUMN drafts INTEGER NOT NULL DEFAULT 0",
+    );
   function policy(pid: number): WorkerPolicy {
     const row = db
       .prepare(
-        "SELECT enabled,briefs,revision FROM worker_policy WHERE projectId=?",
+        "SELECT enabled,briefs,drafts,revision FROM worker_policy WHERE projectId=?",
       )
       .get(pid) as
-      { enabled: number; briefs: number; revision: number } | undefined;
+      | { enabled: number; briefs: number; drafts: number; revision: number }
+      | undefined;
     return {
       enabled: !!row?.enabled,
       revision: row?.revision ?? 0,
+      ...(row?.drafts ? { drafts: true } : {}),
       ...(row?.briefs ? { briefs: true } : {}),
     };
   }
@@ -286,6 +313,13 @@ export function workerRoutes(
           : !ai.model
             ? "Choose a local model in AI settings"
             : routeError;
+      const draftReason = !config.drafts
+        ? "Code drafts are disabled"
+        : !agent.codeDraft
+          ? "Code draft permission required"
+          : !ai.model
+            ? "Choose a local model in AI settings"
+            : routeError;
       const inputs: Checklist["inputs"] = {
         planId: source?.runId ?? 0,
         step: source?.step ?? 0,
@@ -311,6 +345,7 @@ export function workerRoutes(
         inputs,
         reason,
         briefReason,
+        draftReason,
       };
     });
     const rows = db
@@ -326,13 +361,27 @@ export function workerRoutes(
         s.tickets.resolveWithSources(pid, result.agentId, result.notes);
       return {
         ...result,
+        ...(result.draft
+          ? {
+              changes: changes(result.draft.fixture.starter, result.draft.body),
+            }
+          : {}),
         id: row.id,
         created: row.created,
         revision: row.revision,
         by: row.requester,
         stale:
           blocker ||
-          (result.brief ? match?.briefReason : match?.reason) ||
+          (result.draft &&
+          (result.draft.fixture.version !== csv.version ||
+            result.draft.settingsRevision !== ai.revision)
+            ? "Exercise or model settings changed."
+            : "") ||
+          (result.draft
+            ? match?.draftReason
+            : result.brief
+              ? match?.briefReason
+              : match?.reason) ||
           (result.brief && result.brief.settingsRevision !== ai.revision
             ? "Model settings changed."
             : "") ||
@@ -373,22 +422,26 @@ export function workerRoutes(
             }
           : null,
       briefs: !!config.briefs,
+      fixture: config.drafts ? csv : undefined,
       model: ai.model,
       attempts: briefs.history(
         c,
         pid,
         taskId,
         canAssign,
-        (agentId, snapshot) =>
+        (agentId, snapshot, fixtureVersion) =>
           !blocker &&
           choices.some(
             (choice) =>
               choice.agent.id === agentId &&
-              !choice.briefReason &&
+              (fixtureVersion
+                ? fixtureVersion === csv.version && !choice.draftReason
+                : !choice.briefReason) &&
               choice.snapshot === snapshot,
           ),
       ),
-      workers: choices.map(({ agent, reason, briefReason }) => ({
+      workers: choices.map(({ agent, reason, briefReason, draftReason }) => ({
+        draftReason,
         briefReason,
         id: agent.id,
         name: agent.name,
@@ -424,7 +477,7 @@ export function workerRoutes(
     const choice = choices.find((x) => x.agent.id === input.agentId);
     if (
       !choice ||
-      choice.briefReason ||
+      (input.fixtureVersion ? choice.draftReason : choice.briefReason) ||
       choice.agent.version !== input.version ||
       task.revision !== input.revision ||
       !activity.source
@@ -452,6 +505,10 @@ export function workerRoutes(
       notes: input.notes,
       noteSourceRevisions: notes?.revisions,
     };
+    const request = {
+      request: input.criterion,
+      ...(excerpt ? { excerpt } : {}),
+    };
     const payload = {
       ...modelInput(
         agent,
@@ -464,7 +521,9 @@ export function workerRoutes(
         false,
         notes?.texts,
       ),
-      brief: { request: input.criterion, ...(excerpt ? { excerpt } : {}) },
+      ...(input.fixtureVersion
+        ? { exercise: { fixture: csv, ...request } }
+        : { brief: request }),
     };
     return { snapshot, base, payload, latest: activity.history[0]?.id };
   }
@@ -526,6 +585,38 @@ export function workerRoutes(
     const trace: WorkerTrace[] = [];
     for (const { taskId, step } of steps) {
       const { activity } = load(c, pid, taskId);
+      // Keep standalone attempts visible even when no result was produced.
+      // Handoff attempts already belong to the source's transfer edge.
+      const drafts = new Map<number, WorkerTrace["draftAttempt"]>();
+      for (const a of activity.attempts.slice().reverse()) {
+        if (!a.fixtureVersion) continue;
+        const { id, model, fixtureVersion, status, reason, retryOf, created } =
+          a;
+        const draftAttempt = {
+          id,
+          model,
+          fixtureVersion,
+          status,
+          reason,
+          retryOf,
+          created,
+        };
+        drafts.set(id, draftAttempt);
+        if (!a.resultId && !a.handoffSource) {
+          trace.push({
+            taskId,
+            step,
+            id,
+            agent: a.agent,
+            by: a.by,
+            kind: "Draft attempt",
+            draftAttempt,
+            stale: "",
+            decision: null,
+            attempts: [],
+          });
+        }
+      }
       for (const result of activity.history.slice().reverse()) {
         trace.push({
           taskId,
@@ -534,15 +625,31 @@ export function workerRoutes(
           agent: result.agent,
           by: result.by,
           decision: result.decision,
-          kind: result.brief ? "Brief" : "Checklist",
+          kind: result.draft
+            ? "Code draft"
+            : result.brief
+              ? "Brief"
+              : "Checklist",
+          draftAttempt: result.draft
+            ? drafts.get(result.draft.attemptId)
+            : undefined,
           transfer: result.outgoing,
           stale: result.stale,
           attempts: result.outgoing
             ? activity.attempts
                 .filter((a) => a.handoffSource === result.id)
                 .reverse()
-                .map(
-                  (a) => "Attempt #" + a.id + " · " + a.status + " · " + a.by,
+                .map((a) =>
+                  [
+                    "Attempt #" + a.id,
+                    a.fixtureVersion,
+                    a.status,
+                    a.by,
+                    a.retryOf && "Retry of #" + a.retryOf,
+                    a.reason,
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
                 )
             : [],
         });
@@ -562,7 +669,7 @@ export function workerRoutes(
     pid: number,
     input: Exclude<
       z.infer<typeof commands>,
-      { op: "previewBrief" | "confirmBrief" }
+      { op: "previewBrief" | "confirmBrief" | "previewDraft" | "confirmDraft" }
     >,
   ) {
     s.access(c, pid);
@@ -571,21 +678,23 @@ export function workerRoutes(
         throw new Invalid("Only owners can enable workers.", 403);
       const before = policy(pid);
       if (before.revision !== input.revision) changed();
+      const enabledDrafts = input.enabled && (input.drafts ?? !!before.drafts);
       const enabledBriefs = input.enabled && (input.briefs ?? !!before.briefs);
       db.prepare(
-        "INSERT INTO worker_policy(projectId,revision,enabled,briefs) VALUES(?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,briefs=excluded.briefs",
+        "INSERT INTO worker_policy(projectId,revision,enabled,briefs,drafts) VALUES(?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,briefs=excluded.briefs,drafts=excluded.drafts",
       ).run(
         pid,
         input.revision + 1,
         Number(input.enabled),
         Number(enabledBriefs),
+        Number(enabledDrafts),
       );
       s.audit(
         c,
         "Worker policy changed",
         String(pid),
-        JSON.stringify([before.enabled, !!before.briefs]),
-        JSON.stringify([input.enabled, enabledBriefs]),
+        JSON.stringify([before.enabled, !!before.briefs, !!before.drafts]),
+        JSON.stringify([input.enabled, enabledBriefs, enabledDrafts]),
         pid,
       );
       return policy(pid);
@@ -624,7 +733,11 @@ export function workerRoutes(
       if (!update.changes) changed();
       s.audit(
         c,
-        item.brief ? "Worker brief decided" : "Worker checklist decided",
+        item.draft
+          ? "Worker code draft decided"
+          : item.brief
+            ? "Worker brief decided"
+            : "Worker checklist decided",
         String(item.id),
         "Pending",
         decision.accepted ? "Accepted" : "Rejected",
@@ -746,7 +859,12 @@ export function workerRoutes(
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
     const input = commands.parse(req.body);
-    if (input.op === "previewBrief" || input.op === "confirmBrief") {
+    if (
+      input.op === "previewDraft" ||
+      input.op === "confirmDraft" ||
+      input.op === "previewBrief" ||
+      input.op === "confirmBrief"
+    ) {
       res.json(await briefs.run(req, c, pid, input));
       return;
     }

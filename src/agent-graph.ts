@@ -194,6 +194,36 @@ export function trace(
   const incoming = new Map<number, string>();
   for (const row of work) {
     if (run.decision?.created[row.step] !== row.taskId) continue;
+    const attempt = row.draftAttempt;
+    const draftDetails = attempt
+      ? [
+          "Attempt #" +
+            attempt.id +
+            " · " +
+            attempt.status +
+            " · " +
+            attempt.fixtureVersion,
+          attempt.model + " · " + new Date(attempt.created).toLocaleString(),
+          ...(attempt.retryOf ? ["Retry of #" + attempt.retryOf] : []),
+          ...(attempt.reason ? [attempt.reason] : []),
+        ]
+      : [];
+    if (row.kind === "Draft attempt" && attempt) {
+      nodes.push({
+        id: "draft-attempt-" + attempt.id,
+        kind: "worker",
+        taskId: row.taskId,
+        title: row.agent + " · Draft attempt #" + attempt.id,
+        label: attempt.status,
+        parents: [
+          attempt.retryOf
+            ? "draft-attempt-" + attempt.retryOf
+            : stepId(row.step),
+        ],
+        detail: ["Requested by " + row.by, ...draftDetails],
+      });
+      continue;
+    }
     const id = "result-" + row.id;
     const decision = row.decision;
     const state = decision
@@ -206,10 +236,18 @@ export function trace(
       kind: "worker",
       taskId: row.taskId,
       title: row.agent + " · " + row.kind + " #" + row.id,
-      label: row.stale ? "Historical" : state,
-      parents: [incoming.get(row.id) ?? stepId(row.step)],
+      label:
+        (row.stale ? "Historical" : state) +
+        (row.kind === "Code draft" ? " · Untested" : ""),
+      parents: [
+        incoming.get(row.id) ??
+          (attempt?.retryOf
+            ? "draft-attempt-" + attempt.retryOf
+            : stepId(row.step)),
+      ],
       detail: [
         "Requested by " + row.by,
+        ...draftDetails,
         ...(decision ? [state + " by " + decision.by] : []),
         ...(row.stale ? [row.stale] : []),
       ],

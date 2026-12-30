@@ -93,13 +93,17 @@ export function AttemptHistory({
   retry?: (attempt: BriefAttempt) => void;
 }) {
   if (!attempts.length) return null;
+  const title = attempts.some((a) => a.fixtureVersion)
+    ? "Model attempts"
+    : "Brief attempts";
   return (
-    <section className="workerHistory" aria-label="Brief attempts">
-      <h3>Brief attempts</h3>
+    <section className="workerHistory" aria-label={title}>
+      <h3>{title}</h3>
       {attempts.map((a) => (
         <details key={a.id}>
           <summary>
-            #{a.id} · {a.agent} · {a.status} · {a.attempt} of 3
+            #{a.id} · {a.agent} · {a.fixtureVersion ? "Code draft · " : ""}
+            {a.status} · {a.attempt} of 3
           </summary>
           <small>
             {a.by} · {a.model} · {new Date(a.created).toLocaleString()}
@@ -118,7 +122,7 @@ export function AttemptHistory({
           {a.reason && <p>{a.reason}</p>}
           {a.canRetry && retry && (
             <button className="outline" onClick={() => retry(a)}>
-              Retry brief
+              {a.fixtureVersion ? "Retry code draft" : "Retry brief"}
             </button>
           )}
           {!a.canRetry &&

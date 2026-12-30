@@ -747,6 +747,20 @@ export function Agents({
                           : "Enabled"}
                 </small>
               )}
+              {(panel.workers.drafts || agent.codeDraft) && (
+                <small>
+                  Code draft ·{" "}
+                  {!panel.workers.drafts
+                    ? "Project disabled"
+                    : !agent.codeDraft
+                      ? "Not granted"
+                      : cap !== 2
+                        ? "Requires level 2"
+                        : !ai.model
+                          ? "Select a model"
+                          : "Enabled"}
+                </small>
+              )}
               {panel.triggerErrors[agent.id] && (
                 <div role="alert">
                   Last automatic run · {panel.triggerErrors[agent.id]}
@@ -1019,12 +1033,13 @@ export function Agents({
             showWorkers(false);
             clear();
           }}
-          save={async (enabled, briefs) => {
+          save={async (enabled, briefs, drafts) => {
             const result = await change(path + "/work", {
               op: "policy",
               revision: panel.workers.revision,
               enabled,
               briefs,
+              drafts,
             });
             if (result) {
               showWorkers(false);

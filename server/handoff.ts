@@ -109,6 +109,7 @@ export function handoffService(db: Database.Database) {
     if (
       !source ||
       source.handoff ||
+      source.draft ||
       !source.decision?.accepted ||
       source.stale ||
       source.revision !== ref.revision ||

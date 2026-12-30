@@ -1,3 +1,4 @@
+import { ExercisePreview, DraftResult } from "./agent-draft";
 import { useEffect, useRef, useState } from "react";
 import { ExcerptPicker, TransferCard } from "./agent-handoff";
 import type { Excerpt } from "./work";
@@ -23,7 +24,7 @@ export function WorkerSettings({
   error,
 }: {
   policy: WorkerPolicy;
-  save: (enabled: boolean, briefs: boolean) => void;
+  save: (enabled: boolean, briefs: boolean, drafts: boolean) => void;
   busy: boolean;
   close: () => void;
   error: string;
@@ -56,9 +57,20 @@ export function WorkerSettings({
             <button
               className="outline"
               disabled={busy}
-              onClick={() => save(true, !policy.briefs)}
+              onClick={() => save(true, !policy.briefs, !!policy.drafts)}
             >
               {policy.briefs ? "Disable Ollama briefs" : "Enable Ollama briefs"}
+            </button>
+            <p>
+              Code drafts use local Ollama to propose a replacement for the
+              bundled CSV exercise. They never write files or run code.
+            </p>
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() => save(true, !!policy.briefs, !policy.drafts)}
+            >
+              {policy.drafts ? "Disable code drafts" : "Enable code drafts"}
             </button>
           </>
         )}
@@ -70,7 +82,7 @@ export function WorkerSettings({
           <button
             className="primary"
             disabled={busy}
-            onClick={() => save(!policy.enabled, false)}
+            onClick={() => save(!policy.enabled, false, false)}
           >
             {policy.enabled ? "Disable workers" : "Enable workers"}
           </button>
@@ -118,7 +130,13 @@ function RecordDetails({
           follow={follow}
         />
       )}
-      {item.brief ? <BriefResult item={item} /> : <Checks item={item} />}
+      {item.draft ? (
+        <DraftResult item={item} />
+      ) : item.brief ? (
+        <BriefResult item={item} />
+      ) : (
+        <Checks item={item} />
+      )}
       {item.notes?.length && (
         <small>
           Selected notes · {item.notes.map((n) => "#" + n.id).join(", ")}
@@ -240,7 +258,11 @@ export function WorkerDialog({
   const [busy, wait] = useState(false);
   const [error, report] = useState("");
   const [selected, select] = useState("");
-  const [brief, mode] = useState(false);
+  type Mode = "checklist" | "brief" | "draft";
+  const [deliverable, mode] = useState<Mode>("checklist");
+  const drafting = deliverable === "draft";
+  const localMode = deliverable !== "checklist";
+  const modelLabel = drafting ? "code draft" : "brief";
   const [picked, pick] = useState<NoteRef[]>([]);
   const [retry, setRetry] = useState<BriefAttempt>();
   const [sourceId, setSource] = useState<number>();
@@ -248,7 +270,12 @@ export function WorkerDialog({
   const source = data?.history.find((h) => h.id === sourceId);
   const available =
     data?.history.filter(
-      (h) => h.decision?.accepted && !h.stale && !h.handoff && !h.outgoing,
+      (h) =>
+        h.decision?.accepted &&
+        !h.draft &&
+        !h.stale &&
+        !h.handoff &&
+        !h.outgoing,
     ) ?? [];
   const body = useRef<HTMLDivElement>(null);
   function follow(id: number) {
@@ -282,14 +309,25 @@ export function WorkerDialog({
       reason:
         source?.agentId === a.id
           ? "Choose a different worker"
-          : brief
-            ? a.briefReason
-            : a.reason,
+          : drafting
+            ? a.draftReason
+            : localMode
+              ? a.briefReason
+              : a.reason,
     })) ?? [];
   const worker =
     workers.find((a) => a.id === selected && !a.reason) ??
     (retry ? undefined : workers.find((a) => !a.reason));
-  const label = pending?.brief ? "brief" : "checklist";
+  const activeLabel = running
+    ? running.fixtureVersion
+      ? "code draft"
+      : "brief"
+    : modelLabel;
+  const label = pending?.draft
+    ? "code draft"
+    : pending?.brief
+      ? "brief"
+      : "checklist";
   const prior = data?.history.filter((h) => h !== pending) ?? [];
   useEffect(() => {
     let active = true;
@@ -309,7 +347,8 @@ export function WorkerDialog({
           pick([]);
           setRetry(undefined);
           announce(
-            "Brief cancelled. The attempt counts and Ollama may still be busy.",
+            (cancelled.fixtureVersion ? "Code draft" : "Brief") +
+              " cancelled. The attempt counts and Ollama may still be busy.",
           );
         }
         setData(d);
@@ -334,7 +373,7 @@ export function WorkerDialog({
   useEffect(() => {
     title.current?.focus();
   }, [preview, !!data, pending?.id, running?.id, error, retry]);
-  function changeMode(value: boolean, attempt?: BriefAttempt, from?: number) {
+  function changeMode(value: Mode, attempt?: BriefAttempt, from?: number) {
     const link = attempt?.handoffSource
       ? data?.history.find((h) => h.id === attempt.handoffSource)?.outgoing
       : undefined;
@@ -347,11 +386,15 @@ export function WorkerDialog({
     edit("");
     report("");
     announce("");
-    toggle(!value && !from);
+    toggle(value === "checklist" && !from);
   }
   useEffect(() => {
-    if (brief && data?.briefs === false) changeMode(false);
-  }, [brief, data?.briefs]);
+    if (
+      data &&
+      ((deliverable === "brief" && !data.briefs) || (drafting && !data.fixture))
+    )
+      changeMode("checklist");
+  }, [deliverable, drafting, data]);
   function reset() {
     clearSource();
     report("");
@@ -370,7 +413,8 @@ export function WorkerDialog({
       send(false);
       reset();
       announce(
-        "Brief cancelled. The attempt counts and Ollama may still be busy.",
+        (running?.fixtureVersion ? "Code draft" : "Brief") +
+          " cancelled. The attempt counts and Ollama may still be busy.",
       );
     } catch (e) {
       report(message(e));
@@ -391,6 +435,7 @@ export function WorkerDialog({
           throw Error("Select an excerpt before previewing.");
         const input: BriefInput = {
           handoff: excerpt,
+          fixtureVersion: drafting ? data.fixture?.version : undefined,
           notes: picked.length ? picked : undefined,
           retryOf: retry?.id,
           taskId,
@@ -403,7 +448,14 @@ export function WorkerDialog({
         };
         const value = await request<ChecklistPreview | BriefPreview>(
           path,
-          { op: brief ? "previewBrief" : "preview", ...input },
+          {
+            op: drafting
+              ? "previewDraft"
+              : localMode
+                ? "previewBrief"
+                : "preview",
+            ...input,
+          },
           space,
         );
         show({ input, value });
@@ -420,7 +472,11 @@ export function WorkerDialog({
             path,
             {
               ...preview.input,
-              op: local ? "confirmBrief" : "confirm",
+              op: preview.input.fixtureVersion
+                ? "confirmDraft"
+                : local
+                  ? "confirmBrief"
+                  : "confirm",
               ticket: preview.value.ticket,
             },
             space,
@@ -430,8 +486,8 @@ export function WorkerDialog({
           announce(
             local
               ? response.status === "Completed"
-                ? "Brief ready for a decision."
-                : "Brief · " + response.status
+                ? (drafting ? "Code draft" : "Brief") + " ready for a decision."
+                : (drafting ? "Code draft" : "Brief") + " · " + response.status
               : "Checklist ready for a decision.",
           );
           reset();
@@ -460,11 +516,13 @@ export function WorkerDialog({
           space,
         );
         announce(
-          accepted
-            ? (pending.brief ? "Brief" : "Checklist") +
-                " accepted. The task is unchanged."
-            : (pending.brief ? "Brief" : "Checklist") +
-                " rejected. The task is unchanged.",
+          (pending.draft
+            ? "Code draft"
+            : pending.brief
+              ? "Brief"
+              : "Checklist") +
+            (accepted ? " accepted." : " rejected.") +
+            " The task is unchanged.",
         );
         reset();
       } else throw new Error("Refresh worker activity and try again.");
@@ -476,16 +534,18 @@ export function WorkerDialog({
   }
   const heading = preview
     ? "content" in preview.value
-      ? "Preview brief"
+      ? "Preview " + modelLabel
       : "Preview checklist"
     : pending
       ? "Review " + label
       : running || sending
-        ? "Generating brief"
+        ? "Generating " + activeLabel
         : "Worker activity";
   return (
     <Modal
-      title={data?.briefs ? "Worker assignment" : "Checklist worker"}
+      title={
+        data?.briefs || data?.fixture ? "Worker assignment" : "Checklist worker"
+      }
       close={() => {
         if (!busy) close();
       }}
@@ -545,7 +605,7 @@ export function WorkerDialog({
                 <p role="status">
                   {running
                     ? running.model + " · Attempt " + running.attempt + " of 3"
-                    : "Submitting brief…"}
+                    : "Submitting " + activeLabel + "…"}
                 </p>
                 <p>
                   You can close this window and return to Worker activity.
@@ -558,7 +618,7 @@ export function WorkerDialog({
                     disabled={busy}
                     onClick={() => cancel(running.id)}
                   >
-                    Cancel brief
+                    Cancel {activeLabel}
                   </button>
                 )}
               </div>
@@ -578,6 +638,9 @@ export function WorkerDialog({
                 )}
                 {"content" in preview.value ? (
                   <>
+                    {preview.value.fixture && (
+                      <ExercisePreview fixture={preview.value.fixture} />
+                    )}
                     <strong>{preview.value.route.join(" → ")}</strong>
                     <small>
                       {preview.value.model} · Attempt {preview.value.attempt} of
@@ -587,7 +650,7 @@ export function WorkerDialog({
                     <pre
                       className="briefPrompt"
                       tabIndex={0}
-                      aria-label="Outgoing brief prompt"
+                      aria-label={"Outgoing " + modelLabel + " prompt"}
                     >
                       {preview.value.content}
                     </pre>
@@ -638,7 +701,7 @@ export function WorkerDialog({
                     onClick={() => submit("confirm")}
                   >
                     {"content" in preview.value
-                      ? "Send brief to Ollama"
+                      ? "Send " + modelLabel + " to Ollama"
                       : "Confirm assignment"}
                   </button>
                 </div>
@@ -694,7 +757,7 @@ export function WorkerDialog({
                         value={sourceId ?? ""}
                         onChange={(e) =>
                           changeMode(
-                            brief,
+                            deliverable,
                             undefined,
                             Number(e.target.value) || undefined,
                           )
@@ -720,29 +783,37 @@ export function WorkerDialog({
                       busy={busy}
                     />
                   )}
-                  {data.briefs && (
+                  {(data.briefs || data.fixture) && (
                     <label>
                       Deliverable
                       <select
-                        value={brief ? "brief" : "checklist"}
+                        value={deliverable}
                         disabled={busy || !!retry}
                         onChange={(e) => {
-                          const value = e.target.value === "brief";
+                          const value = e.target.value as Mode;
                           mode(value);
                           pick([]);
                           select("");
                           edit("");
                           report("");
                           announce("");
-                          toggle(!value && !source);
+                          toggle(value === "checklist" && !source);
                         }}
                       >
                         <option value="checklist">
                           Checklist · Local rules
                         </option>
-                        <option value="brief">Research brief · Ollama</option>
+                        {data.briefs && (
+                          <option value="brief">Research brief · Ollama</option>
+                        )}
+                        {data.fixture && (
+                          <option value="draft">Code draft · Ollama</option>
+                        )}
                       </select>
                     </label>
+                  )}
+                  {drafting && data.fixture && (
+                    <ExercisePreview fixture={data.fixture} />
                   )}
                   {retry && (
                     <div>
@@ -750,7 +821,10 @@ export function WorkerDialog({
                         Retry #{retry.id} · Select notes and confirm a new
                         prompt. Attempt {retry.attempt + 1} of 3.
                       </p>
-                      <button className="text" onClick={() => changeMode(true)}>
+                      <button
+                        className="text"
+                        onClick={() => changeMode(deliverable)}
+                      >
                         Start a separate assignment
                       </button>
                     </div>
@@ -758,7 +832,11 @@ export function WorkerDialog({
                   {worker ? (
                     <>
                       <label>
-                        {brief ? "Brief worker" : "Checklist worker"}
+                        {drafting
+                          ? "Code draft worker"
+                          : localMode
+                            ? "Brief worker"
+                            : "Checklist worker"}
                         <select
                           value={worker.id}
                           onChange={(e) => {
@@ -780,18 +858,22 @@ export function WorkerDialog({
                         </select>
                       </label>
                       <label>
-                        {brief
-                          ? "Brief request"
-                          : "Additional criterion (optional)"}
+                        {drafting
+                          ? "Draft request"
+                          : localMode
+                            ? "Brief request"
+                            : "Additional criterion (optional)"}
                         <input
                           value={criterion}
                           disabled={busy}
                           maxLength={400}
                           onChange={(e) => edit(e.target.value)}
                           placeholder={
-                            brief
-                              ? "Which CSV fields need quoting?"
-                              : "For example, check empty exports"
+                            drafting
+                              ? "For example, preserve headers when there are no rows"
+                              : localMode
+                                ? "Which CSV fields need quoting?"
+                                : "For example, check empty exports"
                           }
                         />
                       </label>
@@ -806,7 +888,7 @@ export function WorkerDialog({
                           Include task description
                         </label>
                         <p>
-                          {!brief && "Unchecked items become checks. "}The
+                          {!localMode && "Unchecked items become checks. "}The
                           description may include text from the original plan.
                         </p>
                       </div>
@@ -826,15 +908,22 @@ export function WorkerDialog({
                         onClick={() => submit("preview")}
                       >
                         <ClipboardList />{" "}
-                        {brief ? "Preview brief" : "Preview checklist"}
+                        {localMode
+                          ? "Preview " + modelLabel
+                          : "Preview checklist"}
                       </button>
                     </>
                   ) : (
                     <>
                       <p>
-                        Grant {brief ? "Ollama brief" : "Checklist"} to an
-                        eligible level 2 agent in Agents → Edit agent. Check the
-                        task team and supervisor limits.
+                        Grant{" "}
+                        {drafting
+                          ? "Code draft"
+                          : localMode
+                            ? "Ollama brief"
+                            : "Checklist"}{" "}
+                        to an eligible level 2 agent in Agents → Edit agent.
+                        Check the task team and supervisor limits.
                       </p>
                       {workers.map((a) => (
                         <small key={a.id}>
@@ -858,8 +947,12 @@ export function WorkerDialog({
                   !busy &&
                   !running &&
                   !data.blocker &&
-                  data.briefs
-                    ? (attempt) => changeMode(true, attempt)
+                  (data.briefs || data.fixture)
+                    ? (attempt) =>
+                        changeMode(
+                          attempt.fixtureVersion ? "draft" : "brief",
+                          attempt,
+                        )
                     : undefined
                 }
               />
@@ -868,14 +961,21 @@ export function WorkerDialog({
               <section
                 className="workerHistory"
                 aria-label={
-                  data.briefs ? "Worker history" : "Checklist history"
+                  data.briefs || data.fixture
+                    ? "Worker history"
+                    : "Checklist history"
                 }
               >
                 <h3>History</h3>
                 {prior.map((item) => (
                   <details key={item.id} data-result={item.id} tabIndex={-1}>
                     <summary>
-                      #{item.id} · {item.agent} · {item.brief ? "Brief · " : ""}
+                      #{item.id} · {item.agent} ·{" "}
+                      {item.draft
+                        ? "Code draft · Untested · "
+                        : item.brief
+                          ? "Brief · "
+                          : ""}
                       {item.decision
                         ? item.decision.accepted
                           ? "Accepted"

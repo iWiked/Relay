@@ -1,6 +1,6 @@
 # Phase 4.1 · Worker execution and handoffs
 
-**Status** [Phase 4.1.1 offline checklists](phase-4.1-usage.md), [Phase 4.1.2 local research briefs](phase-4.1-usage.md#local-research-briefs) and [Phase 4.1.3 handoffs](phase-4.1-usage.md#hand-off-accepted-work) are implemented. The remaining slices are planned. [Phase 3.4](phase-3.4.md) proposals and exchanges remain available. No worker starts on upgrade.
+**Status** [Phase 4.1.1 offline checklists](phase-4.1-usage.md), [Phase 4.1.2 local research briefs](phase-4.1-usage.md#local-research-briefs) [Phase 4.1.3 handoffs](phase-4.1-usage.md#hand-off-accepted-work) and [Phase 4.1.4 code drafts](phase-4.1-usage.md#review-a-code-draft) are implemented. Isolated VM tests are planned. [Phase 3.4](phase-3.4.md) proposals and exchanges remain available. No worker starts on upgrade.
 
 ## Problem statement
 

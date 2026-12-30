@@ -1,3 +1,4 @@
+import { trace as workerGraph } from "../src/agent-graph";
 import { evidence } from "../src/handoff";
 import type { BriefInput, BriefPreview } from "../src/work";
 import type {
@@ -17,7 +18,7 @@ import type {
 } from "../src/reviews";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -5817,4 +5818,353 @@ test("Worker handoff · source context lost during warm-up prevents excerpt disc
   assert.equal(history.attempts[0].status, "Discarded");
   assert.equal(history.attempts[0].canRetry, false);
   assert.equal(history.history.length, 1);
+});
+
+const codeFile = {
+  body: [
+    "export function serializeCsv(headers, rows) {",
+    '  const marker = "<img src=x onerror=alert(1)>";',
+    "  globalThis.__relayFixtureRan = true;",
+    '  return [headers, ...rows].map(row => row.join(",")).join("\\r\\n");',
+    "}",
+    "",
+  ].join("\n"),
+};
+
+async function draftFixture(
+  t: TestContext,
+  control: Parameters<typeof recallModel>[0] = {},
+  file?: string,
+  provider?: ModelProvider,
+) {
+  const p = await briefFixture(
+    t,
+    { response: () => codeFile, ...control },
+    provider,
+    file,
+  );
+  const body = {
+    ...fromTemplate(3),
+    instructions: "Respect empty fields",
+    codeDraft: true,
+  };
+  const grant = { op: "agent", version: 0, body };
+  assert.equal((await p.agents(grant)).status, 409);
+  await memoryResult(p.send({ ...enableWorkers, revision: 1, drafts: true }));
+  const developer = await memoryResult<{ id: string }>(p.agents(grant));
+  const input = (extra: Partial<BriefInput> = {}) =>
+    p.input({
+      agentId: developer.id,
+      criterion: "Keep the header",
+      fixtureVersion: "csv-v1",
+      ...extra,
+    });
+  async function preview(extra?: Partial<BriefInput>) {
+    const data = input(extra);
+    const shown = await memoryResult<BriefPreview>(
+      p.send({ ...data, op: "previewDraft" }),
+    );
+    return {
+      shown,
+      confirm: { ...data, op: "confirmDraft", ticket: shown.ticket },
+    };
+  }
+  const decide = (id: number, accepted = true) =>
+    p.send({
+      op: "decide",
+      id,
+      taskId: 2,
+      revision: 1,
+      accepted,
+      reason: accepted ? "" : "Preserve empty fields",
+    });
+  return {
+    ...p,
+    developer,
+    body,
+    draftInput: input,
+    previewDraft: preview,
+    decide,
+  };
+}
+
+test("Worker draft · independent grants, current fixture and local model are mandatory", async (t) => {
+  const p = await draftFixture(t);
+  const preview = (data: BriefInput) => p.send({ ...data, op: "previewDraft" });
+  assert.equal(
+    (await preview(p.input({ fixtureVersion: "csv-v1" }))).status,
+    409,
+  );
+  assert.equal(
+    (await preview(p.draftInput({ fixtureVersion: undefined }))).status,
+    400,
+  );
+  assert.equal(
+    (await preview(p.draftInput({ fixtureVersion: "csv-v2" }))).status,
+    400,
+  );
+  assert.equal(
+    (
+      await p.send({
+        ...p.draftInput({ fixtureVersion: undefined }),
+        op: "previewBrief",
+      })
+    ).status,
+    409,
+  );
+  const { confirm } = await p.previewDraft();
+  assert.equal(
+    (await p.send({ ...confirm, fixtureVersion: "csv-v2" })).status,
+    400,
+  );
+  assert.equal(
+    (
+      await p.send({
+        ...confirm,
+        op: "confirmBrief",
+        fixtureVersion: undefined,
+      })
+    ).status,
+    409,
+  );
+  await memoryResult(p.agents({ ...aiSettings, revision: 1, model: "" }));
+  assert.equal((await preview(p.draftInput())).status, 409);
+  await memoryResult(p.agents({ ...aiSettings, revision: 2 }));
+  await memoryResult(p.send({ ...enableWorkers, revision: 2, drafts: false }));
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal((await preview(p.draftInput())).status, 409);
+  assert.equal((await p.read()).ai.used, 0);
+});
+
+test("Worker draft · exact prompt and server diff keep the checkout, memory and board unchanged", async (t) => {
+  const sent: string[] = [];
+  const p = await draftFixture(t, {
+    respond: async (prompt) => {
+      sent.push(prompt);
+    },
+  });
+  const before = await p.tasks(),
+    memory = await memoryResult(p.call(memoryPath));
+  const { shown, confirm } = await p.previewDraft({ notes: [p.shared] });
+  assert.equal(shown.fixture?.file, "csv.js");
+  assert.equal(shown.fixture?.version, "csv-v1");
+  const context = JSON.parse(
+    shown.content.split("<|im_start|>user\n")[1].split("<|im_end|>")[0],
+  );
+  assert.deepEqual(context.exercise.fixture, shown.fixture);
+  assert.match(shown.content, /Respect empty fields/);
+  assert.match(shown.content, /UTF-8 CSV/);
+  assert.doesNotMatch(
+    shown.content,
+    /Inherited planner secret|Sensitive parent content|Quote embedded commas|one@example/,
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(
+    (await p.send({ ...confirm, criterion: "Changed" })).status,
+    409,
+  );
+  const [a, b] = await Promise.all([p.send(confirm), p.send(confirm)]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.equal((await a.json()).id, (await b.json()).id);
+  assert.deepEqual(sent, [shown.content]);
+  const [result] = (await p.history()).history;
+  assert.equal(result.draft?.body, codeFile.body);
+  assert.deepEqual(result.draft?.fixture, shown.fixture);
+  assert.equal(result.draft?.usage.provider, "Ollama");
+  assert.equal(
+    result.changes
+      ?.filter((l) => l.kind !== "removed")
+      .map((l) => l.text)
+      .join(""),
+    codeFile.body,
+  );
+  assert.equal(
+    result.changes
+      ?.filter((l) => l.kind !== "added")
+      .map((l) => l.text)
+      .join(""),
+    shown.fixture?.starter,
+  );
+  assert.equal((await p.read()).ai.used, 1);
+  await memoryResult(p.decide(result.id));
+  assert.equal((await p.decide(result.id, false)).status, 409);
+  assert.ok(!("__relayFixtureRan" in globalThis));
+  assert.equal(existsSync("csv.js"), false);
+  assert.deepEqual(await p.tasks(), before);
+  assert.deepEqual(
+    (await memoryResult(p.call(memoryPath))).notes,
+    memory.notes,
+  );
+  const trace = await (
+    await p.call(workerPath + "/trace?runId=" + result.inputs.planId)
+  ).json();
+  assert.equal(trace[0].kind, "Code draft");
+  assert.doesNotMatch(JSON.stringify(trace), /__relayFixtureRan/);
+  assert.equal(
+    (
+      await p.send({
+        ...p.input({
+          handoff: {
+            sourceId: result.id,
+            revision: 2,
+            start: 0,
+            end: 6,
+            text: "export",
+          },
+        }),
+        op: "preview",
+      })
+    ).status,
+    409,
+  );
+});
+
+test("Worker draft · Researcher handoff supplies only the selected excerpt to Developer", async (t) => {
+  let calls = 0;
+  const p = await draftFixture(t, {
+    response: () => (calls++ ? codeFile : briefExample),
+  });
+  const { confirm } = await p.preview({ notes: [p.scoped] });
+  await memoryResult(p.send(confirm));
+  const original = (await p.history()).history[0];
+  await memoryResult(p.decide(original.id));
+  const text = briefExample.openQuestions,
+    start = evidence(original).indexOf(text);
+  const next = await p.previewDraft({
+    handoff: {
+      sourceId: original.id,
+      revision: 2,
+      start,
+      end: start + text.length,
+      text,
+    },
+  });
+  assert.ok(next.shown.content.includes(text));
+  for (const s of [
+    briefExample.findings,
+    briefExample.nextSteps,
+    "Quote embedded commas",
+  ])
+    assert.ok(!next.shown.content.includes(s));
+  await memoryResult(p.send(next.confirm));
+  const [result] = (await p.history()).history;
+  assert.equal(result.handoff?.sourceAgent, "Researcher");
+  assert.equal(result.handoff?.agent, "Developer");
+  assert.equal(result.draft?.body, codeFile.body);
+  await p.write({ op: "forget", projectId: 1, revision: 4, id: p.scoped.id });
+  assert.ok((await p.history()).history[0].stale);
+  assert.equal((await p.decide(result.id)).status, 409);
+});
+
+test("Worker draft · invalid provider output consumes an attempt and cannot turn into a brief", async (t) => {
+  let count = 0;
+  const p = await draftFixture(t, {
+    response: () =>
+      ++count === 1
+        ? { ...codeFile, path: "other.js", passed: true }
+        : codeFile,
+  });
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      version: 1,
+      id: p.developer.id,
+      body: { ...p.body, brief: true },
+    }),
+  );
+  const { confirm } = await p.previewDraft({ version: 2 });
+  const fail = await p.send(confirm);
+  assert.equal(fail.status, 502);
+  assert.doesNotMatch(await fail.text(), /other.js|__relayFixtureRan/);
+  const h = await p.history();
+  assert.equal(h.history.length, 0);
+  const attempt = h.attempts[0];
+  assert.equal(attempt.fixtureVersion, "csv-v1");
+  const path = workerPath + "/trace?runId=" + h.source!.runId;
+  const failedTrace = await (await p.call(path)).json();
+  assert.equal(failedTrace[0].kind, "Draft attempt");
+  assert.equal(failedTrace[0].draftAttempt.status, "Failed");
+  assert.equal(failedTrace[0].draftAttempt.fixtureVersion, "csv-v1");
+  assert.match(failedTrace[0].draftAttempt.reason, /valid CSV/);
+  assert.doesNotMatch(
+    JSON.stringify(failedTrace),
+    /other.js|__relayFixtureRan/,
+  );
+  assert.ok(attempt.canRetry);
+  const other = await p.send({
+    ...p.draftInput({
+      version: 2,
+      fixtureVersion: undefined,
+      retryOf: attempt.id,
+    }),
+    op: "previewBrief",
+  });
+  assert.equal(other.status, 409);
+  const retry = await p.previewDraft({ version: 2, retryOf: attempt.id });
+  await memoryResult(p.send(retry.confirm));
+  assert.equal((await p.history()).attempts[0].attempt, 2);
+  const links = await (await p.call(path)).json();
+  assert.equal(links[1].draftAttempt.retryOf, attempt.id);
+  const nodes = workerGraph(
+    (await p.read()).runs.find((r) => r.id === h.source!.runId)!,
+    [],
+    links,
+  ).nodes;
+  const retryNode = nodes.find((n) => n.id === "result-" + links[1].id);
+  assert.deepEqual(retryNode?.parents, ["draft-attempt-" + attempt.id]);
+  assert.match(retryNode!.label, /Untested/);
+  assert.equal(count, 2);
+});
+
+test("Worker draft · losing the grant during warm-up blocks disclosure", async (t) => {
+  let sent = 0;
+  const p = await draftFixture(t, {
+    warm: async () => {
+      await memoryResult(
+        p.agents({
+          op: "agent",
+          version: 1,
+          id: p.developer.id,
+          body: { ...p.body, codeDraft: false },
+        }),
+      );
+    },
+    respond: async () => {
+      sent++;
+    },
+  });
+  const { confirm } = await p.previewDraft();
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal(sent, 0);
+  assert.equal((await p.history()).attempts[0].status, "Discarded");
+});
+
+test("Worker draft · immutable accepted and rejected proposals reopen after restart without a runner", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-csv-")),
+    file = join(dir, "db");
+  const p = await draftFixture(t, {}, file);
+  for (const accepted of [false, true]) {
+    const { confirm } = await p.previewDraft();
+    await memoryResult(p.send(confirm));
+    await memoryResult(p.decide((await p.history()).history[0].id, accepted));
+  }
+  const saved = await p.history();
+  assert.deepEqual(
+    saved.history.map((h) => h.decision?.accepted),
+    [true, false],
+  );
+  p.a.stop();
+  const reopened = await start(file);
+  t.after(() => {
+    reopened.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const history = await memoryResult<WorkerActivity>(
+    reopened.request(workerPath + "?taskId=2"),
+  );
+  assert.deepEqual(history.history, saved.history);
+  assert.equal(history.history[0].draft?.body, codeFile.body);
+  assert.equal(history.attempts.length, 2);
+  assert.ok(!("__relayFixtureRan" in globalThis));
 });

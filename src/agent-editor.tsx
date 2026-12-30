@@ -216,6 +216,19 @@ function AgentFields({
           />
           Grant Ollama brief
         </label>
+        <label className="tick">
+          <input
+            type="checkbox"
+            checked={!!body.codeDraft}
+            disabled={!panel.workers.drafts && !body.codeDraft}
+            onChange={(e) => update({ codeDraft: e.target.checked })}
+          />
+          Grant Code draft
+        </label>
+        <small>
+          Requires an owner to enable code drafts and an eligible local model.
+          Proposals are text only.
+        </small>
         {!panel.workers.briefs && (
           <small>
             Workspace owners can turn on briefs under Checklist workers.
@@ -330,6 +343,7 @@ export function AgentEditor({
           ...original,
           checklist: false,
           brief: false,
+          codeDraft: false,
           name: ("Copy of " + agent.name).slice(0, 64),
           reportsTo: original.reportsTo || "supervisor",
           onCreate: false,
