@@ -184,7 +184,10 @@
   font-size: 13px;
   color: #454e60;
 }
-.proposal p + p {
+.proposal > p {
+  white-space: pre-line;
+}
+.proposal > p + p {
   margin-top: -10px;
 }
 .planGrid {
@@ -576,4 +579,15 @@
 .reviewPicker pre {
   max-height: 40dvh;
   flex-shrink: 0;
+}
+
+.exchangeAnswer summary {
+  cursor: pointer;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 550;
+}
+.exchangeAnswer p {
+  padding-top: 6px;
+  color: inherit;
 }

@@ -4,6 +4,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { phases, type AISettings, type Run, type Step } from "../src/agents";
 import type {
+  ExchangeKind,
   ReviewAttempt,
   ReviewHistory,
   ReviewRequest,
@@ -16,6 +17,8 @@ import type { ModelInput, ModelProvider, Draft, ContextPrompt } from "./ai";
 
 const id = z.number().int().positive();
 const fields = {
+  kind: z.enum(["review", "delegation"]).optional(),
+  recipientVersion: id.optional(),
   parentId: id,
   recipientId: z.string().min(1).max(64),
   mode: z.enum(["rules", "ollama"]),
@@ -23,10 +26,34 @@ const fields = {
   notes: selection.optional(),
   requestId: z.uuid(),
 };
-const action = z.discriminatedUnion("op", [
-  z.strictObject({ op: z.literal("preview"), ...fields }),
-  z.strictObject({ op: z.literal("confirm"), ...fields, ticket: z.uuid() }),
-]);
+const action = z
+  .discriminatedUnion("op", [
+    z.strictObject({ op: z.literal("preview"), ...fields }),
+    z.strictObject({ op: z.literal("confirm"), ...fields, ticket: z.uuid() }),
+  ])
+  .refine(
+    (input) =>
+      input.kind === "delegation"
+        ? !!input.recipientVersion && !!input.question
+        : input.recipientVersion === undefined,
+    "A delegated question requires a current direct report and a nonempty question.",
+  );
+
+type TaskContext = Omit<ModelInput, "question" | "review">;
+type QuestionInput = TaskContext & { question: string };
+type PlanInput = TaskContext & { review: { question: string; steps: Step[] } };
+
+function guidance(input: QuestionInput) {
+  // Up to eight skill templates fit in four pairs, plus the question.
+  const summary = ["Guidance for “" + input.question + "”"];
+  const checks = input.skills.map(
+    (skill) =>
+      skill.name + " · " + skill.title.replaceAll("{task}", "the task"),
+  );
+  for (let i = 0; i < checks.length; i += 2)
+    summary.push(checks.slice(i, i + 2).join("\n"));
+  return { steps: [], summary };
+}
 
 function structuralReview(steps: Step[]) {
   const missing = phases.filter(
@@ -63,9 +90,11 @@ type Services = {
   ) => {
     parent: Pick<Run, "route">;
     reviewers: Candidate[];
+    delegates: Candidate[];
+    answer: (id: number) => ReviewAttempt["answer"];
     prepare: (input: ReviewRequest) => {
       scope: string;
-      payload: ModelInput & { review: { question: string; steps: Step[] } };
+      payload: QuestionInput | PlanInput;
       save: (draft: Draft | ReturnType<typeof structuralReview>) => {
         id: number;
       };
@@ -92,7 +121,7 @@ const hash = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function changed(): never {
   throw new Invalid(
-    "Review context changed. Refresh the proposal and preview again.",
+    "The proposal, recipient or context changed. Refresh Agents and preview again.",
     409,
   );
 }
@@ -125,7 +154,7 @@ export function reviewRoutes(
   function history(
     pid: number,
     parentId: number,
-    targets: Candidate[],
+    targets: { reviewers: Candidate[]; delegates: Candidate[] },
   ): ReviewHistory {
     const rows = db
       .prepare(
@@ -134,30 +163,43 @@ export function reviewRoutes(
       .all(pid, parentId) as (ReviewAttempt & { snapshot: string })[];
     const attempts: ReviewAttempt[] = rows.map(({ snapshot, ...row }) => ({
       ...row,
+      kind: "review", // Existing 3.4.3 snapshots predate delegation.
       ...JSON.parse(snapshot),
     }));
     const used = new Set(attempts.map((a) => a.recipientId));
     const slots = 2 - used.size;
-    const reviewers = attempts.some((a) => a.status === "Running")
-      ? []
-      : targets
-          .filter(
-            (t) =>
-              (slots > 0 || used.has(t.id)) &&
-              !attempts.some(
-                (a) => a.recipientId === t.id && a.status === "Answered",
-              ),
-          )
-          .map((t) => ({ ...t, retry: used.has(t.id) }));
-    return { parentId, slots, reviewers, attempts };
+    const running = attempts.some((a) => a.status === "Running");
+    function choices(candidates: Candidate[], kind: ExchangeKind) {
+      if (running) return [];
+      return candidates.flatMap((target) => {
+        const prior = attempts.filter((a) => a.recipientId === target.id);
+        if (!prior.length && !slots) return [];
+        if (prior.some((a) => a.kind !== kind || a.status === "Answered"))
+          return [];
+        return [{ ...target, retry: prior.length > 0 }];
+      });
+    }
+    return {
+      parentId,
+      slots,
+      attempts,
+      reviewers: choices(targets.reviewers, "review"),
+      delegates: choices(targets.delegates, "delegation"),
+    };
   }
   app.get(url + "/:parentId", (req, res) => {
     const c = context(res),
       pid = id.parse(Number(req.params.id)),
       parentId = id.parse(Number(req.params.parentId));
     authorize(c, pid);
-    const { reviewers } = s.load(c, pid, parentId);
-    res.json(history(pid, parentId, reviewers));
+    const source = s.load(c, pid, parentId);
+    const detail = history(pid, parentId, source);
+    // Resolve advisory text on demand, never copy it into another attempt or prompt.
+    for (const attempt of detail.attempts) {
+      if (attempt.kind === "delegation" && attempt.replyId)
+        attempt.answer = source.answer(attempt.replyId);
+    }
+    res.json(detail);
   });
 
   app.post(url, async (req, res) => {
@@ -166,6 +208,9 @@ export function reviewRoutes(
     authorize(c, pid);
     const input = action.parse(req.body);
     const { parentId, recipientId, mode, question, requestId } = input;
+    const kind = input.kind ?? "review";
+    const label = kind === "delegation" ? "Delegation" : "Review";
+    const candidates = kind === "delegation" ? "delegates" : "reviewers";
     const inputHash = hash(input);
     const session = c.actor.session;
     const local = mode === "ollama";
@@ -188,8 +233,8 @@ export function reviewRoutes(
     function build(actor: Context, running = false) {
       authorize(actor, pid);
       const source = s.load(actor, pid, parentId);
-      const info = history(pid, parentId, source.reviewers);
-      const target = (running ? source.reviewers : info.reviewers).find(
+      const info = history(pid, parentId, source);
+      const target = (running ? source[candidates] : info[candidates]).find(
         (r) => r.id === recipientId,
       );
       if (!target) changed();
@@ -202,6 +247,7 @@ export function reviewRoutes(
         actor.actor.id,
         actor.actor.name,
         input.requestId,
+        kind,
         recipientId,
         mode,
         ready.scope,
@@ -243,10 +289,12 @@ export function reviewRoutes(
           model: "Local rules",
           digest: "rules",
           content: JSON.stringify(
-            {
-              review: before.ready.payload.review,
-              memory: before.ready.payload.memory,
-            },
+            "review" in before.ready.payload
+              ? {
+                  review: before.ready.payload.review,
+                  memory: before.ready.payload.memory,
+                }
+              : before.ready.payload,
             null,
             2,
           ),
@@ -276,6 +324,7 @@ export function reviewRoutes(
       s.tickets.confirm(session, now.confirmation, prompt, input.ticket);
       if (local) s.reserve(actor, pid, now.ai);
       const snapshot = JSON.stringify({
+        kind,
         route: now.target.route,
         version: now.target.version,
         requester: actor.actor.name,
@@ -301,7 +350,7 @@ export function reviewRoutes(
       );
       s.audit(
         actor,
-        "Review requested",
+        label + " requested",
         String(id),
         String(parentId),
         "Running",
@@ -329,7 +378,7 @@ export function reviewRoutes(
       if (!updated.changes) changed();
       s.audit(
         actor,
-        "Review " + status.toLowerCase(),
+        label + " " + status.toLowerCase(),
         String(attemptId),
         "Running",
         status,
@@ -362,7 +411,11 @@ export function reviewRoutes(
         validating = true;
         fresh = await refresh();
       } else {
-        draft = structuralReview(before.ready.payload.review.steps);
+        const payload = before.ready.payload;
+        draft =
+          "review" in payload
+            ? structuralReview(payload.review.steps)
+            : guidance(payload);
       }
       const receipt = db.transaction(() => {
         validating = true;
@@ -376,7 +429,7 @@ export function reviewRoutes(
       const discarded = validating;
       const reason = discarded
         ? "Access or context changed. No reply was saved."
-        : "Review failed. Preview again to retry.";
+        : label + " failed. Preview again to retry.";
       const live = db
         .prepare(
           "SELECT 1 FROM agent_reviews WHERE projectId=? AND id=? AND status='Running'",

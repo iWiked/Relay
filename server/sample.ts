@@ -190,7 +190,11 @@ export const fixtureModel: ModelProvider = {
     return {
       async generate(input) {
         return {
-          summary: ["Confirm the release checklist."],
+          summary: [
+            input.question
+              ? "Check empty results and fields that contain commas."
+              : "Confirm the release checklist.",
+          ],
           steps: input.planning
             ? [
                 {

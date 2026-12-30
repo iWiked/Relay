@@ -19,6 +19,7 @@ import {
 } from "../src/access";
 import {
   agentInput,
+  parentRunId,
   skillInput,
   baseSkills,
   defaults,
@@ -131,6 +132,7 @@ type TriggerRow = {
   hours: number;
 };
 const triggersByEvent: Record<Activation, Trigger> = {
+  "question.delegated": "Delegation",
   "review.requested": "Peer review",
   "run.requested": "Manual",
   "task.created": "Task created",
@@ -371,7 +373,7 @@ export function agentService(
     peers: Task[],
     actor: Org["members"][number],
     notes?: NoteRef[],
-    reviewOf?: number,
+    replyTo?: number,
   ) {
     const events: RunEvent[] = [event];
     const pid = t.projectId;
@@ -383,7 +385,7 @@ export function agentService(
       throw new Invalid("Choose an active, unfinished task.", 409);
     const project = service.project(pid);
     events.push("supervisor.routed");
-    const planning = cap === 2 && !reviewOf;
+    const planning = cap === 2 && !replyTo;
     const path = [lib.workspace.supervisor, ...chain.map((a) => a.name)].filter(
       Boolean,
     );
@@ -410,7 +412,7 @@ export function agentService(
       );
     return {
       context,
-      reviewOf,
+      replyTo,
       notes,
       texts,
       events,
@@ -436,7 +438,11 @@ export function agentService(
     if (planning) validateGraph(steps);
     events.push(planning ? "plan.proposed" : "advice.ready");
     const body: SavedProposal = {
-      ...(prepared.reviewOf ? { reviewOf: prepared.reviewOf } : {}),
+      ...(prepared.replyTo
+        ? event === "question.delegated"
+          ? { delegationOf: prepared.replyTo }
+          : { reviewOf: prepared.replyTo }
+        : {}),
       ...(prepared.notes ? { notes: prepared.notes } : {}),
       ...("usage" in output ? { usage: output.usage } : {}),
       agent: agent.name,
@@ -478,7 +484,7 @@ export function agentService(
     const task = peers.find(
       (t) => t.id === row.taskId && t.state === "Active" && t.stage !== "Done",
     );
-    const reply = !!decode(row).reviewOf;
+    const reply = !!parentRunId(decode(row));
     if (!task || !agent || effective(agent, lib) < (reply ? 1 : 2)) return;
     const chain = route(lib, agent, org, task);
     if (
@@ -794,43 +800,51 @@ export function agentService(
     if (!row) throw new Invalid("Proposal not found.", 404);
     const parent = decode(row);
     const parentBody = row.body;
-    if (!parent.steps.length || parent.reviewOf)
-      throw new Invalid("Only plans can receive reviews.", 409);
+    if (!parent.steps.length || parentRunId(parent))
+      throw new Invalid("Only proposals can start an exchange.", 409);
     const lib = library(c.id, pid);
     const peers = service.tasks(pid);
     const task =
       row.state === "Pending"
         ? current(row, lib, c.org, service.project(pid), peers)
         : undefined;
-    const reviewers = task
+    const supervisor = lib.agents.find((a) => a.id === row.agentId)?.supervisor;
+    const candidates = task
       ? lib.agents.flatMap((a) => {
-          if (
-            a.id === row.agentId ||
-            !a.skills.includes("verify") ||
-            effective(a, lib) < 1
-          )
-            return [];
+          if (a.id === row.agentId || effective(a, lib) < 1) return [];
           const chain = route(lib, a, c.org, task);
-          return chain.length
-            ? [
-                {
-                  id: a.id,
-                  version: a.version,
-                  route: [
-                    lib.workspace.supervisor,
-                    ...chain.map((r) => r.name),
-                  ].filter(Boolean),
-                },
-              ]
-            : [];
+          if (!chain.length) return [];
+          const routeNames = [
+            lib.workspace.supervisor,
+            ...chain.map((r) => r.name),
+          ].filter(Boolean);
+          return [
+            {
+              agent: a,
+              target: { id: a.id, version: a.version, route: routeNames },
+            },
+          ];
         })
       : [];
+    const reviewers = candidates
+      .filter(({ agent }) => agent.skills.includes("verify"))
+      .map((c) => c.target);
+    const delegates = candidates
+      .filter(({ agent }) => supervisor && agent.reportsTo === row.agentId)
+      .map((c) => c.target);
     function prepareReply(input: ReviewRequest) {
       const recipient = lib.agents.find((a) => a.id === input.recipientId);
-      if (!task || !recipient || !reviewers.some((a) => a.id === recipient.id))
+      const asking = input.kind === "delegation";
+      const eligible = asking ? delegates : reviewers;
+      if (
+        !task ||
+        !recipient ||
+        !eligible.some((a) => a.id === recipient.id) ||
+        (asking && input.recipientVersion !== recipient.version)
+      )
         conflict();
       const ready = prepare(
-        "review.requested",
+        asking ? "question.delegated" : "review.requested",
         lib,
         recipient,
         c.org,
@@ -840,15 +854,33 @@ export function agentService(
         input.notes,
         parentId,
       );
-      const review = { question: input.question, steps: parent.steps };
+      // Build the two payloads independently. A direct report never gets the plan.
+      const outgoing = asking
+        ? { ...payload(ready), question: input.question }
+        : {
+            ...payload(ready),
+            review: { question: input.question, steps: parent.steps },
+          };
       return {
         scope: JSON.stringify([parentId, parentBody, ready.context]),
-        payload: { ...payload(ready), review },
+        payload: outgoing,
         save: (draft: Draft | ReturnType<typeof propose>) =>
           persist(ready, draft),
       };
     }
-    return { parent, reviewers, prepare: prepareReply };
+    function answer(replyId: number) {
+      const reply = runRow(pid, replyId);
+      if (!reply) return;
+      const result = decode(reply);
+      if (result.delegationOf !== parentId || reply.taskId !== parent.taskId)
+        return;
+      return {
+        summary: result.summary,
+        stale:
+          !task || !current(reply, lib, c.org, service.project(pid), peers),
+      };
+    }
+    return { parent, reviewers, delegates, prepare: prepareReply, answer };
   }
 
   function runRow(pid: number, runId: number) {
@@ -863,9 +895,9 @@ export function agentService(
     project: Project,
     peers: Task[],
   ) {
-    const { reviewOf } = decode(row);
-    if (reviewOf) {
-      const parent = runRow(row.projectId, reviewOf);
+    const sourceId = parentRunId(decode(row));
+    if (sourceId) {
+      const parent = runRow(row.projectId, sourceId);
       return (
         !parent ||
         parent.state !== "Pending" ||
@@ -894,7 +926,9 @@ export function agentService(
         "SELECT * FROM agent_runs WHERE projectId=? AND (id=? OR state='Pending' OR (taskId=? AND id IN (SELECT parentId FROM agent_reviews WHERE projectId=?)) OR id IN (SELECT id FROM agent_runs WHERE projectId=? ORDER BY id DESC LIMIT 30)) ORDER BY id DESC",
       )
       .all(pid, runId, taskId, pid, pid) as RunRow[];
-    const peers = rows.some((r) => r.state === "Pending" || decode(r).reviewOf)
+    const peers = rows.some(
+      (r) => r.state === "Pending" || parentRunId(decode(r)),
+    )
       ? service.tasks(pid)
       : [];
     const project = service.project(pid);

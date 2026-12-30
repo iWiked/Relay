@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   autonomy,
+  parentRunId,
   effective,
   lineage,
   phases,
@@ -27,7 +28,7 @@ import { CloudReview, dollars, ModelSettings } from "./ai-settings";
 import type { NoteSource } from "./memory";
 import { ContextPicker, RunContext, useRunSources } from "./agent-context";
 import { AgentMemory } from "./agent-memory";
-import { PeerReviews } from "./agent-reviews";
+import { AgentExchanges } from "./agent-reviews";
 import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
@@ -410,9 +411,10 @@ export function Agents({
     }
   }
   function reviewsFor(item: Run | undefined, trace: boolean) {
-    if (!canRun || !item || (!item.steps.length && !item.reviewOf)) return null;
+    if (!canRun || !item || (!item.steps.length && !parentRunId(item)))
+      return null;
     return (
-      <PeerReviews
+      <AgentExchanges
         key={item.id}
         run={item}
         {...{ path, space, ai, trace }}

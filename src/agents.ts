@@ -61,9 +61,14 @@ export type Step = {
   description: string;
   needs: number[];
 };
-export type Trigger = "Peer review" | "Manual" | "Task created" | "Schedule";
+export type Trigger =
+  "Delegation" | "Peer review" | "Manual" | "Task created" | "Schedule";
 export type Activation =
-  "review.requested" | "run.requested" | "schedule.due" | "task.created";
+  | "question.delegated"
+  | "review.requested"
+  | "run.requested"
+  | "schedule.due"
+  | "task.created";
 export type RunEvent =
   Activation | "supervisor.routed" | "plan.proposed" | "advice.ready";
 export type AISettings = {
@@ -88,6 +93,7 @@ export type ModelUsage = {
 };
 export type Proposal = {
   reviewOf?: number;
+  delegationOf?: number;
   notes?: NoteRef[];
   usage?: ModelUsage;
   agent: string;
@@ -101,6 +107,9 @@ export type Proposal = {
   steps: Step[];
   events: RunEvent[];
 };
+export function parentRunId(run: Proposal) {
+  return run.reviewOf ?? run.delegationOf;
+}
 export type Run = Proposal & {
   id: number;
   taskId: number;

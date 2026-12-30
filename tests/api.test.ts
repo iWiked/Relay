@@ -3679,6 +3679,34 @@ test("Agent review · a wrong-team reviewer cannot see or receive the request", 
     owner(path + "/reviews/" + parent.id),
   );
   assert.ok(!h.reviewers.some((r) => r.id === reviewer.id));
+  const supervisor = await memoryResult<{ id: number }>(
+    owner(path, {
+      op: "run",
+      taskId: task.id,
+      agentId: "supervisor",
+      version: 1,
+      revision: 1,
+    }),
+  );
+  const choices = await memoryResult<ReviewHistory>(
+    owner(path + "/reviews/" + supervisor.id),
+  );
+  assert.ok(!choices.delegates.some((r) => r.id === reviewer.id));
+  assert.equal(
+    (
+      await owner(path + "/reviews", {
+        op: "preview",
+        kind: "delegation",
+        recipientVersion: 1,
+        requestId: randomUUID(),
+        parentId: supervisor.id,
+        recipientId: reviewer.id,
+        question: "Check",
+        mode: "rules",
+      })
+    ).status,
+    409,
+  );
   assert.equal(
     (
       await owner(path + "/reviews", {
@@ -3962,4 +3990,359 @@ test("Agent review · a requested reply leaves the recipient's automatic trigger
   assert.equal(runs[0].agentId, p.input.recipientId);
   assert.equal(runs[0].notes, undefined);
   assert.equal(runs[1].trigger, "Peer review");
+});
+
+async function delegationFixture(
+  t: TestContext,
+  control: Parameters<typeof recallModel>[0] = {},
+) {
+  const p = await reviewFixture(t, control);
+  const root = {
+    ...fromTemplate(1),
+    reportsTo: "",
+    instructions: "Do not share this supervisor instruction",
+  };
+  await memoryResult(
+    p.agents({ op: "agent", version: 1, id: "supervisor", body: root }),
+  );
+  const specialist = await p.create(fromTemplate(2));
+  const parent = (
+    await memoryResult<{ id: number }>(
+      p.agents({
+        ...p.run,
+        agentId: "supervisor",
+        version: 2,
+        notes: [p.shared],
+      }),
+    )
+  ).id;
+  const input: ReviewRequest = {
+    ...p.input,
+    parentId: parent,
+    recipientId: specialist,
+    recipientVersion: 1,
+    kind: "delegation",
+    question: "Which sources verify the export contract?",
+    notes: undefined,
+  };
+  const history = () =>
+    memoryResult<ReviewHistory>(p.call(reviewPath + "/" + parent));
+  const preview = (changes: Partial<ReviewRequest> = {}) =>
+    p.preview({ ...input, ...changes });
+  const confirm = (changes: Partial<ReviewRequest> = {}) =>
+    p.confirm({ ...input, ...changes });
+  return {
+    ...p,
+    parent,
+    specialist,
+    delegate: input,
+    history,
+    preview,
+    confirm,
+  };
+}
+
+test("Agent delegation · only versioned direct reports on a current supervisor route qualify", async (t) => {
+  const p = await delegationFixture(t);
+  const nested = await p.create({ ...fromTemplate(1), name: "Team lead" });
+  const indirect = await p.create({ ...fromTemplate(3), reportsTo: nested });
+  const off = await p.create({ ...fromTemplate(3), name: "Offline", level: 0 });
+  const h = await p.history();
+  assert.deepEqual(
+    h.delegates.map((r) => r.id).sort(),
+    [nested, "planner", p.specialist, p.input.recipientId].sort(),
+  );
+  assert.ok(!h.reviewers.some((r) => r.id === p.specialist));
+  for (const recipientId of ["supervisor", indirect, off, "unknown"]) {
+    assert.equal((await p.preview({ recipientId })).status, 409);
+  }
+  assert.equal((await p.preview({ recipientVersion: undefined })).status, 400);
+  assert.equal((await p.preview({ recipientVersion: 2 })).status, 409);
+  const siblingPlan = await memoryResult<{ id: number }>(p.agents(p.run));
+  assert.equal((await p.preview({ parentId: siblingPlan.id })).status, 409);
+  const confirmation = await p.confirm();
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: p.specialist,
+      version: 1,
+      body: { ...fromTemplate(2), instructions: "new criteria" },
+    }),
+  );
+  assert.equal((await p.send(confirmation)).status, 409);
+  assert.equal((await p.preview()).status, 409);
+  assert.equal((await p.preview({ recipientVersion: 2 })).status, 200);
+  assert.equal((await p.history()).attempts.length, 0);
+});
+
+test("Agent delegation · focused question and local guidance never grant planning or note writes", async (t) => {
+  const p = await delegationFixture(t);
+  for (const question of ["   ", "a".repeat(401)])
+    assert.equal((await p.preview({ question })).status, 400);
+  assert.equal((await p.preview({ question: "x".repeat(400) })).status, 200);
+  assert.equal((await p.preview({ notes: [p.target] })).status, 409);
+  const shown = await memoryResult<ReviewPreview>(p.preview());
+  const payload = JSON.parse(shown.content);
+  assert.equal(payload.question, p.delegate.question);
+  assert.equal(payload.planning, false);
+  assert.equal(payload.task.title, "Add CSV export");
+  assert.equal(payload.skills[0].name, "Research");
+  assert.doesNotMatch(
+    shown.content,
+    /supervisor instruction|UTF-8 and quoted fields|Private planner criterion|Check empty results|"steps"|"review"/,
+  );
+  const receipt = await memoryResult<{ replyId: number }>(
+    p.send(await p.confirm()),
+  );
+  const panel = await p.read();
+  const reply = panel.runs[0];
+  assert.equal(reply.id, receipt.replyId);
+  assert.equal(reply.state, "Suggested");
+  assert.equal(reply.trigger, "Delegation");
+  assert.equal(reply.delegationOf, p.parent);
+  assert.match(reply.summary.join(" "), /Guidance.*Research.*Documentation/s);
+  assert.deepEqual(reply.steps, []);
+  assert.equal(panel.ai.used, 0);
+  assert.equal((await p.tasks()).length, 1);
+  assert.equal((await memoryResult(p.call(memoryPath))).notes.length, 3);
+  assert.equal(
+    (await p.preview({ parentId: reply.id, requestId: randomUUID() })).status,
+    409,
+  );
+  assert.equal(
+    (await p.agents({ op: "decide", runId: reply.id, approve: true })).status,
+    409,
+  );
+});
+
+test("Agent delegation · exact local prompt excludes the proposal, sender-only context and sibling answer", async (t) => {
+  let prompt = "";
+  const p = await delegationFixture(t, {
+    respond: async (text) => {
+      prompt = text;
+    },
+    response: () => ({ summary: ["Consult the export contract."] }),
+  });
+  const review = await p.confirm({
+    kind: "review",
+    recipientId: p.input.recipientId,
+    recipientVersion: undefined,
+    question: "Sibling question",
+    requestId: randomUUID(),
+  });
+  await memoryResult(p.send(review));
+  const shown = await memoryResult<ReviewPreview>(
+    p.preview({ mode: "ollama" }),
+  );
+  assert.equal(prompt, "");
+  assert.ok(shown.content.includes(p.delegate.question));
+  assert.doesNotMatch(
+    shown.content,
+    /Sibling question|Missing Verify|duplicate step titles|supervisor instruction|UTF-8 and quoted fields|"steps"|"review"/,
+  );
+  const body = {
+    ...p.delegate,
+    op: "confirm",
+    mode: "ollama",
+    ticket: shown.ticket,
+  };
+  assert.equal(
+    (await p.send({ ...body, question: "A different question" })).status,
+    409,
+  );
+  await memoryResult(p.send(body));
+  assert.equal(prompt, shown.content);
+  const { runs, ai } = await p.read();
+  assert.equal(ai.used, 1);
+  assert.equal(runs[0].state, "Suggested");
+  assert.equal(runs[0].steps.length, 0);
+  assert.deepEqual(runs[0].summary, ["Consult the export contract."]);
+  assert.equal(runs.find((r) => r.id === p.parent)?.state, "Pending");
+  assert.equal((await p.tasks()).length, 1);
+});
+
+test("Agent delegation · review and delegation share one running attempt and reserve two unique recipients", async (t) => {
+  let release!: () => void, entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const p = await delegationFixture(t, {
+    respond: async () => {
+      entered();
+      await gate;
+    },
+  });
+  const reviewer = await p.create(fromTemplate(3));
+  const confirmation = await p.confirm({
+    mode: "ollama",
+    recipientId: p.input.recipientId,
+    notes: [p.target],
+  });
+  const response = p.send(confirmation);
+  const review = {
+    kind: "review" as const,
+    recipientVersion: undefined,
+    recipientId: reviewer,
+    requestId: randomUUID(),
+  };
+  await started;
+  try {
+    assert.equal((await p.preview(review)).status, 409);
+    const h = await p.history();
+    assert.equal(h.delegates.length + h.reviewers.length, 0);
+    assert.equal(
+      (await memoryResult<{ status: string }>(p.send(confirmation))).status,
+      "Running",
+    );
+  } finally {
+    release();
+  }
+  assert.equal((await response).status, 200);
+  assert.equal(
+    (await p.preview({ ...review, recipientId: p.input.recipientId })).status,
+    409,
+  );
+  await memoryResult(p.send(await p.confirm(review)));
+  const h = await p.history();
+  assert.equal(h.slots, 0);
+  assert.deepEqual(
+    h.attempts.map((a) => a.kind),
+    ["delegation", "review"],
+  );
+  assert.equal((await p.preview({ requestId: randomUUID() })).status, 409);
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Agent delegation · reject model actions, preserve failed slot and retry only with fresh confirmation", async (t) => {
+  const p = await delegationFixture(t, {
+    response: () => ({ summary: ["bad"], steps: [], saveNote: "do this" }),
+  });
+  const bad = await p.confirm({
+    mode: "ollama",
+    recipientId: p.input.recipientId,
+  });
+  assert.equal((await p.send(bad)).status, 502);
+  assert.equal(
+    (await memoryResult<{ status: string }>(p.send(bad))).status,
+    "Failed",
+  );
+  assert.equal((await p.history()).slots, 1);
+  assert.equal((await memoryResult(p.call(memoryPath))).notes.length, 3);
+  const other = await p.create(fromTemplate(3));
+  await memoryResult(
+    p.send(
+      await p.confirm({
+        kind: "review",
+        recipientId: other,
+        recipientVersion: undefined,
+        requestId: randomUUID(),
+      }),
+    ),
+  );
+  const full = await p.history();
+  assert.equal(full.slots, 0);
+  assert.deepEqual(
+    full.delegates.map((r) => [r.id, r.retry]),
+    [[p.input.recipientId, true]],
+  );
+  assert.equal(full.reviewers.length, 0);
+  const retry = { requestId: randomUUID(), recipientId: p.input.recipientId };
+  assert.equal(
+    (await p.preview({ ...retry, kind: "review", recipientVersion: undefined }))
+      .status,
+    409,
+  );
+  await memoryResult(p.send(await p.confirm(retry)));
+  const h = await p.history();
+  assert.equal(h.slots, 0);
+  assert.deepEqual(
+    h.attempts.map((a) => a.status),
+    ["Failed", "Answered", "Answered"],
+  );
+  assert.equal(h.attempts[2].recipientId, h.attempts[0].recipientId);
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Agent delegation · restart preserves both exchange types and source deletion removes derived memory", async (t) => {
+  const p = await delegationFixture(t);
+  const { replyId } = await memoryResult<{ replyId: number }>(
+    p.send(await p.confirm()),
+  );
+  await memoryResult(
+    p.send(
+      await p.confirm({
+        kind: "review",
+        recipientId: p.input.recipientId,
+        recipientVersion: undefined,
+        requestId: randomUUID(),
+      }),
+    ),
+  );
+  await p.restart();
+  const h = await p.history();
+  assert.deepEqual(
+    h.attempts.map((a) => a.kind),
+    ["delegation", "review"],
+  );
+  assert.equal(h.attempts[0].replyId, replyId);
+  assert.equal(h.attempts[0].answer?.stale, false);
+  assert.match(h.attempts[0].answer!.summary[0], /Guidance/);
+  const saved = await p.write(
+    saveNote(3, "Use the export contract", { sourceId: replyId }),
+  );
+  assert.equal(saved.notes[0].sourceId, replyId);
+  const db = new Database(p.path);
+  try {
+    db.prepare("DELETE FROM activity WHERE taskId=1").run();
+    db.prepare("DELETE FROM tasks WHERE id=1").run();
+    assert.equal(
+      db.prepare("SELECT count(*) FROM agent_reviews").pluck().get(),
+      0,
+    );
+    assert.equal(
+      db
+        .prepare("SELECT count(*) FROM agent_notes WHERE sourceId=?")
+        .pluck()
+        .get(replyId),
+      0,
+    );
+  } finally {
+    db.close();
+  }
+  assert.equal((await memoryResult(p.call(memoryPath))).notes.length, 3);
+});
+
+test("Agent delegation · reassignment during warm-up discards the exchange before disclosure", async (t) => {
+  let reassign!: () => Promise<void>,
+    sent = 0;
+  const p = await delegationFixture(t, {
+    warm: async () => reassign(),
+    respond: async () => {
+      sent++;
+    },
+  });
+  const other = await p.create({ ...fromTemplate(1), name: "New lead" });
+  reassign = async () => {
+    await memoryResult(
+      p.agents({
+        op: "agent",
+        version: 1,
+        id: p.specialist,
+        body: { ...fromTemplate(2), reportsTo: other },
+      }),
+    );
+  };
+  const body = await p.confirm({ mode: "ollama" });
+  assert.equal((await p.send(body)).status, 409);
+  assert.equal(sent, 0);
+  const h = await p.history();
+  assert.equal(h.attempts[0].status, "Discarded");
+  assert.equal(h.attempts[0].replyId, null);
+  assert.ok(!h.delegates.some((a) => a.id === p.specialist));
+  const { runs, ai } = await p.read();
+  assert.equal(ai.used, 1);
+  assert.equal(runs.find((r) => r.id === p.parent)?.stale, false);
 });

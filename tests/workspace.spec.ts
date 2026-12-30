@@ -1627,3 +1627,149 @@ test("Agent review · opening an older reply never offers decisions on a differe
   await link.click();
   await expect(page.getByText("Suggested", { exact: true })).toBeVisible();
 });
+
+test("Agent delegation · supervisor asks a direct report and explicitly saves its answer on mobile", async ({
+  page,
+}) => {
+  const { btn, dialog, url } = await recallPage(page, "Delegated research");
+  const agents = url.slice(0, -"/memory".length);
+  const created = await page.request.post(agents, {
+    data: { op: "agent", version: 0, body: fromTemplate(2) },
+  });
+  expect(created.status()).toBe(200);
+  await btn("Refresh agents").click();
+  await expect(
+    page.getByRole("button", { name: /Researcher Planner/ }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("button", { name: /Project supervisor Planner/ })
+    .click();
+  await btn("Propose plan").click();
+  const delegate = btn("Delegate question");
+  await expect(delegate).toBeEnabled();
+  await delegate.focus();
+  await page.keyboard.press("Enter");
+  const picker = dialog.getByRole("combobox", { name: "Direct report" });
+  await expect(picker.locator("option")).toHaveCount(2);
+  await picker.selectOption({ label: "Researcher" });
+  const input = dialog.getByRole("textbox", { name: "Question", exact: true });
+  await expect(input).toHaveAttribute("maxlength", "400");
+  await expect(btn("Preview guidance")).toBeDisabled();
+  await input.fill("Where should we verify CSV requirements?");
+  await btn("Preview guidance").click();
+  const prompt = dialog.getByLabel("Outgoing question");
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toContainText(
+    "Where should we verify CSV requirements?",
+  );
+  await expect(prompt).not.toContainText('"steps"');
+  await expect(dialog.getByText(/share two recipients/)).toBeVisible();
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByText("2 of 2 slots available", { exact: true }),
+  ).toBeVisible();
+  await delegate.click();
+  await dialog
+    .getByRole("combobox", { name: "Direct report" })
+    .selectOption({ label: "Researcher" });
+  await input.fill("Where should we verify CSV requirements?");
+  await btn("Preview guidance").click();
+  await btn("Confirm delegation").click();
+  const reply = page.getByRole("button", { name: /View reply #/ });
+  await expect(reply).toBeVisible();
+  await btn("Trace run").click();
+  await expect(
+    page.getByRole("list", { name: "Exchange history" }),
+  ).toContainText("Where should we verify CSV requirements?");
+  await page.getByText("Read answer", { exact: true }).click();
+  await expect(
+    page.getByRole("list", { name: "Exchange history" }),
+  ).toContainText("Guidance for");
+  await reply.click();
+  await expect(page.getByText(/Guidance for/)).toBeVisible();
+  await expect(
+    page
+      .locator(".proposal > p")
+      .filter({ hasText: "Research · Gather evidence for the task" }),
+  ).toHaveCSS("white-space", "pre-line");
+  await expect(btn("Delegate question")).toHaveCount(0);
+  await expect(btn("Ask for review")).toHaveCount(0);
+  const source = await page.getByLabel("Select run").inputValue();
+  await btn("Save to memory").click();
+  await dialog
+    .getByLabel("Note text")
+    .fill("Validate CSV against the signed interface contract.");
+  await btn("Save note").click();
+  await expect(
+    dialog.getByText("Run #" + source + " ·", { exact: false }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: /View proposal #/ }).click();
+  await expect(btn("Reject")).toBeEnabled();
+});
+test("Agent delegation · Ollama preview omits the supervisor's notes and shares the review limit", async ({
+  page,
+}) => {
+  const { btn, dialog, url } = await recallPage(page, "Specialist advice");
+  const agents = url.slice(0, -"/memory".length);
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  expect(
+    (
+      await page.request.post(agents, {
+        data: { op: "agent", version: 0, body: fromTemplate(4) },
+      })
+    ).status(),
+  ).toBe(200);
+  await page
+    .getByRole("button", { name: /Project supervisor Planner/ })
+    .click();
+  await btn("Context").click();
+  await dialog
+    .getByRole("checkbox", { name: /Hidden supervisor detail/ })
+    .check();
+  await btn("Use local rules").click();
+  await btn("Delegate question").click();
+  await dialog
+    .getByRole("combobox", { name: "Direct report" })
+    .selectOption({ label: "Planner" });
+  await dialog
+    .getByLabel("Question", { exact: true })
+    .fill("Which edge cases should we check?");
+  await dialog.getByText(/Optional context/).click();
+  await dialog.getByRole("checkbox", { name: /Check empty files/ }).check();
+  await btn("Preview Ollama question").click();
+  const prompt = dialog.getByLabel("Outgoing question");
+  await expect(prompt).toContainText("Check empty files");
+  await expect(prompt).not.toContainText("Hidden supervisor detail");
+  await expect(prompt).not.toContainText('"steps"');
+  await btn("Confirm delegation").click();
+  await page.getByRole("button", { name: /View reply #/ }).click();
+  await expect(
+    page.getByText("Check empty results and fields that contain commas."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: /View proposal #/ }).click();
+  await btn("Ask for review").click();
+  const choices = dialog.getByRole("combobox", { name: "Reviewer" });
+  await expect(choices.locator("option")).toHaveCount(1);
+  await expect(choices.locator("option")).toHaveText("Reviewer");
+  await btn("Preview rules review").click();
+  await btn("Confirm review").click();
+  await expect(page.getByRole("button", { name: /View reply #/ })).toHaveCount(
+    2,
+  );
+  await expect(
+    page.getByText("0 of 2 slots available", { exact: true }),
+  ).toBeVisible();
+  await expect(btn("Delegate question")).toHaveCount(0);
+  await expect(btn("Ask for review")).toHaveCount(0);
+  await expect(btn("Reject")).toBeEnabled();
+});

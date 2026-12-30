@@ -1,7 +1,8 @@
 import { useEffect, useState, useRef } from "react";
 import { MessagesSquare, ArrowRight, MessageSquareText } from "lucide-react";
-import type { Run, AISettings } from "./agents";
+import { parentRunId, type Run, type AISettings } from "./agents";
 import type {
+  ExchangeKind,
   ReviewHistory,
   ReviewPreview,
   ReviewRequest,
@@ -30,16 +31,22 @@ function Ask({
   run,
   ai,
   history,
+  kind,
   close,
   send,
 }: Pick<Props, "path" | "space" | "run" | "ai"> & {
   history: ReviewHistory;
+  kind: ExchangeKind;
   close: () => void;
   send: (preview: Preview) => void;
 }) {
-  const [id, choose] = useState(history.reviewers[0].id);
-  const target = history.reviewers.find((r) => r.id === id)!;
-  const [question, ask] = useState("What is missing or risky in this plan?");
+  const delegation = kind === "delegation";
+  const recipients = delegation ? history.delegates : history.reviewers;
+  const [id, choose] = useState(recipients[0].id);
+  const target = recipients.find((r) => r.id === id)!;
+  const [question, ask] = useState(
+    delegation ? "" : "What is missing or risky in this plan?",
+  );
   const [picked, select] = useState<NoteRef[]>([]);
   const [query, search] = useState("");
   const [revision, load] = useState(0);
@@ -57,7 +64,11 @@ function Ask({
       (ref) =>
         !notes.some((n) => ref.id === n.id && ref.revision === n.revision),
     );
-  const blocked = busy || expired || (!notes && picked.length > 0);
+  const blocked =
+    busy ||
+    expired ||
+    (!notes && picked.length > 0) ||
+    (delegation && !question.trim());
   function reset() {
     show(undefined);
     select([]);
@@ -73,6 +84,7 @@ function Ask({
       requestId: crypto.randomUUID(),
       parentId: run.id,
       recipientId: id,
+      ...(delegation ? { kind, recipientVersion: target.version } : {}),
       question,
       ...(picked.length ? { notes: picked } : {}),
     };
@@ -91,7 +103,15 @@ function Ask({
   }
   return (
     <Modal
-      title={preview ? "Confirm peer review" : "Ask for review"}
+      title={
+        delegation
+          ? preview
+            ? "Confirm delegation"
+            : "Delegate question"
+          : preview
+            ? "Confirm peer review"
+            : "Ask for review"
+      }
       wide
       close={() => {
         if (!busy) close();
@@ -107,7 +127,8 @@ function Ask({
           </small>
           <strong>{(preview?.source ?? run.route).join(" → ")}</strong>
           <small>
-            Reviewer · Advice only · v{preview?.version ?? target.version}
+            {delegation ? "Direct report" : "Reviewer"} · Advice only · v
+            {preview?.version ?? target.version}
           </small>
           <strong>{(preview?.route ?? target.route).join(" → ")}</strong>
         </div>
@@ -116,12 +137,21 @@ function Ask({
           {target.retry
             ? "Retrying uses the original slot."
             : "A confirmed request uses one slot."}{" "}
-          The question and advice stay with the task until deletion.
+          Reviews and delegated questions share two recipients per proposal. The
+          question and advice stay with the task until deletion.
         </p>
-        <p className="reviewWarning">
-          Step descriptions can repeat the sender’s instructions or saved notes.
-          Check the full text before sharing.
-        </p>
+        {delegation ? (
+          <p>
+            The specialist receives the task, your question, their own
+            instructions and skills, and any notes you select here. Plan steps
+            and earlier replies stay out of the request.
+          </p>
+        ) : (
+          <p className="reviewWarning">
+            Step descriptions can repeat the sender’s instructions or saved
+            notes. Check the full text before sharing.
+          </p>
+        )}
         {error && <div role="alert">{error}</div>}
         {(problem || expired) && (
           <div role="alert">
@@ -140,11 +170,17 @@ function Ask({
                 : "1 local attempt"}
             </strong>
             <p>
-              Confirm within two minutes. The reviewer cannot change the task or
-              approve the plan.
+              Confirm within two minutes. The recipient cannot change the task
+              or approve the plan.
             </p>
             {!blocked ? (
-              <pre ref={prompt} tabIndex={0} aria-label="Outgoing review">
+              <pre
+                ref={prompt}
+                tabIndex={0}
+                aria-label={
+                  delegation ? "Outgoing question" : "Outgoing review"
+                }
+              >
                 {preview.content}
               </pre>
             ) : (
@@ -166,14 +202,14 @@ function Ask({
                 disabled={blocked}
                 onClick={() => send(preview)}
               >
-                Confirm review
+                {delegation ? "Confirm delegation" : "Confirm review"}
               </button>
             </div>
           </>
         ) : (
           <>
             <label>
-              Reviewer
+              {delegation ? "Direct report" : "Reviewer"}
               <select
                 value={id}
                 disabled={busy}
@@ -182,7 +218,7 @@ function Ask({
                   reset();
                 }}
               >
-                {history.reviewers.map((r) => (
+                {recipients.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.route.at(-1)}
                     {r.retry ? " · Retry" : ""}
@@ -191,8 +227,12 @@ function Ask({
               </select>
             </label>
             <label>
-              Review question
+              {delegation ? "Question" : "Review question"}
               <textarea
+                required={delegation}
+                placeholder={
+                  delegation ? "Which edge cases should we test?" : undefined
+                }
                 rows={2}
                 value={question}
                 maxLength={400}
@@ -200,10 +240,16 @@ function Ask({
                 onChange={(e) => ask(e.target.value)}
               />
             </label>
+            {delegation && (
+              <small>
+                {question.length}/400 characters · Local rules provide a
+                checklist based on this specialist’s skills.
+              </small>
+            )}
             <details>
               <summary>Optional context · {picked.length} selected</summary>
               <p>
-                Choose notes for this reviewer. Local rules list them as
+                Choose notes for this recipient. Local rules list them as
                 criteria for you to check.
               </p>
               <NoteChoices
@@ -220,7 +266,9 @@ function Ask({
                   disabled={blocked || ai.used >= ai.dailyLimit}
                   onClick={() => inspect("ollama")}
                 >
-                  Preview Ollama review
+                  {delegation
+                    ? "Preview Ollama question"
+                    : "Preview Ollama review"}
                 </button>
               )}
               <button
@@ -228,7 +276,7 @@ function Ask({
                 disabled={blocked}
                 onClick={() => inspect("rules")}
               >
-                Preview rules review
+                {delegation ? "Preview guidance" : "Preview rules review"}
               </button>
             </div>
           </>
@@ -238,11 +286,15 @@ function Ask({
   );
 }
 
-export function PeerReviews(props: Props) {
+export function AgentExchanges(props: Props) {
   const { run, path, space, trace, open, busy, refresh } = props;
-  const parentId = run.reviewOf ?? run.id;
+  const sourceId = parentRunId(run);
+  const parentId = sourceId ?? run.id;
   const [history, set] = useState<ReviewHistory>();
-  const [dialog, show] = useState<ReviewHistory>();
+  const [dialog, show] = useState<{
+    history: ReviewHistory;
+    kind: ExchangeKind;
+  }>();
   const [error, report] = useState("");
   const [revision, reload] = useState(0);
   const [submitting, submit] = useState(false);
@@ -296,32 +348,52 @@ export function PeerReviews(props: Props) {
     refresh();
   }
   const pending = run.state === "Pending" && !run.stale;
-  if (!pending && !run.reviewOf && !history?.attempts.length && !error)
-    return null;
+  const shared =
+    !!history?.delegates.length ||
+    !!history?.attempts.some((a) => a.kind === "delegation");
+  if (!pending && !sourceId && !history?.attempts.length && !error) return null;
   return (
-    <section className="peerReviews" aria-label="Peer review">
+    <section
+      className="peerReviews"
+      aria-label={shared ? "Agent exchanges" : "Peer review"}
+    >
       <div className="agentRow">
         <MessagesSquare size={17} />
-        <strong>Peer review</strong>
+        <strong>{shared ? "Agent exchanges" : "Peer review"}</strong>
         {history && <small>{history.slots} of 2 slots available</small>}
         {history && pending && !submitting && history.reviewers.length > 0 && (
           <button
             className="outline"
             disabled={busy}
-            onClick={() => show(history)}
+            onClick={() => show({ history, kind: "review" })}
           >
             Ask for review
           </button>
         )}
-        {run.reviewOf && (
+        {history && pending && !submitting && history.delegates.length > 0 && (
+          <button
+            className="outline"
+            disabled={busy}
+            onClick={() => show({ history, kind: "delegation" })}
+          >
+            Delegate question
+          </button>
+        )}
+        {sourceId && (
           <button className="text" onClick={() => open(parentId)}>
             View proposal #{parentId}
           </button>
         )}
       </div>
+      {shared && pending && (
+        <small>
+          Reviews and questions share two recipient slots. Only one request can
+          run at a time. A retry uses its original slot.
+        </small>
+      )}
       {submitting && (
         <p role="status">
-          Review in progress. You can still approve or reject this proposal.
+          Request in progress. You can still approve or reject this proposal.
         </p>
       )}
       {failure && <p role="alert">{failure}</p>}
@@ -333,15 +405,16 @@ export function PeerReviews(props: Props) {
           </button>
         </p>
       )}
-      {run.reviewOf && (
+      {sourceId && (
         <p>
           {run.stale
-            ? "Historical advice · The proposal or review context is no longer current."
+            ? "Historical advice · The proposal or its context is no longer current."
             : "Advice only. Return to the proposal to make a decision."}
         </p>
       )}
       {pending &&
         history &&
+        !shared &&
         !history.reviewers.length &&
         !!history.slots &&
         !history.attempts.some((a) => a.status === "Running") && (
@@ -351,12 +424,13 @@ export function PeerReviews(props: Props) {
           </p>
         )}
       {history && history.attempts.length > 0 && (
-        <ol aria-label="Review exchanges">
+        <ol aria-label={shared ? "Exchange history" : "Review exchanges"}>
           {history.attempts.map((a) => (
             <li key={a.id}>
               <div className="agentRow">
                 <MessageSquareText size={15} />
                 <strong>
+                  {a.kind === "delegation" ? "Question" : "Review"} ·{" "}
                   {a.route.join(" → ")} · v{a.version}
                 </strong>
                 <span className="agentBadge">{a.status}</span>
@@ -372,6 +446,16 @@ export function PeerReviews(props: Props) {
                 </small>
               )}
               {a.reason && <p>{a.reason}</p>}
+              {a.answer && !sourceId && (
+                <details className="exchangeAnswer">
+                  <summary>
+                    {a.answer.stale ? "Read historical answer" : "Read answer"}
+                  </summary>
+                  {a.answer.summary.map((line, i) => (
+                    <p key={i}>{line}</p>
+                  ))}
+                </details>
+              )}
               {a.replyId && a.replyId !== run.id && (
                 <button className="text" onClick={() => open(a.replyId!)}>
                   View reply #{a.replyId}
@@ -382,7 +466,7 @@ export function PeerReviews(props: Props) {
           ))}
         </ol>
       )}
-      {dialog && <Ask {...props} history={dialog} close={close} send={send} />}
+      {dialog && <Ask {...props} {...dialog} close={close} send={send} />}
     </section>
   );
 }

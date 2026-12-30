@@ -146,7 +146,7 @@ In **Agents**, select a task and open **Context**. Search by text or author and 
 
 Relay checks the full prompt and output allowance against an 8,192-token context. For runs with notes, the local model must report compatible Qwen 2 or Qwen 3.5 architecture and byte-level tokenizer metadata. The conservative byte count can reject a prompt that would fit. Try fewer notes, a shorter task or local rules. Runs without notes keep their existing model support. Automatic triggers and OpenAI never receive a note selection.
 
-The agent endpoint accepts ordered `{id, revision}` references in `notes` for `run` and `localPreview`. Send the same references and the returned ticket to `generate`. Relay checks the selection again before sending, saving and approving. Run history stores references. The [Phase 3.4 design](phase-3.4.md) covers reviews and planned delegation.
+The agent endpoint accepts ordered `{id, revision}` references in `notes` for `run` and `localPreview`. Send the same references and the returned ticket to `generate`. Relay checks the selection again before sending, saving and approving. Run history stores references. The [Phase 3.4 design](phase-3.4.md) covers peer review and delegation.
 
 ## Phase 3.4.3 · Peer review
 
@@ -154,12 +154,23 @@ Open an unfinished task in **Agents**, propose a plan and choose **Ask for revie
 
 1. Edit the question (up to 400 characters) and optionally choose up to four notes for the reviewer. Sender notes are never attached automatically. Step descriptions can already contain instructions or note text.
 2. Preview the full request. **Local rules** checks phase coverage, a missing Verify step and duplicate titles. Check the attached criteria yourself. **Ollama** uses the same local model and prompt limits as context selection, even without notes. OpenAI is unavailable for review.
-3. Cancel for free or confirm within two minutes in the same session. Confirmation uses one of two distinct reviewer slots. Each confirmed model attempt counts against the daily allowance, including warm-up failures. A failed or discarded attempt can be retried with a new preview in the same slot while the proposal is current.
+3. Cancel for free or confirm within two minutes in the same session. Reviews and delegated questions share two recipient slots. Each confirmed model attempt counts against the daily allowance, including warm-up failures. A failed or discarded attempt can be retried with a new preview in the same slot while the proposal is current.
 4. Open **View reply** in the proposal or **Trace run**. **View proposal** returns to the decision. Replies remain suggestions and cannot request further reviews. A decision during generation discards late advice. Losing a reviewer note makes that advice historical. Losing a proposal note blocks approval of the plan.
 
 Review attempts retain the question, requester, route, note references, times and outcome with the parent task. Relay keeps one copy of the reply in run history. A restart marks interrupted requests failed without submitting them again.
 
 Under `/api/projects/:id/agents`, use `GET /reviews/:parentId` for attempts and eligible reviewers. POST to `/reviews` with `op: "preview"`, a fresh UUID `requestId`, `parentId`, `recipientId`, `question`, `mode` (`rules` or `ollama`) and optional `notes`. Repeat with `op: "confirm"` and the ticket. An identical confirmation returns the current receipt after access checks. Use `?runId=` on the library to include a linked run outside recent history. Opening a task in Agents uses `?taskId=` to recover its older reviewed proposals.
+
+## Phase 3.4.4 · Delegate a question
+
+1. In **Agents**, select **Project supervisor** and an unfinished task, then **Propose plan**. On that pending proposal choose **Delegate question**. The recipient must report directly to the supervisor and have an enabled route that matches the task’s team.
+2. Enter one question of up to 400 characters. Optionally choose up to four project or recipient notes. The preview shows the exact request, including the recipient’s skills, instructions, goal and allowed task fields. It excludes proposal steps, the sender’s instructions, earlier answers and any notes you did not select.
+3. **Preview guidance** gives a local checklist based on the specialist’s skills. **Preview Ollama question** lets a compatible local model answer in its own words. Confirm within two minutes. No question goes to OpenAI.
+4. Open **Trace run → Read answer** or **View reply**. The answer is a level 1 suggestion. It creates no tasks or notes and cannot initiate another request. Managers may separately use **Save to memory** to edit and save an excerpt. Deleting the source task removes the exchange and notes derived from its runs.
+
+Each proposal supports two distinct recipients across questions and reviews, with one request running at a time. A failed or discarded attempt can be retried with the same recipient and request type using a new preview and request ID, even if both slots are taken. A human can still approve or reject while an answer is pending.
+
+The existing review endpoint returns eligible direct reports in `delegates`. Include `kind: "delegation"`, the selected `recipientVersion` and a nonempty `question` in both preview and confirmation. The trace records the request kind and resolves answers from their linked runs. Older exchanges default to peer review.
 
 ## Verification and boundaries
 

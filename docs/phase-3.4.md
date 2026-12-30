@@ -1,6 +1,6 @@
 # Phase 3.4 · Agent memory and collaboration
 
-[Memory, context selection and peer review](phase-3.md#phase-341--saved-memory) are implemented through Phase 3.4.3. Delegation remains proposed.
+[Memory, context selection, peer review and delegation](phase-3.md#phase-341--saved-memory) are implemented through Phase 3.4.4.
 
 ## Problem statement
 
@@ -33,6 +33,10 @@ flowchart LR
 ```
 
 **Reading the graph.** Solid arrows show what happened. Dotted arrows mean information was available to that step. Neither kind creates a task dependency. In the existing **Trace run**, put this exchange alongside the proposal. Keep the proposed subtask dependency graph in its own section.
+
+### Delegate a CSV question
+
+Start a plan as Project supervisor. Choose **Delegate question** and ask a direct report which edge cases the export should handle. Select any relevant notes explicitly. Review the request, then confirm it. On the original trace, **Read answer** shows the specialist’s response. The supervisor’s proposal stays pending until a person decides.
 
 ### How the three communication models fit
 
