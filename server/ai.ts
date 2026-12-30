@@ -84,7 +84,7 @@ export function modelInput(
 export type ModelInput = ReturnType<typeof modelInput> & {
   review?: { question: string; steps: Step[] };
   question?: string;
-  brief?: { request: string };
+  brief?: { request: string; excerpt?: string };
 };
 export type Draft = {
   steps: Step[];

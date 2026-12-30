@@ -36,7 +36,18 @@ function stale(): never {
 export function briefService(
   db: Database.Database,
   s: WorkerServices,
-  source: (c: Context, pid: number, input: BriefInput) => Source,
+  source: (
+    c: Context,
+    pid: number,
+    input: BriefInput,
+    running?: number,
+  ) => Source,
+  reserveHandoff: (
+    c: Context,
+    pid: number,
+    input: BriefInput,
+    agent: string,
+  ) => void,
 ) {
   db.exec(`
  CREATE TABLE IF NOT EXISTS worker_briefs(
@@ -79,6 +90,7 @@ export function briefService(
     const manage = s.access(c, pid);
     return rows.map((r) => ({
       id: r.id,
+      handoffSource: r.handoffSource ?? undefined,
       requestId: r.actor === c.actor.id ? r.requestId : undefined,
       by: r.by,
       agentId: r.agentId,
@@ -165,12 +177,13 @@ export function briefService(
     }
     function build(actor: Context, running?: number) {
       authorize(actor);
-      const data = source(actor, pid, input);
+      const data = source(actor, pid, input, running);
       const ai = s.settings(pid);
       const attempt = input.retryOf ? lookup(pid, input.retryOf) : undefined;
       if (
         input.retryOf &&
         (!attempt ||
+          (attempt.handoffSource ?? undefined) !== input.handoff?.sourceId ||
           attempt.taskId !== input.taskId ||
           attempt.agentId !== input.agentId ||
           attempt.snapshot !== data.snapshot ||
@@ -203,6 +216,7 @@ export function briefService(
         actor.actor.id,
         input.requestId,
         data.snapshot,
+        input.handoff,
         data.latest,
         data.base.noteSourceRevisions,
         last,
@@ -257,12 +271,13 @@ export function briefService(
           prompt,
           input.ticket,
         );
+        reserveHandoff(fresh, pid, input, next.base.agent);
         s.reserve(fresh, pid, next.ai);
         const id = Number(
           db
             .prepare(
-              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?)`,
+              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?)`,
             )
             .run(
               pid,
@@ -280,6 +295,7 @@ export function briefService(
               Date.now(),
               input.retryOf ?? null,
               next.attempt,
+              input.handoff?.sourceId ?? null,
             ).lastInsertRowid,
         );
         s.audit(
@@ -345,8 +361,8 @@ export function briefService(
           const resultId = Number(
             db
               .prepare(
-                `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result)
- VALUES(?,?,?,?,?,?,?,?,?)`,
+                `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result,handoffSource)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`,
               )
               .run(
                 pid,
@@ -358,6 +374,7 @@ export function briefService(
                 c.actor.name,
                 Date.now(),
                 result,
+                input.handoff?.sourceId ?? null,
               ).lastInsertRowid,
           );
           finish(final, pid, id, "Completed", "", resultId);

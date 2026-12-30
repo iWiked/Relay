@@ -1,4 +1,5 @@
 import { autonomy, effective, type Library, type Run } from "./agents";
+import type { WorkerTrace } from "./work";
 import type { NoteSource } from "./memory";
 
 export type GraphNode = {
@@ -10,7 +11,9 @@ export type GraphNode = {
     | "agent"
     | "trigger"
     | "output"
-    | "step";
+    | "step"
+    | "worker"
+    | "handoff";
   title: string;
   label: string;
   detail: string[];
@@ -101,7 +104,11 @@ export function hierarchy(lib: Library) {
 
 // Run routes contain historical labels, not stable references to the live
 // hierarchy. Use position IDs so repeated names and later edits stay distinct.
-export function trace(run: Run, sources: NoteSource[] = []) {
+export function trace(
+  run: Run,
+  sources: NoteSource[] = [],
+  work: WorkerTrace[] = [],
+) {
   const nodes: GraphNode[] = [
     {
       id: "source",
@@ -183,6 +190,49 @@ export function trace(run: Run, sources: NoteSource[] = []) {
       taskId: run.decision?.created[i],
     }),
   );
+  // Results and transfers form a separate branch. They are never task prerequisites.
+  const incoming = new Map<number, string>();
+  for (const row of work) {
+    if (run.decision?.created[row.step] !== row.taskId) continue;
+    const id = "result-" + row.id;
+    const decision = row.decision;
+    const state = decision
+      ? decision.accepted
+        ? "Accepted"
+        : "Rejected"
+      : "Pending";
+    nodes.push({
+      id,
+      kind: "worker",
+      taskId: row.taskId,
+      title: row.agent + " · " + row.kind + " #" + row.id,
+      label: row.stale ? "Historical" : state,
+      parents: [incoming.get(row.id) ?? stepId(row.step)],
+      detail: [
+        "Requested by " + row.by,
+        ...(decision ? [state + " by " + decision.by] : []),
+        ...(row.stale ? [row.stale] : []),
+      ],
+    });
+    const link = row.transfer;
+    if (!link) continue;
+    const bridge = "handoff-" + row.id;
+    if (link.resultId) incoming.set(link.resultId, bridge);
+    nodes.push({
+      id: bridge,
+      kind: "handoff",
+      taskId: row.taskId,
+      title: "Hand off to " + link.agent,
+      label: "From result #" + row.id,
+      parents: [id],
+      detail: [
+        "Requested by " + link.by,
+        new Date(link.created).toLocaleString(),
+        link.excerpt.text,
+        ...row.attempts,
+      ],
+    });
+  }
   // Place note inputs beside the last supervisor so links only span one row.
   return layout(nodes, Math.max(0, run.route.length - 1));
 }

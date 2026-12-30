@@ -673,3 +673,32 @@
   max-height: 210px;
   overflow: auto;
 }
+
+.handoffBox {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.handoffBox textarea {
+  width: 100%;
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+  background: white;
+  user-select: text;
+}
+.handoffBox blockquote {
+  margin: 0;
+  border-left: 3px solid var(--brand);
+  padding: 6px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: white;
+  max-height: 25dvh;
+  overflow: auto;
+}
+.workerBody [data-result]:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}

@@ -104,6 +104,9 @@ export function AttemptHistory({
           <small>
             {a.by} · {a.model} · {new Date(a.created).toLocaleString()}
           </small>
+          {a.handoffSource && (
+            <small>Handoff from result #{a.handoffSource}</small>
+          )}
           {a.retryOf && <small>Retry of attempt #{a.retryOf}</small>}
           {a.finished && (
             <small>Finished {new Date(a.finished).toLocaleString()}</small>

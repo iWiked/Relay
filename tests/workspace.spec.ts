@@ -2052,3 +2052,140 @@ test("Worker brief · slow activity reads show cancellation from another tab bef
   await closed;
   await expect(btn("Send brief to Ollama")).toBeVisible();
 });
+
+async function handoffPage(
+  page: import("@playwright/test").Page,
+  name: string,
+) {
+  const { btn, open, dialog } = await workerPage(page, name);
+  await btn("New agent").click();
+  await page
+    .getByRole("combobox", { name: "Template", exact: true })
+    .selectOption({ label: "Developer" });
+  await page.getByLabel("Grant Checklist").check();
+  await btn("Create agent").click();
+  await expect(
+    page.getByRole("heading", { name: "Developer", exact: true }),
+  ).toBeVisible();
+  await open.first().click();
+  await btn("Assign worker").click();
+  await dialog
+    .getByRole("combobox", { name: "Checklist worker", exact: true })
+    .selectOption({ label: "Planner" });
+  await dialog.getByLabel("Include task description").uncheck();
+  await dialog
+    .getByLabel("Additional criterion")
+    .fill("Check commas. Private extra detail.");
+  await btn("Preview checklist").click();
+  await btn("Confirm assignment").click();
+  await btn("Accept checklist").click();
+  await dialog.getByLabel("Hand off accepted work").selectOption({ index: 1 });
+  await expect(
+    dialog
+      .getByRole("combobox", { name: "Checklist worker", exact: true })
+      .locator("option:checked"),
+  ).toHaveText("Developer");
+  await expect(btn("Preview checklist")).toBeDisabled();
+  return { btn, dialog };
+}
+
+test("Worker handoff · keyboard selection, preview and trace follow a single excerpt", async ({
+  page,
+}) => {
+  const { btn, dialog } = await handoffPage(page, "Evidence handoff");
+  const source = dialog.getByLabel("Source text");
+  await source.focus();
+  await source.press("Control+Home");
+  const start = (await source.inputValue()).indexOf("Check commas.");
+  expect(start).toBeGreaterThan(0);
+  for (let i = 0; i < start; i++) await source.press("ArrowRight");
+  for (const _ of "Check commas.") await source.press("Shift+ArrowRight");
+  await expect(dialog.getByText("13 characters selected")).toBeVisible();
+  await btn("Preview checklist").press("Enter");
+  await expect(dialog).toContainText("Check commas.");
+  await expect(dialog).not.toContainText("Private extra detail");
+  await btn("Confirm assignment").press("Enter");
+  await expect(dialog).toContainText("Planner → Developer");
+  await btn("Accept checklist").press("Enter");
+  await expect(dialog.getByText(/Developer · Accepted/)).toBeVisible();
+  await expect(dialog.getByLabel("Hand off accepted work")).toHaveCount(0);
+  await btn("Trace approved plan").click();
+  const finder = page.getByLabel("Find graph node");
+  const details = page.getByRole("region", { name: "Node details" });
+  const target = finder
+    .locator("option")
+    .filter({ hasText: /Developer · Checklist #/ });
+  await expect(target).toHaveCount(1);
+  await finder.selectOption((await target.getAttribute("value")) as string);
+  await details.getByRole("button", { name: "Hand off to Developer" }).click();
+  await expect(details).toContainText("Check commas.");
+  await expect(details).not.toContainText("Private extra detail");
+  await details.getByRole("button", { name: /Planner · Checklist #/ }).click();
+  await expect(details).toContainText("Accepted by");
+  await details.getByRole("button", { name: "Hand off to Developer" }).click();
+  await details
+    .getByRole("button", { name: /Developer · Checklist #/ })
+    .click();
+  await btn("View worker activity").click();
+  await expect(dialog.getByText(/Developer · Accepted/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(btn("View worker activity")).toBeFocused();
+});
+
+test.describe(() => {
+  test.use({ hasTouch: true });
+  test("Worker handoff · mobile selection and links between the decision and recipient", async ({
+    page,
+  }) => {
+    const { btn, dialog } = await handoffPage(page, "Mobile evidence");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await btn("Select all text").tap();
+    await expect(dialog.locator("blockquote")).toContainText(
+      "Private extra detail",
+    );
+    await btn("Select with two taps").tap();
+    const source = dialog.getByLabel("Source text");
+    await source.tap({ position: { x: 12, y: 17 } });
+    await expect(dialog.getByRole("status")).toContainText("Start marked");
+    await source.tap({ position: { x: 262, y: 17 } });
+    await expect(dialog.locator("blockquote")).toHaveText(
+      "Define success for Add CSV export",
+    );
+    await expect(dialog.locator("blockquote")).not.toContainText(
+      "Private extra detail",
+    );
+    await btn("Preview checklist").click();
+    await expect(dialog).toContainText("Handoff from Planner");
+    expect(
+      await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+    ).toBeTruthy();
+    await btn("Confirm assignment").click();
+    await dialog.getByRole("button", { name: /^Source #/ }).click();
+    await expect(dialog.getByText(/Accepted by/)).toBeVisible();
+    await dialog
+      .getByRole("button", { name: /^Result #/ })
+      .last()
+      .click();
+    await expect(btn("Accept checklist")).toBeVisible();
+    await btn("Reject checklist").click();
+    await expect(dialog.getByText(/Developer · Rejected/)).toBeVisible();
+    await expect(dialog.getByLabel("Hand off accepted work")).toHaveCount(0);
+    await btn("Trace approved plan").tap();
+    const finder = page.getByLabel("Find graph node");
+    const entry = finder
+      .locator("option")
+      .filter({ hasText: /Hand off to Developer/ });
+    await expect(entry).toHaveCount(1);
+    await finder.selectOption((await entry.getAttribute("value"))!);
+    const details = page.getByRole("region", { name: "Node details" });
+    await expect(details).toContainText("Define success for Add CSV export");
+    await expect(details).not.toContainText("Private extra detail");
+    await details
+      .getByRole("button", { name: /Developer · Checklist #/ })
+      .tap();
+    await expect(details).toContainText("Rejected by");
+    expect(
+      await details.evaluate((d) => d.scrollWidth <= d.clientWidth),
+    ).toBeTruthy();
+  });
+});

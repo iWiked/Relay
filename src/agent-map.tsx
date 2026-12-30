@@ -15,6 +15,7 @@ import {
   Workflow,
   Zap,
 } from "lucide-react";
+import type { WorkerTrace } from "./work";
 import type { NoteSource } from "./memory";
 import type { AgentPanel, Run } from "./agents";
 import type { Task } from "./model";
@@ -29,8 +30,12 @@ const icons = {
   step: SquareCheckBig,
   trigger: Zap,
   output: ClipboardList,
+  worker: Bot,
+  handoff: CornerUpRight,
 };
 type Props = {
+  work: WorkerTrace[];
+  viewWorker: (id: number) => void;
   panel: AgentPanel;
   sources: NoteSource[];
   agentId: string;
@@ -156,6 +161,11 @@ function Canvas({
                       d={["M", x, y, "C", x, mid, endX, mid, endX, endY].join(
                         " ",
                       )}
+                      strokeDasharray={
+                        child.kind === "handoff" || child.kind === "worker"
+                          ? "5 4"
+                          : undefined
+                      }
                       className={state}
                       markerEnd={"url(#" + marker + state + ")"}
                     />
@@ -229,6 +239,8 @@ function Canvas({
 }
 
 export function AgentMap({
+  work,
+  viewWorker,
   panel,
   sources,
   agentId,
@@ -238,7 +250,7 @@ export function AgentMap({
   showRun,
   library,
 }: Props) {
-  const graph = run ? trace(run, sources) : hierarchy(panel);
+  const graph = run ? trace(run, sources, work) : hierarchy(panel);
   const [id, choose] = useState(run ? "source" : agentId);
   const node = graph.nodes.find((n) => n.id === id) ?? graph.nodes[0];
   const incoming = graph.nodes.filter((n) => node.parents.includes(n.id));
@@ -282,7 +294,9 @@ export function AgentMap({
         </select>
         <small>
           {run
-            ? "Recorded route and proposed dependencies"
+            ? work.length
+              ? "Dashed links show worker activity"
+              : "Recorded route and proposed dependencies"
             : "Current supervisors and autonomy limits"}
         </small>
         <select
@@ -316,6 +330,11 @@ export function AgentMap({
           {node.detail.map((detail, i) => (
             <p key={i}>{detail}</p>
           ))}
+          {task && (node.kind === "worker" || node.kind === "handoff") && (
+            <button className="outline" onClick={() => viewWorker(task.id)}>
+              View worker activity
+            </button>
+          )}
           {task && (
             <button className="text" onClick={() => open(task)}>
               <CornerUpRight />

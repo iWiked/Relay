@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { ExcerptPicker, TransferCard } from "./agent-handoff";
+import type { Excerpt } from "./work";
 import { BriefResult, WorkerNotes, AttemptHistory } from "./agent-brief";
 import type { NoteRef } from "./memory";
 import type { BriefInput, BriefPreview, BriefAttempt } from "./work";
@@ -100,10 +102,22 @@ function Checks({ item }: { item: Checklist }) {
   );
 }
 
-function RecordDetails({ item }: { item: WorkerRecord }) {
+function RecordDetails({
+  item,
+  follow,
+}: {
+  item: WorkerRecord;
+  follow: (id: number) => void;
+}) {
   const decision = item.decision;
   return (
     <>
+      {(item.handoff || item.outgoing) && (
+        <TransferCard
+          transfer={(item.handoff ?? item.outgoing)!}
+          follow={follow}
+        />
+      )}
       {item.brief ? <BriefResult item={item} /> : <Checks item={item} />}
       {item.notes?.length && (
         <small>
@@ -229,6 +243,26 @@ export function WorkerDialog({
   const [brief, mode] = useState(false);
   const [picked, pick] = useState<NoteRef[]>([]);
   const [retry, setRetry] = useState<BriefAttempt>();
+  const [sourceId, setSource] = useState<number>();
+  const [excerpt, choose] = useState<Excerpt>();
+  const source = data?.history.find((h) => h.id === sourceId);
+  const available =
+    data?.history.filter(
+      (h) => h.decision?.accepted && !h.stale && !h.handoff && !h.outgoing,
+    ) ?? [];
+  const body = useRef<HTMLDivElement>(null);
+  function follow(id: number) {
+    const target = body.current?.querySelector<HTMLElement>(
+      '[data-result="' + id + '"]',
+    );
+    if (target instanceof HTMLDetailsElement) target.open = true;
+    target?.focus();
+    target?.scrollIntoView({ block: "nearest" });
+  }
+  function clearSource() {
+    setSource(undefined);
+    choose(undefined);
+  }
   const [sending, send] = useState(false);
   const submission = useRef<string | null>(null);
   const [criterion, edit] = useState("");
@@ -245,11 +279,16 @@ export function WorkerDialog({
   const workers =
     data?.workers.map((a) => ({
       ...a,
-      reason: brief ? a.briefReason : a.reason,
+      reason:
+        source?.agentId === a.id
+          ? "Choose a different worker"
+          : brief
+            ? a.briefReason
+            : a.reason,
     })) ?? [];
   const worker =
     workers.find((a) => a.id === selected && !a.reason) ??
-    workers.find((a) => !a.reason);
+    (retry ? undefined : workers.find((a) => !a.reason));
   const label = pending?.brief ? "brief" : "checklist";
   const prior = data?.history.filter((h) => h !== pending) ?? [];
   useEffect(() => {
@@ -265,6 +304,7 @@ export function WorkerDialog({
           );
         if (cancelled) {
           submission.current = null;
+          clearSource();
           send(false);
           pick([]);
           setRetry(undefined);
@@ -294,7 +334,12 @@ export function WorkerDialog({
   useEffect(() => {
     title.current?.focus();
   }, [preview, !!data, pending?.id, running?.id, error, retry]);
-  function changeMode(value: boolean, attempt?: BriefAttempt) {
+  function changeMode(value: boolean, attempt?: BriefAttempt, from?: number) {
+    const link = attempt?.handoffSource
+      ? data?.history.find((h) => h.id === attempt.handoffSource)?.outgoing
+      : undefined;
+    setSource(link?.excerpt.sourceId ?? from);
+    choose(link?.excerpt);
     mode(value);
     setRetry(attempt);
     select(attempt?.agentId ?? "");
@@ -302,12 +347,13 @@ export function WorkerDialog({
     edit("");
     report("");
     announce("");
-    toggle(!value);
+    toggle(!value && !from);
   }
   useEffect(() => {
     if (brief && data?.briefs === false) changeMode(false);
   }, [brief, data?.briefs]);
   function reset() {
+    clearSource();
     report("");
     show(undefined);
     setData(undefined);
@@ -341,7 +387,10 @@ export function WorkerDialog({
     announce("");
     try {
       if (action === "preview" && worker) {
+        if (sourceId && !excerpt)
+          throw Error("Select an excerpt before previewing.");
         const input: BriefInput = {
+          handoff: excerpt,
           notes: picked.length ? picked : undefined,
           retryOf: retry?.id,
           taskId,
@@ -441,7 +490,7 @@ export function WorkerDialog({
         if (!busy) close();
       }}
     >
-      <div className="stack agentForm workerBody" aria-busy={busy}>
+      <div ref={body} className="stack agentForm workerBody" aria-busy={busy}>
         <div className="agentRow">
           <h2 tabIndex={-1} ref={title}>
             {heading}
@@ -515,6 +564,18 @@ export function WorkerDialog({
               </div>
             ) : preview ? (
               <>
+                {preview.input.handoff && (
+                  <div className="workerSource handoffBox">
+                    <strong>
+                      Handoff from {source?.agent} · #
+                      {preview.input.handoff.sourceId}
+                    </strong>
+                    <blockquote>{preview.input.handoff.text}</blockquote>
+                    <small>
+                      Confirming reserves this recipient for the source.
+                    </small>
+                  </div>
+                )}
                 {"content" in preview.value ? (
                   <>
                     <strong>{preview.value.route.join(" → ")}</strong>
@@ -584,7 +645,9 @@ export function WorkerDialog({
               </>
             ) : pending ? (
               <>
-                <RecordDetails item={pending} />
+                <div tabIndex={-1} data-result={pending.id}>
+                  <RecordDetails item={pending} follow={follow} />
+                </div>
                 {data.canAssign && (
                   <>
                     <p>
@@ -623,13 +686,56 @@ export function WorkerDialog({
             ) : (
               data.canAssign && (
                 <>
+                  {!!available.length && !retry && (
+                    <label>
+                      Hand off accepted work
+                      <select
+                        disabled={busy}
+                        value={sourceId ?? ""}
+                        onChange={(e) =>
+                          changeMode(
+                            brief,
+                            undefined,
+                            Number(e.target.value) || undefined,
+                          )
+                        }
+                      >
+                        <option value="">No handoff</option>
+                        {available.map((h) => (
+                          <option key={h.id} value={h.id}>
+                            #{h.id} · {h.agent} ·{" "}
+                            {h.brief ? "Brief" : "Checklist"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {source && (
+                    <ExcerptPicker
+                      key={source.id}
+                      source={source}
+                      excerpt={excerpt}
+                      choose={choose}
+                      locked={!!retry}
+                      busy={busy}
+                    />
+                  )}
                   {data.briefs && (
                     <label>
                       Deliverable
                       <select
                         value={brief ? "brief" : "checklist"}
-                        disabled={busy}
-                        onChange={(e) => changeMode(e.target.value === "brief")}
+                        disabled={busy || !!retry}
+                        onChange={(e) => {
+                          const value = e.target.value === "brief";
+                          mode(value);
+                          pick([]);
+                          select("");
+                          edit("");
+                          report("");
+                          announce("");
+                          toggle(!value && !source);
+                        }}
                       >
                         <option value="checklist">
                           Checklist · Local rules
@@ -716,7 +822,7 @@ export function WorkerDialog({
                       />
                       <button
                         className="primary"
-                        disabled={busy}
+                        disabled={busy || (!!sourceId && !excerpt)}
                         onClick={() => submit("preview")}
                       >
                         <ClipboardList />{" "}
@@ -767,7 +873,7 @@ export function WorkerDialog({
               >
                 <h3>History</h3>
                 {prior.map((item) => (
-                  <details key={item.id}>
+                  <details key={item.id} data-result={item.id} tabIndex={-1}>
                     <summary>
                       #{item.id} · {item.agent} · {item.brief ? "Brief · " : ""}
                       {item.decision
@@ -776,7 +882,7 @@ export function WorkerDialog({
                           : "Rejected"
                         : "Historical"}
                     </summary>
-                    <RecordDetails item={item} />
+                    <RecordDetails item={item} follow={follow} />
                   </details>
                 ))}
               </section>

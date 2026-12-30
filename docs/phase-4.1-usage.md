@@ -1,4 +1,4 @@
-# Phase 4.1 · Checklist and brief workers
+# Phase 4.1 · Worker assignments and handoffs
 
 [Worker design and delivery order](phase-4.1.md) · [Acceptance criteria](phase-4.1/01-checklist.md)
 
@@ -32,7 +32,7 @@ Use the existing project session and workspace header. The agent library include
 
 POST to the same path without a query. Use `op: policy` with the expected policy revision and enabled flag, or `op: preview` with the fields in [ChecklistInput](../src/work.ts). Repeat the preview fields with `op: confirm` and the ticket. Exact duplicate confirmations return the original ID after access checks. For `op: decide`, send taskId, result ID as id, result revision, accepted and an optional rejection reason. Result creation and decisions each commit with their audit event.
 
-The offline operation completes synchronously. It has no external work to cancel. Handoffs, code drafts and VM tests remain planned.
+The offline operation completes synchronously. It has no external work to cancel. Code drafts and VM tests remain planned.
 
 ## Local research briefs
 
@@ -52,3 +52,13 @@ The offline operation completes synchronously. It has no external work to cancel
 ### Brief API
 
 The same worker endpoint accepts an optional `briefs` flag with `op: policy`. Publish the agent's `brief` flag separately. Use `previewBrief` and `confirmBrief` with the [brief input fields](../src/work.ts), adding the ticket for confirmation. The optional `notes` field for both deliverables accepts ordered note IDs and revisions. Use a new request UUID and `retryOf` for a retry. While confirmation runs, GET worker activity for the attempt ID and status. POST `op: cancel` with the taskId and attempt id to stop it. Use the result ID for decisions.
+
+## Hand off accepted work
+
+1. Give a second eligible worker, such as Developer, a checklist or brief grant. On the same subtask, accept a result from the first worker.
+2. Under **Hand off accepted work**, select that result. In **Source text**, highlight a passage with touch or Shift and the arrow keys. If selection handles are unavailable, choose **Select with two taps** and tap the start and end positions in the text. For a short result you can use **Select all text**. Check the highlighted passage in the preview. A selection can contain up to 1,000 Unicode characters.
+3. Choose the receiving worker and deliverable. The description starts excluded. Select any new notes explicitly. Checklists include the excerpt as an unverified criterion. Ollama receives it as an untrusted input alongside the recipient's own context. No source notes or parent prompt are automatically added.
+4. Confirm once. The source is now reserved for this recipient. If a brief fails, use **Retry brief** from the attempt, select fresh notes and preview again. The recipient and excerpt stay fixed. The three-attempt limit applies. A delivered result cannot be forwarded, even after acceptance.
+5. Use **Source** and **Result** in history or **Trace approved plan** to follow the chain. Dashed links on the graph and **Find graph node** on mobile show the same worker activity. This has no effect on task dependencies, ownership or the two exchanges allowed before plan approval.
+
+The worker preview and confirmation operations accept the same optional `handoff` object with `sourceId`, `revision`, `start`, `end` and `text`. Use the accepted result revision. Join checklist items or the three brief fields in display order with LF and normalize CRLF and CR to LF. Offsets are zero-based UTF-16 positions with an exclusive end, as in textarea selections. The server checks the supplied text against that exact range and binds the selection to the preview. Read `GET /api/projects/:id/agents/work/trace?runId=…` for the plan's worker links.

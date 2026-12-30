@@ -1,3 +1,4 @@
+import type { WorkerTrace } from "./work";
 import { WorkerSettings, WorkerDialog } from "./agent-work";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -306,6 +307,34 @@ export function Agents({
   );
   const [workerSettings, showWorkers] = useState(false);
   const [workerTask, viewWorkers] = useState<number>();
+  const [workTrace, setWorkTrace] = useState<{
+    run: Run;
+    rows: WorkerTrace[];
+    error?: string;
+  }>();
+  useEffect(() => {
+    setWorkTrace((previous) =>
+      previous?.run === displayedRun ? previous : undefined,
+    );
+    if (!displayedRun || displayedRun.state !== "Approved" || workerTask)
+      return;
+    let active = true;
+    request<WorkerTrace[]>(
+      path + "/work/trace?runId=" + displayedRun.id,
+      undefined,
+      space,
+    )
+      .then((rows) => {
+        if (active) setWorkTrace({ run: displayedRun, rows });
+      })
+      .catch((e) => {
+        if (active)
+          setWorkTrace({ run: displayedRun, rows: [], error: message(e) });
+      });
+    return () => {
+      active = false;
+    };
+  }, [displayedRun, workerTask, space, path]);
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -542,7 +571,12 @@ export function Agents({
               })}
             </section>
           )}
+          {workTrace?.error && <p role="alert">{workTrace.error}</p>}
           <AgentMap
+            work={
+              workTrace && workTrace.run === displayedRun ? workTrace.rows : []
+            }
+            viewWorker={viewWorkers}
             key={displayedRun?.id ?? 0}
             panel={panel}
             agentId={agent.id}

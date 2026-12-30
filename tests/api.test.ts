@@ -1,3 +1,4 @@
+import { evidence } from "../src/handoff";
 import type { BriefInput, BriefPreview } from "../src/work";
 import type {
   WorkerActivity,
@@ -5443,4 +5444,377 @@ test("Worker brief · restoring a note source never revives superseded results o
   assert.equal((await accept(original.id)).status, 409);
   assert.equal((await accept(replacement.id)).status, 200);
   assert.equal((await accept(original.id)).status, 409);
+});
+
+async function handoffFixture(
+  t: TestContext,
+  control: Parameters<typeof recallModel>[0] = {},
+  file?: string,
+) {
+  const p = await briefFixture(t, control, undefined, file);
+  async function addAgent(index: number) {
+    const { id } = await memoryResult<{ id: string }>(
+      p.agents({
+        op: "agent",
+        version: 0,
+        body: { ...fromTemplate(index), brief: true, checklist: true },
+      }),
+    );
+    return id;
+  }
+  const recipient = await addAgent(3);
+  const sendCheck = async (data: ChecklistInput) => {
+    const { ticket } = await memoryResult<ChecklistPreview>(
+      p.send({ ...data, op: "preview" }),
+    );
+    return { ...data, op: "confirm", ticket };
+  };
+  const decide = (id: number, accepted = true) =>
+    p.send({ op: "decide", id, taskId: 2, revision: 1, accepted });
+  const original = p.input({
+    criterion: "Include a header 🧪. Other private content.",
+    notes: [p.scoped],
+  });
+  const { id } = await memoryResult<{ id: number }>(
+    p.send(await sendCheck(original)),
+  );
+  const source = (await p.history()).history[0];
+  const value = evidence(source),
+    text = "Include a header 🧪.",
+    start = value.indexOf(text);
+  const handoff = {
+    sourceId: id,
+    revision: 2,
+    start,
+    end: start + text.length,
+    text,
+  };
+  const next = (extra: Partial<BriefInput> = {}) =>
+    p.input({ agentId: recipient, handoff, ...extra });
+  return {
+    ...p,
+    source,
+    decide,
+    recipient,
+    addAgent,
+    next,
+    sendCheck,
+    handoff,
+  };
+}
+
+test("Worker handoff · accepted checklist excerpt is resolved by the server and delivery is idempotent", async (t) => {
+  const p = await handoffFixture(t);
+  await memoryResult(p.decide(p.source.id));
+  const tasks = await p.tasks();
+  const padded = {
+    ...p.handoff,
+    text: p.handoff.text + " ",
+    end: p.handoff.end + 1,
+  };
+  const merged = await memoryResult<ChecklistPreview>(
+    p.send({
+      ...p.next({ criterion: p.handoff.text, handoff: padded }),
+      op: "preview",
+    }),
+  );
+  const matches = merged.result.checks.filter(
+    (c) => c.text.trim() === p.handoff.text,
+  );
+  assert.equal(matches.length, 1);
+  assert.deepEqual(matches[0].sources, [
+    "Requested criterion",
+    "Handoff #" + p.source.id,
+  ]);
+  const request = await p.sendCheck(p.next());
+  const { id } = await memoryResult<{ id: number }>(p.send(request));
+  assert.deepEqual(await memoryResult(p.send(request)), { id });
+  const [child, original] = (await p.history()).history;
+  assert.deepEqual(child.handoff, original.outgoing);
+  assert.equal(child.handoff?.resultId, id);
+  assert.equal(child.handoff?.excerpt.text, p.handoff.text);
+  assert.ok(child.checks.some((c) => c.text === p.handoff.text));
+  assert.doesNotMatch(
+    JSON.stringify(child),
+    /Other private content|Quote embedded commas/,
+  );
+  await memoryResult(p.decide(id));
+  assert.deepEqual(await p.tasks(), tasks);
+  const start = evidence(child).indexOf(p.handoff.text);
+  assert.ok(start >= 0);
+  const second = {
+    ...p.handoff,
+    sourceId: id,
+    start,
+    end: start + p.handoff.text.length,
+  };
+  for (const handoff of [second, p.handoff])
+    assert.equal(
+      (
+        await p.send({
+          ...p.next({ handoff, agentId: p.source.agentId }),
+          op: "preview",
+        })
+      ).status,
+      409,
+    );
+  assert.equal((await p.send({ ...p.next(), op: "previewBrief" })).status, 409);
+});
+
+test("Worker handoff · rejects unaccepted, unrelated, altered, invalid and self selections", async (t) => {
+  const p = await handoffFixture(t);
+  const preview = (extra: Partial<BriefInput> = {}) =>
+    p.send({ ...p.next(extra), op: "preview" });
+  assert.equal((await preview()).status, 409);
+  await memoryResult(p.decide(p.source.id));
+  assert.equal((await preview({ agentId: p.source.agentId })).status, 409);
+  const { start, end, text } = p.handoff;
+  for (const change of [
+    { sourceId: 999 },
+    { revision: 1 },
+    { start: -1 },
+    { start: end },
+    { end: 10001 },
+    { text: "Forged" },
+    { start: start + 1 },
+    { end: end - 2, text: text.slice(0, -2) },
+  ]) {
+    assert.ok(
+      [400, 409].includes(
+        (await preview({ handoff: { ...p.handoff, ...change } })).status,
+      ),
+    );
+  }
+  const data = await p.sendCheck(p.next());
+  assert.equal(
+    (
+      await p.send({
+        ...data,
+        handoff: { ...p.handoff, end: end - 1, text: text.slice(0, -1) },
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.history()).history.length, 1);
+  const other = await (await p.create("Other task")).json();
+  const plan = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, taskId: other.id, version: 2 }),
+  );
+  const approved = await memoryResult<{ created: number[] }>(
+    p.agents({ op: "decide", runId: plan.id, approve: true }),
+  );
+  assert.equal((await preview({ taskId: approved.created[0] })).status, 409);
+  await p.call("projects", { name: "Second project" });
+  assert.equal(
+    (await p.call("projects/2/agents/work", { ...p.next(), op: "preview" }))
+      .status,
+    404,
+  );
+  assert.deepEqual(
+    await (
+      await p.call(
+        "projects/2/agents/work/trace?runId=" + p.source.inputs.planId,
+      )
+    ).json(),
+    [],
+  );
+});
+
+test("Worker handoff · rejected decisions and outdated routes stay ineligible", async (t) => {
+  const p = await handoffFixture(t);
+  await memoryResult(p.decide(p.source.id, false));
+  assert.equal((await p.send({ ...p.next(), op: "preview" })).status, 409);
+  const next = await memoryResult<{ id: number }>(
+    p.send(await p.sendCheck(p.input({ criterion: p.handoff.text }))),
+  );
+  await memoryResult(p.decide(next.id));
+  const handoff = { ...p.handoff, sourceId: next.id };
+  const confirm = await p.sendCheck(p.next({ handoff }));
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: p.source.agentId,
+      version: 1,
+      body: { ...fromTemplate(2), checklist: false },
+    }),
+  );
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal(
+    (await p.send({ ...p.next({ handoff }), op: "previewBrief" })).status,
+    409,
+  );
+});
+
+test("Worker handoff · two sessions cannot reserve different recipients for one source", async (t) => {
+  const p = await handoffFixture(t);
+  const other = await p.addAgent(4);
+  await memoryResult(p.decide(p.source.id));
+  const login = await p.a.auth("sign-in/email", p.a.credentials);
+  const call = client(
+    p.a,
+    login.headers
+      .getSetCookie()
+      .map((s) => s.split(";")[0])
+      .join("; "),
+  );
+  const first = await p.sendCheck(p.next());
+  const data = p.next({ agentId: other });
+  const { ticket } = await memoryResult<ChecklistPreview>(
+    call(workerPath, { ...data, op: "preview" }),
+  );
+  const responses = await Promise.all([
+    p.send(first),
+    call(workerPath, { ...data, op: "confirm", ticket }),
+  ]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+  const [child, source] = (await p.history()).history;
+  assert.equal(source.outgoing?.agentId, child.agentId);
+  await memoryResult(p.decide(child.id));
+  assert.equal(
+    (await call(workerPath, { ...data, op: "confirm", ticket })).status,
+    responses[1].status,
+  );
+  assert.equal((await p.history()).history.length, 2);
+});
+
+test("Worker handoff · failure locks the recipient and excerpt until an explicit retry", async (t) => {
+  let calls = 0;
+  const p = await handoffFixture(t, {
+    response: () => (++calls === 1 ? {} : briefExample),
+  });
+  await memoryResult(p.decide(p.source.id));
+  const first = await p.preview(p.next());
+  assert.match(first.shown.content, /Include a header/);
+  assert.doesNotMatch(
+    first.shown.content,
+    /Other private content|Quote embedded commas|Inherited planner secret/,
+  );
+  assert.equal((await p.send(first.confirm)).status, 502);
+  const attempt = (await p.history()).attempts[0];
+  assert.equal(attempt.handoffSource, p.source.id);
+  assert.ok(attempt.canRetry);
+  const retryOf = attempt.id;
+  for (const extra of [
+    {},
+    { retryOf, handoff: undefined },
+    { retryOf, agentId: await p.addAgent(4) },
+    {
+      retryOf,
+      handoff: {
+        ...p.handoff,
+        end: p.handoff.end - 1,
+        text: p.handoff.text.slice(0, -1),
+      },
+    },
+  ]) {
+    assert.equal(
+      (await p.send({ ...p.next(extra), op: "previewBrief" })).status,
+      409,
+    );
+  }
+  const retry = await p.preview(p.next({ retryOf }));
+  await memoryResult(p.send(retry.confirm));
+  const history = await p.history();
+  assert.equal(history.history[0].handoff?.excerpt.text, p.handoff.text);
+  assert.equal(history.history[0].brief?.attemptId, history.attempts[0].id);
+  assert.equal(calls, 2);
+});
+
+test("Worker handoff · one selected passage from an accepted brief goes to the next worker", async (t) => {
+  const p = await handoffFixture(t);
+  await memoryResult(p.decide(p.source.id, false));
+  const brief = await p.preview({ notes: [p.shared] });
+  await memoryResult(p.send(brief.confirm));
+  const result = (await p.history()).history[0];
+  await memoryResult(p.decide(result.id));
+  const text = briefExample.openQuestions,
+    start = evidence(result).indexOf(text);
+  const handoff = {
+    sourceId: result.id,
+    revision: 2,
+    start,
+    end: start + text.length,
+    text,
+  };
+  const preview = await p.preview(p.next({ handoff }));
+  assert.ok(preview.shown.content.includes(text));
+  for (const excluded of [
+    briefExample.findings,
+    briefExample.nextSteps,
+    "UTF-8 CSV",
+  ])
+    assert.ok(!preview.shown.content.includes(excluded));
+  await memoryResult(p.send(preview.confirm));
+  const child = (await p.history()).history[0];
+  await p.write({ op: "forget", projectId: 1, id: p.shared.id, revision: 4 });
+  assert.match((await p.history()).history[0].stale, /handoff/);
+  assert.equal((await p.decide(child.id)).status, 409);
+});
+
+test("Worker handoff · restart retains the evidence chain and deleting its source cascades", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "worker-handoff-")),
+    file = join(dir, "db");
+  const p = await handoffFixture(t, {}, file);
+  await memoryResult(p.decide(p.source.id));
+  const { confirm } = await p.preview(p.next());
+  await memoryResult(p.send(confirm));
+  const before = await p.history();
+  const path = workerPath + "/trace?runId=" + p.source.inputs.planId;
+  const links = await (await p.call(path)).json();
+  assert.equal(links.length, 2);
+  assert.equal(links[0].transfer.resultId, before.history[0].id);
+  assert.equal(links[0].transfer.excerpt.text, p.handoff.text);
+  p.a.stop();
+  const after = await start(file);
+  t.after(() => {
+    after.stop();
+    rmSync(dir, { recursive: true });
+  });
+  assert.deepEqual(await (await after.request(path)).json(), links);
+  const db = new Database(file);
+  try {
+    db.pragma("foreign_keys = ON");
+    db.prepare("DELETE FROM worker_checklists WHERE id=?").run(p.source.id);
+    for (const table of [
+      "worker_handoffs",
+      "worker_checklists",
+      "worker_briefs",
+    ])
+      assert.equal(
+        db
+          .prepare("SELECT COUNT(*) FROM " + table)
+          .pluck()
+          .get(),
+        0,
+      );
+    assert.deepEqual(db.pragma("foreign_key_check"), []);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(await (await after.request(path)).json(), []);
+});
+
+test("Worker handoff · source context lost during warm-up prevents excerpt disclosure", async (t) => {
+  let calls = 0;
+  const p = await handoffFixture(t, {
+    warm: async () => {
+      await p.write({
+        op: "forget",
+        projectId: 1,
+        id: p.scoped.id,
+        revision: 4,
+      });
+    },
+    respond: async () => {
+      calls++;
+    },
+  });
+  await memoryResult(p.decide(p.source.id));
+  const { confirm } = await p.preview(p.next());
+  assert.equal((await p.send(confirm)).status, 409);
+  const history = await p.history();
+  assert.equal(calls, 0);
+  assert.equal(history.attempts[0].status, "Discarded");
+  assert.equal(history.attempts[0].canRetry, false);
+  assert.equal(history.history.length, 1);
 });

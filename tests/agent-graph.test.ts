@@ -1,3 +1,4 @@
+import { excerptText } from "../src/handoff";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -97,4 +98,18 @@ test("Agent graph · a 20-step plan keeps same-name nodes distinct and shows eve
   });
   assert.equal(advice.nodes.at(-1)?.title, "Suggestions");
   assert.equal(advice.nodes.length, 5);
+});
+
+test("Worker handoff · ranges respect Unicode and normalized newlines", () => {
+  const text = "🧪".repeat(1001);
+  assert.equal(excerptText(text, { start: 0, end: 2000 }), text.slice(0, 2000));
+  for (const range of [
+    { start: 0, end: 2002 },
+    { start: 1, end: 4 },
+    { start: 0, end: 3 },
+    { start: 4, end: 4 },
+    { start: 1.5, end: 4 },
+  ])
+    assert.equal(excerptText(text, range), undefined);
+  assert.equal(excerptText("   ", { start: 0, end: 3 }), undefined);
 });

@@ -1,3 +1,5 @@
+import { handoffService, handoff } from "./handoff";
+import type { WorkerTrace } from "../src/work";
 import { briefService } from "./brief";
 import { selection } from "./recall";
 import { modelInput, type ModelProvider } from "./ai";
@@ -26,6 +28,7 @@ import type { recallService } from "./recall";
 
 const id = z.number().int().positive();
 const assignment = {
+  handoff: handoff.optional(),
   notes: selection.optional(),
   taskId: id,
   revision: id,
@@ -108,13 +111,15 @@ function checklist(
   agent: Agent,
   input: ChecklistInput,
   notes: string[],
+  excerpt?: string,
 ) {
   const items = new Map<string, ChecklistItem>();
-  function add(value: string, source: string) {
-    const text = value.trim();
-    const item = items.get(text) ?? { text, sources: [] as string[] };
+  function add(value: string, source: string, exact = false) {
+    const key = value.trim();
+    const item = items.get(key) ?? { text: key, sources: [] as string[] };
+    if (exact) item.text = value;
     if (!item.sources.includes(source)) item.sources.push(source);
-    items.set(text, item);
+    items.set(key, item);
   }
   const lines = input.includeDescription ? unchecked(task.description) : [];
   if (lines.length) for (const line of lines) add(line, "Task description");
@@ -127,6 +132,7 @@ function checklist(
       add(skill.description, "Verify skill · " + skill.name);
   }
   notes.forEach((text, i) => add(text, "Note #" + input.notes![i].id));
+  if (excerpt) add(excerpt, "Handoff #" + input.handoff!.sourceId, true);
   if (items.size > 20)
     throw new Invalid(
       "A checklist can have up to 20 checks. Narrow the task or exclude its description.",
@@ -346,6 +352,7 @@ export function workerRoutes(
         decision: row.decision ? JSON.parse(row.decision) : null,
       };
     });
+    handoffs.attach(pid, taskId, history);
     const canAssign = (["runAgents", "editTasks"] as const).every(
       (action) => inspect(c.org, c.me, action, String(pid)).allow,
     );
@@ -390,9 +397,21 @@ export function workerRoutes(
       })),
       history,
     };
+    for (const attempt of activity.attempts) {
+      if (attempt.handoffSource && attempt.canRetry) {
+        const source = history.find((h) => h.id === attempt.handoffSource);
+        attempt.canRetry =
+          !!source?.outgoing && !source.stale && !source.outgoing.resultId;
+      }
+    }
     return { activity, choices, task, lib, project };
   }
-  function briefSource(c: Context, pid: number, input: BriefInput) {
+  function briefSource(
+    c: Context,
+    pid: number,
+    input: BriefInput,
+    running?: number,
+  ) {
     s.access(c, pid);
     check(c, "runAgents", pid);
     check(c, "editTasks", pid);
@@ -413,6 +432,7 @@ export function workerRoutes(
       changed();
     if (activity.history.some((h) => !h.stale && !h.decision))
       throw new Invalid("Decide the current worker result first.", 409);
+    const excerpt = handoffs.resolve(activity, input, running);
     const { agent, chain, snapshot, inputs } = choice;
     const notes = input.notes
       ? s.tickets.resolveWithSources(pid, agent.id, input.notes)
@@ -444,11 +464,29 @@ export function workerRoutes(
         false,
         notes?.texts,
       ),
-      brief: { request: input.criterion },
+      brief: { request: input.criterion, ...(excerpt ? { excerpt } : {}) },
     };
     return { snapshot, base, payload, latest: activity.history[0]?.id };
   }
-  const briefs = briefService(db, s, briefSource);
+  function reserveHandoff(
+    c: Context,
+    pid: number,
+    input: BriefInput,
+    agent: string,
+  ) {
+    if (!input.handoff || input.retryOf) return;
+    handoffs.reserve(pid, input, agent, c.actor.name);
+    s.audit(
+      c,
+      "Worker handoff",
+      String(input.handoff.sourceId),
+      String(input.taskId),
+      input.agentId,
+      pid,
+    );
+  }
+  const briefs = briefService(db, s, briefSource, reserveHandoff);
+  const handoffs = handoffService(db);
   const taskQuery = z.strictObject({
     taskId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
   });
@@ -465,6 +503,52 @@ export function workerRoutes(
       )
       .get(taskId, pid);
     res.json({ approved: !!found });
+  });
+  app.get(path + "/trace", (req, res) => {
+    const c = context(res),
+      pid = id.parse(Number(req.params.id));
+    s.access(c, pid);
+    const { runId } = z
+      .strictObject({
+        runId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
+      })
+      .parse(req.query);
+    const steps = db
+      .prepare(
+        `SELECT w.taskId,w.step FROM worker_steps w
+     JOIN agent_runs r ON r.id=w.runId JOIN tasks p ON p.id=r.taskId AND p.projectId=r.projectId
+     JOIN tasks t ON t.id=w.taskId AND t.projectId=r.projectId
+     WHERE r.id=? AND r.projectId=? AND r.state='Approved' AND p.state='Active' AND t.state='Active'
+     ORDER BY w.step`,
+      )
+      .all(runId, pid) as { taskId: number; step: number }[];
+    if (!steps.length) return void res.json([]);
+    const trace: WorkerTrace[] = [];
+    for (const { taskId, step } of steps) {
+      const { activity } = load(c, pid, taskId);
+      for (const result of activity.history.slice().reverse()) {
+        trace.push({
+          taskId,
+          step,
+          id: result.id,
+          agent: result.agent,
+          by: result.by,
+          decision: result.decision,
+          kind: result.brief ? "Brief" : "Checklist",
+          transfer: result.outgoing,
+          stale: result.stale,
+          attempts: result.outgoing
+            ? activity.attempts
+                .filter((a) => a.handoffSource === result.id)
+                .reverse()
+                .map(
+                  (a) => "Attempt #" + a.id + " · " + a.status + " · " + a.by,
+                )
+            : [],
+        });
+      }
+    }
+    res.json(trace);
   });
   app.get(path, (req, res) => {
     const pid = id.parse(Number(req.params.id)),
@@ -578,6 +662,7 @@ export function workerRoutes(
       changed();
     if (activity.history.some((h) => !h.stale && !h.decision))
       throw new Invalid("Decide the current checklist first.", 409);
+    const excerpt = handoffs.resolve(activity, input);
     const { agent, chain, snapshot } = choice;
     const notes = input.notes
       ? s.tickets.resolveWithSources(pid, agent.id, input.notes)
@@ -595,7 +680,7 @@ export function workerRoutes(
       ),
       title: task.title,
       includeDescription: input.includeDescription,
-      checks: checklist(task, lib, agent, input, notes?.texts ?? []),
+      checks: checklist(task, lib, agent, input, notes?.texts ?? [], excerpt),
     };
     const content = JSON.stringify(result);
     if (Buffer.byteLength(content) > 8192)
@@ -605,6 +690,7 @@ export function workerRoutes(
     const prompt = { model: "Checklist", digest: snapshot, content };
     const scope = JSON.stringify([
       "checklist",
+      input.handoff,
       pid,
       input.taskId,
       input.requestId,
@@ -628,10 +714,11 @@ export function workerRoutes(
     if (briefs.occupied())
       throw new Invalid("A worker is busy. Try again when it finishes.", 429);
     s.tickets.confirm(c.actor.session, scope, prompt, input.ticket);
+    reserveHandoff(c, pid, input, agent.name);
     const { lastInsertRowid } = db
       .prepare(
-        `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result)
- VALUES(?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result,handoffSource)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         pid,
@@ -643,6 +730,7 @@ export function workerRoutes(
         c.actor.name,
         Date.now(),
         content,
+        input.handoff?.sourceId ?? null,
       );
     s.audit(
       c,

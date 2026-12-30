@@ -10,7 +10,36 @@ export type BriefText = {
   openQuestions: string;
   nextSteps: string;
 };
+export type Excerpt = {
+  sourceId: number;
+  revision: number;
+  start: number;
+  end: number;
+  text: string;
+};
+export type Transfer = {
+  excerpt: Excerpt;
+  by: string;
+  created: number;
+  agentId: string;
+  agent: string;
+  sourceAgent: string;
+  resultId: number | null;
+};
+export type WorkerTrace = {
+  step: number;
+  taskId: number;
+  id: number;
+  agent: string;
+  by: string;
+  kind: "Brief" | "Checklist";
+  stale: string;
+  decision: WorkerRecord["decision"];
+  transfer?: Transfer;
+  attempts: string[];
+};
 export type BriefAttempt = {
+  handoffSource?: number;
   id: number;
   requestId?: string;
   agentId: string;
@@ -38,6 +67,7 @@ export type BriefPreview = {
   route: string[];
 };
 export type ChecklistInput = {
+  handoff?: Excerpt;
   taskId: number;
   revision: number;
   agentId: string;
@@ -94,6 +124,8 @@ export type ChecklistPreview = {
   skills: string[];
 };
 export type WorkerRecord = Checklist & {
+  handoff?: Transfer;
+  outgoing?: Transfer;
   id: number;
   created: number;
   by: string;
