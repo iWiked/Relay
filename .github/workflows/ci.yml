@@ -1,0 +1,46 @@
+name: Relay CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # SQLite needs a native binding. Compile the locked source locally.
+      - name: Build SQLite binding
+        run: npm rebuild better-sqlite3
+        env:
+          npm_config_build_from_source: "true"
+
+      - name: Type-check and build
+        id: build
+        run: npm run build
+
+      - name: Run API tests
+        run: npm test
+
+      # Still run the browser suite when the API tests fail.
+      - name: Install Chromium
+        id: chromium
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./node_modules/.bin/playwright install --with-deps --only-shell chromium
+
+      - name: Run browser tests
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: npm run test:ui

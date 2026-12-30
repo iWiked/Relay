@@ -8,7 +8,7 @@
     "dev": "tsx server/main.ts --dev",
     "start": "tsx server/main.ts",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test tests/api.test.ts",
+    "test": "node scripts/test-api.mjs",
     "test:ui": "playwright test",
     "check": "npm run build && npm test && npm run test:ui"
   },

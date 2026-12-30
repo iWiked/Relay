@@ -1,5 +1,7 @@
 # Relay
 
+[![Relay CI](https://github.com/iWiked/Relay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iWiked/Relay/actions/workflows/ci.yml)
+
 A local project tracker for learning full-stack engineering, team permissions and eventually agent coordination. Plan work in a backlog, drag tasks through the workflow and inspect the same records in a list and dashboard.
 
 ![Relay board with the subtasks of a sample task expanded](docs/board.png)
@@ -80,6 +82,14 @@ SQLite stores users, sessions, workspaces, activity and attachments of up to 10 
 Organization task owners use member email addresses and team names. Personal projects retain the original free-text owners. Comments, attachments and subtask creation save immediately. The Development action copies a suggested Git branch name. Live GitHub changes and in-product agent actions remain future work.
 
 ## Verify locally
+
+Every push runs [Relay CI](.github/workflows/ci.yml) on Ubuntu 24.04 with Node 24. After a successful build, both suites run even if the API tests fail. A failed step fails the job. Check the badge above for the latest result on `main`.
+
+Place API tests under `tests/` with the suffix `.test.ts` and browser tests with `.spec.ts`. Both include subdirectories. CI rejects focused Playwright tests (`test.only`).
+
+The workflow grants read-only repository contents access, disables saved checkout credentials and pins the two GitHub actions by commit. It installs the lockfile with lifecycle scripts disabled, then explicitly builds the SQLite binding. The runner downloads Chromium and its system dependencies. Tests use synthetic accounts and disposable databases. No Relay secrets, local data, dependency caches or test artifacts need to be shared. The suite does not check dependency advisories or live identity providers.
+
+To run the same build and tests locally after `npm ci`, use
 
 ```sh
 npx playwright install chromium
