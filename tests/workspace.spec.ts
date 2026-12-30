@@ -1,3 +1,4 @@
+import { fromTemplate } from "../src/agents";
 import { test, expect, type APIRequestContext } from "@playwright/test";
 // Browser tests share the same loopback address. Respect Better Auth's
 // sign-in cooldown when creating a fixture session, including after worker restarts.
@@ -1151,4 +1152,141 @@ test("OpenAI · preview, cancel and explicit consent use separate requests", asy
   await btn("Send to OpenAI").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(actions).toEqual(["preview", "preview", "openai"]);
+});
+
+test("Agent memory · keyboard and mobile controls manage scoped notes and confirmed retention", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const dialog = page.getByRole("dialog", { name: "Memory" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await btn("Memory").focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByText("No saved notes")).toBeVisible();
+  await btn("New note").click();
+  await expect(dialog.getByText(/Everyone with agent access/)).toBeVisible();
+  await dialog
+    .getByRole("combobox", { name: "Scope", exact: true })
+    .selectOption("planner");
+  await dialog.getByLabel("Note text").fill("Always check empty CSV files.");
+  await btn("Save note").click();
+  await expect(
+    dialog.getByText("Agent · Planner", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.getByText(/Saved by You/)).toBeVisible();
+  await expect(dialog.getByText(/Expires /)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await btn("Memory").click();
+  await btn("Replace").click();
+  await dialog.getByLabel("Note text").fill("Keep the header row.");
+  await btn("Replace note").click();
+  await expect(dialog.getByText("Keep the header row.")).toBeVisible();
+  await btn("New note").click();
+  await dialog.getByLabel("Note text").fill("Team convention");
+  await btn("Save note").click();
+  await expect(dialog.getByText("Team convention")).toBeVisible();
+  await dialog.getByLabel("Search memory").fill("header");
+  await expect(dialog.getByRole("article")).toHaveCount(1);
+  await btn("Forget").click();
+  await expect(dialog.getByText(/backups/)).toBeVisible();
+  await btn("Forget note").click();
+  await expect(dialog.getByText("Team convention")).toBeVisible();
+  await expect(dialog.getByText("Keep the header row.")).toHaveCount(0);
+  expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth)).toBe(
+    true,
+  );
+  const preview = async () => {
+    await btn("Retention · 30 days").click();
+    await dialog.getByLabel("Keep notes for").selectOption("0");
+    await btn("Preview change").click();
+    await expect(dialog.getByText(/1 note.*permanently removed/)).toBeVisible();
+  };
+  await preview();
+  await btn("Cancel").click();
+  await expect(dialog.getByText("Team convention")).toBeVisible();
+  await preview();
+  await btn("Confirm change").click();
+  await expect(dialog.getByText("Memory is off")).toBeVisible();
+  await expect(btn("New note")).toHaveCount(0);
+  await btn("Retention · Off").click();
+  await dialog.getByLabel("Keep notes for").selectOption("30");
+  await btn("Preview change").click();
+  await btn("Confirm change").click();
+  await expect(dialog.getByText("No saved notes")).toBeVisible();
+});
+
+test("Agent memory · saving a run excerpt requires review and preserves its source", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await page.getByLabel("Choose task for agent").selectOption({ index: 2 });
+  await btn("Propose plan").click();
+  await expect(btn("Save to memory")).toBeEnabled();
+  const source = await page.getByLabel("Select run").inputValue();
+  await btn("Save to memory").click();
+  const dialog = page.getByRole("dialog", { name: "Memory" });
+  await expect(dialog.getByLabel("Note text")).not.toHaveValue("");
+  await btn("Cancel").click();
+  await expect(dialog.getByText("No saved notes")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await btn("Save to memory").click();
+  await dialog.getByLabel("Note text").fill("Check both platforms");
+  await btn("Save note").click();
+  await expect(
+    dialog.getByText("Run #" + source + " ·", { exact: false }),
+  ).toBeVisible();
+  await expect(dialog.getByText("Check both platforms")).toBeVisible();
+  await btn("Forget").click();
+  await btn("Forget note").click();
+  await expect(dialog.getByText("No saved notes")).toBeVisible();
+});
+
+test("Agent memory · replacing a note after another tab adds an agent preserves scope", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const response = page.waitForResponse((r) =>
+    r.url().endsWith("/agents/memory"),
+  );
+  await btn("Memory").click();
+  const snapshot = await response;
+  const { projectId, revision } = await snapshot.json();
+  const url = snapshot.url().replace(/\/memory$/, "");
+  const other = page.context().request;
+  const agent = await other.post(url, {
+    data: {
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(4), name: "Second tab" },
+    },
+  });
+  expect(agent.ok()).toBeTruthy();
+  const { id } = await agent.json();
+  const saved = await other.post(snapshot.url(), {
+    data: {
+      op: "save",
+      projectId,
+      revision,
+      agentId: id,
+      sourceId: null,
+      text: "Keep this scoped",
+    },
+  });
+  expect(saved.ok()).toBeTruthy();
+  await btn("Refresh memory").click();
+  await btn("Replace").click();
+  const dialog = page.getByRole("dialog", { name: "Memory" });
+  await expect(dialog.getByRole("combobox", { name: "Scope" })).toHaveValue(id);
+  await dialog.getByLabel("Note text").fill("Still scoped");
+  await btn("Replace note").click();
+  await expect(dialog.getByText("Agent · Second tab")).toBeVisible();
+  const notes = await (await other.get(snapshot.url())).json();
+  expect(notes.notes[0].agentId).toBe(id);
 });

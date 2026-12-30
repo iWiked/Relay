@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   Bot,
   Copy,
   GitBranch,
@@ -23,6 +24,7 @@ import {
   type Run,
 } from "./agents";
 import { CloudReview, dollars, ModelSettings } from "./ai-settings";
+import { AgentMemory } from "./agent-memory";
 import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
@@ -51,6 +53,7 @@ function Review({
   busy,
   canApprove,
   trace,
+  remember,
 }: {
   run: Run;
   open: Props["open"];
@@ -59,6 +62,7 @@ function Review({
   busy: boolean;
   canApprove: boolean;
   trace: () => void;
+  remember?: () => void;
 }) {
   const task = tasks.find((t) => t.id === run.taskId);
   const key = (id: number) => tasks.find((t) => t.id === id);
@@ -74,6 +78,12 @@ function Review({
           <Network />
           Trace run
         </button>
+        {remember && task?.state === "Active" && (
+          <button className="outline" disabled={busy} onClick={remember}>
+            <BookOpen />
+            Save to memory
+          </button>
+        )}
       </div>
       <h2>
         <button disabled={!task} onClick={() => task && open(task)}>
@@ -250,6 +260,7 @@ export function Agents({
     taskId: number;
     revision: number;
   }>();
+  const [memory, openMemory] = useState<{ source?: Run }>();
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -402,6 +413,17 @@ export function Agents({
               Agent library
             </>
           )}
+        </button>
+        <button
+          className="outline"
+          disabled={locked}
+          onClick={() => {
+            clear();
+            openMemory({});
+          }}
+        >
+          <BookOpen />
+          Memory
         </button>
         {manage && graphId === undefined && (
           <>
@@ -701,6 +723,9 @@ export function Agents({
             {run ? (
               <Review
                 key={run.id}
+                remember={
+                  manage ? () => openMemory({ source: run }) : undefined
+                }
                 trace={() => {
                   clear();
                   graph(run.id);
@@ -723,6 +748,14 @@ export function Agents({
             )}
           </div>
         </div>
+      )}
+      {memory && (
+        <AgentMemory
+          {...{ path, space, manage }}
+          owner={org.me.role === "Owner"}
+          source={memory.source}
+          close={() => openMemory(undefined)}
+        />
       )}
       {cloudRequest && (
         <CloudReview

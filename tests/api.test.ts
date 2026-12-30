@@ -1,3 +1,4 @@
+import type { MemorySnapshot, RetentionPreview } from "../src/memory";
 import { URI, TOTP } from "otpauth";
 import Database from "better-sqlite3";
 import express from "express";
@@ -2477,4 +2478,434 @@ test("Ollama · a task edited during warm-up never reaches the model", async (t)
   const panel = await read();
   assert.equal(panel.ai.used, 1);
   assert.equal(panel.runs.length, 0);
+});
+
+const memoryPath = "projects/1/agents/memory";
+const dayMs = 86400000;
+function saveNote(revision: number, text: string, extra: object = {}) {
+  return {
+    op: "save",
+    projectId: 1,
+    revision,
+    text,
+    agentId: null,
+    sourceId: null,
+    ...extra,
+  };
+}
+async function memoryResult<T = MemorySnapshot>(response: Promise<Response>) {
+  const r = await response;
+  assert.equal(r.status, 200);
+  return (await r.json()) as T;
+}
+
+test("Agent memory · notes survive restart, replacements are atomic and audit omits bodies", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-memory-")),
+    path = join(dir, "db");
+  let api = await start(path);
+  t.after(() => {
+    api.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const memory = (body?: object) => memoryResult(api.request(memoryPath, body));
+  await api.request("projects", { name: "Launch" });
+  const first = await memory(saveNote(0, "  PRIVATE note one  "));
+  const original = first.notes[0];
+  assert.equal(original.text, "PRIVATE note one");
+  assert.equal(original.author, "You");
+  assert.equal(original.expires - original.created, 30 * dayMs);
+  assert.equal(original.agentId, null);
+  const second = await memory(
+    saveNote(1, "PRIVATE note two", { agentId: "planner" }),
+  );
+  assert.equal(second.notes.length, 2);
+  api.stop();
+  api = await start(path);
+  assert.deepEqual((await memory()).notes, second.notes);
+  const db = new Database(path);
+  try {
+    db.exec(
+      "CREATE TRIGGER stop_memory BEFORE INSERT ON agent_notes BEGIN SELECT RAISE(ABORT,'test'); END",
+    );
+    const replace = saveNote(2, "PRIVATE replacement", {
+      replaceId: original.id,
+    });
+    assert.equal((await api.request(memoryPath, replace)).status, 500);
+    assert.deepEqual((await memory()).notes, second.notes);
+    db.exec("DROP TRIGGER stop_memory");
+    const replaced = await memory(replace);
+    assert.equal(replaced.notes.length, 2);
+    assert.ok(!replaced.notes.some((n) => n.id === original.id));
+    assert.equal((await api.request(memoryPath, replace)).status, 409);
+    const forget = {
+      op: "forget",
+      projectId: 1,
+      revision: 3,
+      id: replaced.notes[0].id,
+    };
+    assert.equal((await memory(forget)).notes.length, 1);
+    assert.equal((await api.request(memoryPath, forget)).status, 409);
+    const audit = db.prepare("SELECT * FROM audit").all();
+    assert.match(JSON.stringify(audit), /Memory note forgotten/);
+    assert.doesNotMatch(JSON.stringify(audit), /PRIVATE/);
+    const preview = () =>
+      memoryResult<RetentionPreview>(
+        api.request(memoryPath, {
+          op: "preview",
+          days: 7,
+          revision: 4,
+          projectId: 1,
+        }),
+      );
+    const earlier = await preview();
+    db.prepare("UPDATE agent_notes SET created=?").run(Date.now() - 7 * dayMs);
+    const shorten = (ticket: string) =>
+      api.request(memoryPath, {
+        op: "retention",
+        days: 7,
+        revision: 4,
+        projectId: 1,
+        ticket,
+      });
+    assert.equal((await shorten(earlier.ticket)).status, 409);
+    const adjusted = await preview();
+    assert.equal(adjusted.remove, 1);
+    assert.equal(
+      (await memoryResult(shorten(adjusted.ticket))).notes.length,
+      0,
+    );
+    await memory(saveNote(5, "Temporary"));
+    db.prepare("UPDATE agent_notes SET expires=?").run(Date.now() - 1);
+    assert.equal((await memory()).notes.length, 0);
+  } finally {
+    db.close();
+  }
+  api.stop();
+  api = await start(path);
+  const after = new Database(path);
+  try {
+    assert.equal(
+      after.prepare("SELECT count(*) FROM agent_notes").pluck().get(),
+      0,
+    );
+  } finally {
+    after.close();
+  }
+});
+
+test("Agent memory · source visibility, cascade and same-named agents stay inside the project", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-source-")),
+    path = join(dir, "db");
+  const a = await start(path);
+  t.after(() => {
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  for (const name of ["One", "Two"]) await a.request("projects", { name });
+  await a.request("tasks", { projectId: 1, title: "Test" });
+  const run = await (
+    await a.request("projects/1/agents", {
+      op: "run",
+      agentId: "planner",
+      version: 1,
+      taskId: 1,
+      revision: 1,
+    })
+  ).json();
+  const other = "projects/2/agents/memory";
+  const note = saveNote(0, "From run", {
+    agentId: "planner",
+    sourceId: run.id,
+  });
+  assert.equal((await a.request(other, note)).status, 409);
+  assert.equal((await a.request(other, { ...note, projectId: 2 })).status, 409);
+  const memory = () => memoryResult(a.request(memoryPath));
+  const saved = await memoryResult(a.request(memoryPath, note));
+  assert.equal(saved.notes[0].sourceId, run.id);
+  assert.ok(saved.notes[0].sourceKey);
+  assert.equal((await memoryResult(a.request(other))).notes.length, 0);
+  assert.equal(
+    (
+      await a.request(other, {
+        op: "forget",
+        id: saved.notes[0].id,
+        revision: 0,
+        projectId: 2,
+      })
+    ).status,
+    409,
+  );
+  const batch = (action: string, revision: number) =>
+    a.request("tasks/batch", {
+      projectId: 1,
+      tasks: [{ id: 1, revision }],
+      action,
+    });
+  assert.equal((await batch("archive", 1)).status, 200);
+  assert.equal((await memory()).notes[0].text, null);
+  assert.equal(
+    (await a.request(memoryPath, { ...note, revision: 1 })).status,
+    409,
+  );
+  assert.equal((await batch("restore", 2)).status, 200);
+  assert.equal((await memory()).notes[0].text, "From run");
+  const db = new Database(path);
+  try {
+    db.prepare("DELETE FROM activity WHERE taskId=1").run();
+    db.prepare("DELETE FROM tasks WHERE id=1").run();
+    assert.equal((await memory()).notes.length, 0);
+    assert.equal(
+      db.prepare("SELECT count(*) FROM agent_notes").pluck().get(),
+      0,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("Agent memory · members read, managers write, owners control retention and suspension removes access", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Launch", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const project = await (await owner("projects", { name: "Feature" })).json();
+  const path = "projects/" + project.id + "/agents/memory";
+  const email = "manager@example.org";
+  const cookie = await account(a, email);
+  const member = client(a, cookie, id),
+    who = client(a, cookie);
+  await owner("manage", { op: "invite", role: "Manager", email });
+  const profile = await (await who("me")).json();
+  assert.equal(
+    (await who("join", { id, invite: profile.invitations[0].invite })).status,
+    200,
+  );
+  for (const role of ["Manager", "Member", "Viewer"]) {
+    if (role !== "Manager")
+      assert.equal(
+        (await owner("manage", { op: "membership", id: profile.user.id, role }))
+          .status,
+        200,
+      );
+    const save = saveNote(0, "Manager note", { projectId: project.id });
+    if (role === "Manager")
+      assert.equal((await member(path, save)).status, 200);
+    else
+      assert.equal((await member(path, { ...save, revision: 1 })).status, 403);
+    if (role === "Viewer") assert.equal((await member(path)).status, 403);
+    else {
+      const info = await memoryResult(member(path));
+      assert.equal(info.notes[0].text, "Manager note");
+      assert.equal(
+        (
+          await member(path, {
+            op: "preview",
+            projectId: project.id,
+            revision: 1,
+            days: 0,
+          })
+        ).status,
+        403,
+      );
+      if (role === "Member")
+        assert.equal(
+          (
+            await member(path, {
+              op: "forget",
+              projectId: project.id,
+              revision: 1,
+              id: info.notes[0].id,
+            })
+          ).status,
+          403,
+        );
+    }
+  }
+  await owner("manage", {
+    op: "membership",
+    id: profile.user.id,
+    state: "Suspended",
+  });
+  assert.equal((await member(path)).status, 403);
+});
+
+test("Agent memory · owner previews changes, expired notes never revive and disabling clears all", async (t) => {
+  const { call } = await agentProject(t);
+  const memory = (body?: object) => memoryResult(call(memoryPath, body));
+  const preview = (revision: number, days: number) =>
+    memoryResult<RetentionPreview>(
+      call(memoryPath, { op: "preview", projectId: 1, revision, days }),
+    );
+  const apply = (revision: number, days: number, ticket: string) => ({
+    op: "retention",
+    projectId: 1,
+    revision,
+    days,
+    ticket,
+  });
+  const first = await memory(saveNote(0, "Thirty"));
+  const up = await preview(1, 90);
+  const longer = await memory(apply(1, 90, up.ticket));
+  assert.equal(longer.notes[0].expires, first.notes[0].expires);
+  const saved = await memory(saveNote(2, "Ninety"));
+  assert.equal(saved.notes[0].expires - saved.notes[0].created, 90 * dayMs);
+  const stale = await preview(3, 0);
+  assert.equal(stale.remove, 2);
+  await memory(saveNote(3, "Another"));
+  assert.equal((await call(memoryPath, apply(3, 0, stale.ticket))).status, 409);
+  const down = await preview(4, 7);
+  assert.equal(down.shorten, 3);
+  assert.equal((await call(memoryPath, apply(4, 0, down.ticket))).status, 409);
+  const short = await memory(apply(4, 7, (await preview(4, 7)).ticket));
+  for (const n of short.notes) assert.equal(n.expires - n.created, 7 * dayMs);
+  const later = await memory(apply(5, 30, (await preview(5, 30)).ticket));
+  assert.deepEqual(later.notes, short.notes);
+  const off = await preview(6, 0);
+  assert.equal(off.remove, 3);
+  assert.equal((await memory()).notes.length, 3);
+  assert.equal((await memory(apply(6, 0, off.ticket))).notes.length, 0);
+  assert.equal((await call(memoryPath, saveNote(7, "Blocked"))).status, 409);
+  assert.equal(
+    (await memory(apply(7, 30, (await preview(7, 30)).ticket))).notes.length,
+    0,
+  );
+});
+
+test("Agent memory · input, scope, capacity and replacement limits are enforced", async (t) => {
+  const { call } = await agentProject(t);
+  for (const note of [
+    saveNote(0, "   "),
+    saveNote(0, "a".repeat(501)),
+    saveNote(0, "spoof", { author: "owner" }),
+  ])
+    assert.equal((await call(memoryPath, note)).status, 400);
+  assert.equal(
+    (await call(memoryPath, saveNote(0, "other", { agentId: "missing" })))
+      .status,
+    409,
+  );
+  for (let i = 0; i < 100; i++)
+    assert.equal(
+      (await call(memoryPath, saveNote(i, "a".repeat(500)))).status,
+      200,
+    );
+  assert.equal((await call(memoryPath, saveNote(100, "Too many"))).status, 409);
+  const full = await memoryResult(call(memoryPath));
+  const updated = await memoryResult(
+    call(
+      memoryPath,
+      saveNote(100, "Replaced", { replaceId: full.notes[0].id }),
+    ),
+  );
+  assert.equal(updated.notes.length, 100);
+  assert.equal(updated.notes[0].text, "Replaced");
+});
+
+test("Agent memory · ordinary runs, provider input and the project library exclude note bodies", async (t) => {
+  let sent = "";
+  const provider = fixtureModel((request) => {
+    sent = JSON.stringify(request);
+    return { summary: ["Check scope."] };
+  });
+  const { a, call, agents, run, create, read } = await agentProject(
+    t,
+    provider,
+    paidFixture(5, async () => {
+      throw Error("No cloud sends expected");
+    }),
+  );
+  await create("Export");
+  await memoryResult(call(memoryPath, saveNote(0, "UNSHARED project")));
+  await memoryResult(
+    call(memoryPath, saveNote(1, "UNSHARED agent", { agentId: "planner" })),
+  );
+  const session = client(
+    a,
+    sessionCookie(await a.auth("sign-in/email", a.credentials)),
+  );
+  assert.equal((await memoryResult(session(memoryPath))).notes.length, 2);
+  const preview = await memoryResult<RetentionPreview>(
+    call(memoryPath, { op: "preview", days: 0, revision: 2, projectId: 1 }),
+  );
+  assert.equal(
+    (
+      await session(memoryPath, {
+        op: "retention",
+        days: 0,
+        ticket: preview.ticket,
+        revision: 2,
+        projectId: 1,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await agents({
+        op: "policy",
+        scope: "project",
+        revision: 0,
+        limit: 1,
+        supervisor: "",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await agents(aiSettings)).status, 200);
+  assert.equal(
+    (await agents({ ...run, op: "generate", settingsRevision: 1 })).status,
+    200,
+  );
+  assert.match(sent, /Export/);
+  const cloud = await agents({ ...run, op: "preview" });
+  assert.equal(cloud.status, 200);
+  assert.equal((await agents(run)).status, 200);
+  assert.doesNotMatch(
+    sent + JSON.stringify(await read()) + (await cloud.text()),
+    /UNSHARED/,
+  );
+});
+
+test("Agent memory · notes become unreadable at the exact 7, 30 and 90 day cutoffs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-expiry-")),
+    path = join(dir, "db");
+  const api = await start(path);
+  const db = new Database(path);
+  t.after(() => {
+    db.close();
+    api.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await api.request("projects", { name: "Expiry" });
+  let now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  try {
+    const memory = (body?: object) =>
+      memoryResult(api.request(memoryPath, body));
+    let revision = 0;
+    for (const days of [7, 30, 90]) {
+      const change = { projectId: 1, revision, days };
+      const preview = await memoryResult<RetentionPreview>(
+        api.request(memoryPath, { ...change, op: "preview" }),
+      );
+      await memory({ ...change, op: "retention", ticket: preview.ticket });
+      const saved = await memory(saveNote(revision + 1, "Deadline"));
+      const note = saved.notes[0];
+      assert.equal(note.expires - note.created, days * dayMs);
+      // Age both timestamps together so the authentication session stays current.
+      db.prepare("UPDATE agent_notes SET created=?,expires=? WHERE id=?").run(
+        now + 1 - days * dayMs,
+        now + 1,
+        note.id,
+      );
+      assert.equal((await memory()).notes.length, 1);
+      now++;
+      assert.equal((await memory()).notes.length, 0);
+      revision += 2;
+    }
+  } finally {
+    clock.mock.restore();
+  }
 });

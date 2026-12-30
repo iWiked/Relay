@@ -1,3 +1,4 @@
+import { memoryRoutes } from "./memory";
 import { cloudProvider, type OpenAIConfig } from "./openai";
 import { randomUUID } from "node:crypto";
 import { modelInput, localName, type ModelProvider, type Draft } from "./ai";
@@ -957,6 +958,14 @@ export function agentService(
       }
     }
   }
+  const stopMemory = memoryRoutes(app, db, {
+    access,
+    audit: service.audit,
+    agents: (pid) =>
+      versions(pid)
+        .map(({ id, name }) => ({ id, name }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+  });
   const tick = () => {
     try {
       dispatch();
@@ -967,7 +976,10 @@ export function agentService(
   const timer = setInterval(tick, 60000);
   timer.unref();
   return {
-    stop: () => clearInterval(timer),
+    stop: () => {
+      clearInterval(timer);
+      stopMemory();
+    },
     tick,
     created: (task: Task) => {
       try {

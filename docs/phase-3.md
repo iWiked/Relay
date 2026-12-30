@@ -124,6 +124,20 @@ The server stores the proposed steps, actor, route and revisions in SQLite. Appr
 
 Run history can contain old task titles and generated instructions. It is separate from the annual audit retention policy. Runs persist across restart and are deleted with their parent task or project. The planner uses current task fields, existing dependencies, children and the project goal. The default rules do not read attachment contents, send data to a model or use cross-project memory.
 
+## Phase 3.4.1 · Saved memory
+
+Open **Agents → Memory**. Choose **New note** to save a project decision or assign a note to one agent. In Run history, **Save to memory** opens an editable excerpt of the summary. Check the text and scope before saving. Closing or canceling saves nothing. Use **Refresh memory** to see changes from another session.
+
+- People with project visibility and either Run agents or Manage agents can read all notes. Agent scope follows the agent’s ID through renames. It does not make the note private.
+- Manage agents permits saving, replacing and forgetting notes. Each project holds up to 100 unexpired notes of up to 500 characters. Replacing creates a new note with a new author and expiration while preserving the source reference.
+- The workspace owner can set retention to 7, 30 (default) or 90 days, or turn memory off. Review the counts before confirming. Shortening applies to existing notes from their original save time. Extending applies only to future saves. Turning memory off deletes all notes in the project.
+- Expiry uses 24-hour periods in UTC. The UI displays local time. Expired notes cannot be read. Relay purges expired rows at startup and hourly. Archiving or trashing a source task hides the body until restoration. Permanent deletion of its run or task removes the derived note.
+- Audit events record IDs and actions without note text. Forgetting removes the saved note. Tasks, run output and backups may retain copies. Never put secrets in a note.
+
+The project-scoped `GET /api/projects/:id/agents/memory` endpoint returns the notes and collection revision. POST operations `save`, `forget`, `preview` and `retention` require the project ID and current revision. Confirming retention also requires the preview’s one-use, session-bound ticket within two minutes. If the impact changes, preview again.
+
+Notes are stored separately from agent instructions. No rule or model reads them in this release. The [Phase 3.4 design draft](phase-3.4.md) describes the next steps for explicit selection, review and delegation.
+
 ## Verification and boundaries
 
 Run `npm run check` to build and run the API and browser suites. The agent cases cover parallel steps, stale approvals, policy limits, role changes, automatic triggers, restart, rollback, mobile configuration and desktop review.
