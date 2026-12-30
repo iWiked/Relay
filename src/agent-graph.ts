@@ -1,8 +1,16 @@
 import { autonomy, effective, type Library, type Run } from "./agents";
+import type { NoteSource } from "./memory";
 
 export type GraphNode = {
   id: string;
-  kind: "policy" | "supervisor" | "agent" | "trigger" | "output" | "step";
+  kind:
+    | "memory"
+    | "policy"
+    | "supervisor"
+    | "agent"
+    | "trigger"
+    | "output"
+    | "step";
   title: string;
   label: string;
   detail: string[];
@@ -17,11 +25,14 @@ const pitchX = card.width + 28,
 
 // Parents precede their children. Align each node one row below its last
 // prerequisite, keeping siblings in the same order as their supervisor.
-function layout(nodes: GraphNode[]) {
+function layout(nodes: GraphNode[], memoryRank = 0) {
   const depth = new Map<string, number>();
   const rows: GraphNode[][] = [];
   for (const node of nodes) {
-    const rank = Math.max(-1, ...node.parents.map((id) => depth.get(id)!)) + 1;
+    const rank =
+      node.kind === "memory"
+        ? memoryRank
+        : Math.max(-1, ...node.parents.map((id) => depth.get(id)!)) + 1;
     depth.set(node.id, rank);
     (rows[rank] ??= []).push(node);
   }
@@ -90,7 +101,7 @@ export function hierarchy(lib: Library) {
 
 // Run routes contain historical labels, not stable references to the live
 // hierarchy. Use position IDs so repeated names and later edits stay distinct.
-export function trace(run: Run) {
+export function trace(run: Run, sources: NoteSource[] = []) {
   const nodes: GraphNode[] = [
     {
       id: "source",
@@ -107,13 +118,30 @@ export function trace(run: Run) {
       ],
     },
   ];
+  for (const source of sources) {
+    nodes.push({
+      id: "memory-" + source.id,
+      kind: "memory",
+      title: source.title,
+      label: source.available
+        ? run.usage
+          ? "Ollama context"
+          : "Review criterion"
+        : "Unavailable",
+      parents: [],
+      detail: source.detail,
+    });
+  }
   run.route.forEach((title, i) => {
     const last = i === run.route.length - 1;
     nodes.push({
       id: "route-" + i,
       kind: last ? "agent" : "supervisor",
       title,
-      parents: [nodes.at(-1)!.id],
+      parents: [
+        i ? "route-" + (i - 1) : "source",
+        ...(last ? sources.map((s) => "memory-" + s.id) : []),
+      ],
       label: last ? "Agent · v" + run.version : "Supervisor",
       detail: last
         ? [
@@ -155,7 +183,8 @@ export function trace(run: Run) {
       taskId: run.decision?.created[i],
     }),
   );
-  return layout(nodes);
+  // Place note inputs beside the last supervisor so links only span one row.
+  return layout(nodes, Math.max(0, run.route.length - 1));
 }
 
 export type Graph = ReturnType<typeof layout>;

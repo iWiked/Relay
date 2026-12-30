@@ -1,3 +1,4 @@
+import type { NoteRef } from "./memory";
 import { z } from "zod";
 import { priorities } from "./model";
 
@@ -85,6 +86,7 @@ export type ModelUsage = {
   outputTokens?: number;
 };
 export type Proposal = {
+  notes?: NoteRef[];
   usage?: ModelUsage;
   agent: string;
   version: number;

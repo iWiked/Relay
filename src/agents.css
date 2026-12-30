@@ -444,3 +444,66 @@
     padding: 14px;
   }
 }
+
+.contextPicker .agentRow input[type="search"] {
+  flex: 1 1 180px;
+}
+.contextPicker pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--soft);
+  padding: 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  overflow: auto;
+  min-height: 160px;
+  margin: 0;
+}
+.contextNotes,
+.runContext {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.contextNotes {
+  overflow: auto;
+  max-height: 43dvh;
+  min-height: 70px;
+  padding: 3px;
+}
+.contextNotes label.tick:not(.outline) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  align-items: start;
+  font-size: 14px;
+}
+.contextNotes label:has(:checked) {
+  background: var(--lav);
+  border-color: var(--brand);
+}
+.contextNotes .memoryText small,
+.runContext small {
+  display: block;
+  color: #586176;
+  margin-top: 4px;
+}
+.contextNotes input {
+  accent-color: var(--brand);
+}
+.runContext {
+  background: var(--soft);
+  padding: 16px;
+  border-radius: 10px;
+}
+.runContext b {
+  font-weight: 550;
+  color: var(--brand);
+  margin-right: 6px;
+}
+.contextPicker .agentRow:last-child {
+  justify-content: flex-end;
+}

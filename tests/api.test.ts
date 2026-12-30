@@ -2909,3 +2909,444 @@ test("Agent memory · notes become unreadable at the exact 7, 30 and 90 day cuto
     clock.mock.restore();
   }
 });
+
+async function recallFixture(t: TestContext, provider?: ModelProvider) {
+  const p = await agentProject(t, provider);
+  await p.create("Export documents");
+  const write = (body: object) => memoryResult(p.call(memoryPath, body));
+  const add = async (
+    revision: number,
+    text: string,
+    agentId: string | null = null,
+  ) => {
+    const n = (await write(saveNote(revision, text, { agentId }))).notes[0];
+    return { id: n.id, revision: n.revision };
+  };
+  const shared = await add(0, "UTF-8 CSV");
+  const assigned = await add(1, "Check empty input", "planner");
+  const excluded = await add(2, "Never disclose this", "supervisor");
+  return {
+    ...p,
+    write,
+    add,
+    shared,
+    assigned,
+    excluded,
+    notes: [shared, assigned],
+  };
+}
+
+test("Agent recall · scoped criteria are ordered, held by reference and invalidated on forget", async (t) => {
+  const { call, agents, read, run, write, notes, excluded, tasks } =
+    await recallFixture(t);
+  for (const bad of [
+    [excluded],
+    [notes[0], notes[0]],
+    [],
+    [{ ...notes[0], revision: 1 }],
+    [notes[0], { id: 9090, revision: 1 }],
+  ]) {
+    assert.ok(
+      [400, 409].includes((await agents({ ...run, notes: bad })).status),
+    );
+  }
+  assert.equal((await agents({ ...run, notes })).status, 200);
+  const panel = await read();
+  const plan = panel.runs[0];
+  assert.deepEqual(plan.notes, notes);
+  assert.equal(plan.stale, false);
+  assert.doesNotMatch(
+    JSON.stringify(panel),
+    /UTF-8 CSV|Check empty input|Never disclose this/,
+  );
+  assert.equal((await agents(run)).status, 409);
+  await write({ op: "forget", id: notes[0].id, revision: 3, projectId: 1 });
+  assert.equal((await read()).runs[0].stale, true);
+  assert.equal(
+    (await agents({ op: "decide", runId: plan.id, approve: true })).status,
+    409,
+  );
+  assert.equal((await tasks()).length, 1);
+  assert.equal((await agents(run)).status, 200);
+  const fresh = (await read()).runs[0];
+  assert.equal(fresh.notes, undefined);
+  assert.equal(
+    (await agents({ op: "decide", runId: plan.id, approve: false })).status,
+    200,
+  );
+  await write({ op: "forget", id: notes[1].id, revision: 4, projectId: 1 });
+  assert.equal(
+    (await agents({ op: "decide", runId: fresh.id, approve: true })).status,
+    200,
+  );
+  assert.doesNotMatch(
+    await (await call("workspace")).text(),
+    /Check empty input/,
+  );
+});
+
+test("Agent recall · renamed agents retain notes, copies and other projects cannot use them", async (t) => {
+  const { agents, call, run, read, assigned, add, shared } =
+    await recallFixture(t);
+  const other = await add(3, "Also shared");
+  const third = await add(4, "Three");
+  const fourth = await add(5, "Four");
+  const body = { ...fromTemplate(0), level: 1, name: "Lead", onCreate: true };
+  await agents({ op: "agent", version: 1, id: "planner", body });
+  const request = {
+    ...run,
+    version: 2,
+    notes: [assigned, shared, other, third],
+  };
+  assert.equal(
+    (await agents({ ...request, notes: [...request.notes, fourth] })).status,
+    400,
+  );
+  assert.equal((await agents(request)).status, 200);
+  const copy = await (
+    await agents({
+      op: "agent",
+      version: 0,
+      body: { ...body, name: "Copy", onCreate: false },
+    })
+  ).json();
+  assert.equal(
+    (await agents({ ...run, agentId: copy.id, notes: [assigned] })).status,
+    409,
+  );
+  await call("tasks", { projectId: 1, title: "Automatic" });
+  const automatic = (await read()).runs[0];
+  assert.equal(automatic.trigger, "Task created");
+  assert.equal(automatic.notes, undefined);
+  await call("projects", { name: "Two" });
+  await call("tasks", { projectId: 2, title: "Other project" });
+  assert.equal(
+    (await call("projects/2/agents", { ...run, taskId: 3, notes: [assigned] }))
+      .status,
+    409,
+  );
+  assert.equal(
+    (await agents({ ...run, version: 2, op: "preview", notes: [shared] }))
+      .status,
+    400,
+  );
+  assert.equal(
+    (
+      await agents({
+        ...run,
+        version: 2,
+        op: "openai",
+        notes: [shared],
+        ticket: "00000000-0000-4000-8000-000000000000",
+      })
+    ).status,
+    400,
+  );
+});
+
+function recallModel(
+  control: {
+    arch?: string;
+    warm?: () => Promise<void>;
+    respond?: (prompt: string) => Promise<void>;
+    digest?: () => string;
+  } = {},
+) {
+  const arch = control.arch ?? "qwen35";
+  return ollama(async (url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const path = String(url).split("/").pop();
+    if (path === "tags")
+      return Response.json({
+        models: [
+          {
+            name: aiSettings.model,
+            digest: control.digest?.() ?? "local-1",
+            details: { format: "gguf" },
+          },
+        ],
+      });
+    if (path === "show")
+      return Response.json({
+        model_info: {
+          "general.architecture": arch,
+          [arch + ".context_length"]: 8192,
+          "tokenizer.ggml.model": "gpt2",
+          "tokenizer.ggml.pre": arch,
+        },
+        capabilities: ["completion", "thinking"],
+      });
+    if (path === "ps") return Response.json({ models: [] });
+    if (path === "chat") {
+      assert.equal(body.messages, undefined);
+      await control.warm?.();
+      return Response.json({ done: true, done_reason: "load" });
+    }
+    assert.equal(path, "generate");
+    assert.equal(body.raw, true);
+    assert.equal(body.truncate, false);
+    assert.equal(body.options.num_ctx, 8192);
+    await control.respond?.(body.prompt);
+    return Response.json({
+      done: true,
+      done_reason: "stop",
+      response: JSON.stringify({
+        summary: ["Draft"],
+        steps: [
+          { phase: "Verify", title: "Check", description: "Verify output" },
+        ],
+      }),
+    });
+  });
+}
+
+async function previewFixture(t: TestContext, provider: ModelProvider) {
+  const p = await recallFixture(t, provider);
+  assert.equal((await p.agents(aiSettings)).status, 200);
+  const input = { ...p.run, notes: p.notes, settingsRevision: 1 };
+  const preview = () => p.agents({ ...input, op: "localPreview" });
+  const send = (ticket: string) => ({ ...input, op: "generate", ticket });
+  return { ...p, preview, send };
+}
+
+test("Agent recall · only an exact confirmed Ollama preview may send selected text", async (t) => {
+  let prompt = "";
+  const { a, read, agents, preview, send, notes } = await previewFixture(
+    t,
+    recallModel({
+      respond: async (text) => {
+        prompt = text;
+      },
+    }),
+  );
+  const shown = await memoryResult<{ ticket: string; content: string }>(
+    preview(),
+  );
+  assert.match(shown.content, /UTF-8 CSV/);
+  assert.match(shown.content, /Check empty input/);
+  assert.doesNotMatch(shown.content, /Never disclose this/);
+  assert.equal(prompt, "");
+  const input = send(shown.ticket);
+  const other = client(
+    a,
+    sessionCookie(await a.auth("sign-in/email", a.credentials)),
+  );
+  assert.equal((await other("projects/1/agents", input)).status, 409);
+  assert.equal((await agents({ ...input, notes: [notes[1]] })).status, 409);
+  assert.equal((await agents({ ...input, ticket: undefined })).status, 400);
+  assert.equal((await read()).ai.used, 0);
+  assert.equal((await agents(input)).status, 200);
+  assert.equal(prompt, shown.content);
+  const saved = (await read()).runs[0];
+  assert.deepEqual(saved.notes, notes);
+  // Remove the pending-plan guard so a replay must fail on the ticket itself.
+  assert.equal(
+    (await agents({ op: "decide", runId: saved.id, approve: false })).status,
+    200,
+  );
+  assert.equal((await agents(input)).status, 409);
+  assert.equal((await read()).ai.used, 1);
+});
+
+test("Agent recall · unsupported models, changed weights and oversized prompts fail before reservation", async (t) => {
+  let digest = "local-1",
+    calls = 0;
+  const respond = async () => {
+    calls++;
+  };
+  const p = await previewFixture(
+    t,
+    recallModel({ digest: () => digest, respond }),
+  );
+  const { ticket } = await memoryResult<{ ticket: string }>(p.preview());
+  digest = "local-2";
+  assert.equal((await p.agents(p.send(ticket))).status, 409);
+  assert.equal(
+    (
+      await p.call(
+        "tasks/1",
+        { revision: 1, description: "漢".repeat(2500) },
+        "PATCH",
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await p.agents({
+        ...p.run,
+        revision: 2,
+        op: "localPreview",
+        settingsRevision: 1,
+        notes: p.notes,
+      })
+    ).status,
+    400,
+  );
+  assert.equal((await p.read()).ai.used, 0);
+  const unknown = await previewFixture(
+    t,
+    recallModel({ arch: "unsupported", respond }),
+  );
+  assert.equal((await unknown.preview()).status, 409);
+  assert.equal((await unknown.read()).ai.used, 0);
+  assert.equal(calls, 0);
+});
+
+test("Agent recall · expiry during warm-up or inference blocks disclosure or persistence", async (t) => {
+  for (const duringWarmup of [true, false]) {
+    let calls = 0;
+    const dir = mkdtempSync(join(tmpdir(), "recall-"));
+    const file = join(dir, "db");
+    let now = Date.now();
+    const expire = () => {
+      now++;
+    };
+    const a = await start(
+      file,
+      false,
+      {},
+      recallModel({
+        warm: async () => {
+          if (duringWarmup) expire();
+        },
+        respond: async () => {
+          calls++;
+          expire();
+        },
+      }),
+    );
+    t.after(() => {
+      a.stop();
+      rmSync(dir, { recursive: true });
+    });
+    const agents = (input?: object) => a.request("projects/1/agents", input);
+    await a.request("projects", { name: "Release" });
+    await a.request("tasks", { projectId: 1, title: "CSV" });
+    await agents(aiSettings);
+    const source = await memoryResult(
+      a.request(memoryPath, saveNote(0, "Decision")),
+    );
+    const db = new Database(file);
+    now = Date.now();
+    db.prepare("UPDATE agent_notes SET expires=?").run(now + 1);
+    db.close();
+    const clock = t.mock.method(Date, "now", () => now);
+    try {
+      const args = {
+        agentId: "planner",
+        taskId: 1,
+        revision: 1,
+        version: 1,
+        settingsRevision: 1,
+        notes: [{ id: source.notes[0].id, revision: now + 1 }],
+      };
+      const { ticket } = await memoryResult<{ ticket: string }>(
+        agents({ ...args, op: "localPreview" }),
+      );
+      const res = await agents({ ...args, op: "generate", ticket });
+      assert.equal(res.status, 409);
+    } finally {
+      clock.mock.restore();
+    }
+    const p = { read: async () => (await agents()).json() };
+    assert.equal(calls, duringWarmup ? 0 : 1);
+    assert.equal((await p.read()).runs.length, 0);
+    assert.equal((await p.read()).ai.used, 1);
+  }
+});
+
+test("Agent recall · inactive sources and retention cuts invalidate prior selections", async (t) => {
+  const { agents, create, call, run, read } = await agentProject(t);
+  await create("Source");
+  await agents(run);
+  const sourceId = (await read()).runs[0].id;
+  await create("Recipient");
+  const {
+    notes: [note],
+  } = await memoryResult(
+    call(memoryPath, saveNote(0, "Original decision", { sourceId })),
+  );
+  const args = {
+    ...run,
+    taskId: 2,
+    notes: [{ id: note.id, revision: note.revision }],
+  };
+  const batch = (action: string, revision: number) =>
+    call("tasks/batch", { projectId: 1, tasks: [{ id: 1, revision }], action });
+  assert.equal((await batch("archive", 1)).status, 200);
+  assert.equal((await agents(args)).status, 409);
+  assert.equal((await batch("restore", 2)).status, 200);
+  const change = { projectId: 1, revision: 1, days: 7 };
+  const { ticket } = await memoryResult<RetentionPreview>(
+    call(memoryPath, { ...change, op: "preview" }),
+  );
+  const current = await memoryResult(
+    call(memoryPath, { ...change, op: "retention", ticket }),
+  );
+  assert.equal((await agents(args)).status, 409);
+  args.notes[0].revision = current.notes[0].revision;
+  assert.equal((await agents(args)).status, 200);
+  const plan = (await read()).runs[0];
+  assert.equal((await batch("trash", 3)).status, 200);
+  assert.equal((await read()).runs[0].stale, true);
+  assert.equal(
+    (await agents({ op: "decide", runId: plan.id, approve: true })).status,
+    409,
+  );
+});
+
+test("Agent recall · schedules never reuse manual context and preview expires without spending", async (t) => {
+  const { a, agents, read, preview, send, run, notes } = await previewFixture(
+    t,
+    recallModel(),
+  );
+  const { ticket } = await memoryResult<{ ticket: string }>(preview());
+  const time = Date.now();
+  const clock = t.mock.method(Date, "now", () => time + 120001);
+  try {
+    assert.equal((await agents(send(ticket))).status, 409);
+  } finally {
+    clock.mock.restore();
+  }
+  assert.equal((await read()).ai.used, 0);
+  const body = { ...fromTemplate(0), level: 1, everyHours: 1 };
+  assert.equal(
+    (await agents({ op: "agent", version: 1, id: "planner", body })).status,
+    200,
+  );
+  assert.equal((await agents({ ...run, version: 2, notes })).status, 200);
+  const forward = t.mock.method(Date, "now", () => time + 3700000);
+  try {
+    a.tickAgents();
+  } finally {
+    forward.mock.restore();
+  }
+  const panel = await read();
+  assert.equal(panel.runs[0].trigger, "Schedule");
+  assert.equal(panel.runs[0].notes, undefined);
+  assert.deepEqual(panel.runs[1].notes, notes);
+  assert.equal(panel.ai.used, 0);
+});
+
+test("Agent recall · a pending plan still blocks automatic drafts after forgetting a note", async (t) => {
+  const { a, agents, read, run, write, notes } = await recallFixture(t);
+  const body = { ...fromTemplate(0), level: 2, everyHours: 1 };
+  assert.equal(
+    (await agents({ op: "agent", version: 1, id: "planner", body })).status,
+    200,
+  );
+  assert.equal((await agents({ ...run, version: 2, notes })).status, 200);
+  await write({ op: "forget", id: notes[0].id, revision: 3, projectId: 1 });
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 3700000);
+  try {
+    a.tickAgents();
+  } finally {
+    clock.mock.restore();
+  }
+  const { runs } = await read();
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].state, "Pending");
+  assert.equal(runs[0].stale, true);
+});

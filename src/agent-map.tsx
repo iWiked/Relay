@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowUp,
   Bot,
+  BookOpen,
   ClipboardList,
   CornerUpRight,
   Maximize,
@@ -14,6 +15,7 @@ import {
   Workflow,
   Zap,
 } from "lucide-react";
+import type { NoteSource } from "./memory";
 import type { AgentPanel, Run } from "./agents";
 import type { Task } from "./model";
 import { card, hierarchy, trace, upstream, type Graph } from "./agent-graph";
@@ -21,6 +23,7 @@ import "./agent-map.css";
 
 const icons = {
   policy: ShieldCheck,
+  memory: BookOpen,
   agent: Bot,
   supervisor: Workflow,
   step: SquareCheckBig,
@@ -29,6 +32,7 @@ const icons = {
 };
 type Props = {
   panel: AgentPanel;
+  sources: NoteSource[];
   agentId: string;
   run?: Run;
   tasks: Task[];
@@ -226,6 +230,7 @@ function Canvas({
 
 export function AgentMap({
   panel,
+  sources,
   agentId,
   run,
   tasks,
@@ -233,7 +238,7 @@ export function AgentMap({
   showRun,
   library,
 }: Props) {
-  const graph = run ? trace(run) : hierarchy(panel);
+  const graph = run ? trace(run, sources) : hierarchy(panel);
   const [id, choose] = useState(run ? "source" : agentId);
   const node = graph.nodes.find((n) => n.id === id) ?? graph.nodes[0];
   const incoming = graph.nodes.filter((n) => node.parents.includes(n.id));

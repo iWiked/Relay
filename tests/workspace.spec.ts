@@ -1290,3 +1290,145 @@ test("Agent memory · replacing a note after another tab adds an agent preserves
   const notes = await (await other.get(snapshot.url())).json();
   expect(notes.notes[0].agentId).toBe(id);
 });
+
+async function recallPage(page: import("@playwright/test").Page, name: string) {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page.getByLabel("Project name", { exact: true }).fill(name);
+  await btn("Create project").click();
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await btn("New task").click();
+  await page.getByLabel("Title", { exact: true }).fill("Add CSV export");
+  await btn("Create task").click();
+  await page.getByText("Add CSV export", { exact: true }).click();
+  const library = page.waitForResponse((r) => r.url().endsWith("/agents"));
+  await btn("Open in Agents").click();
+  const url = (await library).url() + "/memory";
+  const { projectId } = await (await page.request.get(url)).json();
+  const notes = [
+    "Quote CSV fields",
+    "Check empty files",
+    "Other project note",
+    "Release review",
+    "Verify names",
+    "Hidden supervisor detail",
+  ];
+  for (const [revision, text] of notes.entries()) {
+    const save = await page.request.post(url, {
+      data: {
+        projectId,
+        revision,
+        op: "save",
+        text,
+        agentId:
+          revision === 1 ? "planner" : revision === 5 ? "supervisor" : null,
+        sourceId: null,
+      },
+    });
+    expect(save.status()).toBe(200);
+  }
+  return { btn, url, projectId, dialog: page.getByRole("dialog") };
+}
+test("Agent recall · mobile selection, review criteria, trace and stale approval", async ({
+  page,
+}) => {
+  const { btn, url, projectId, dialog } = await recallPage(
+    page,
+    "Context workshop",
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await btn("Context").focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("checkbox")).toHaveCount(5);
+  await expect(dialog.getByText(/Hidden supervisor detail/)).toHaveCount(0);
+  await expect(btn("Use local rules")).toBeDisabled();
+  const boxes = dialog.getByRole("checkbox");
+  for (let i = 0; i < 4; i++) await boxes.nth(i).check();
+  await expect(boxes.last()).toBeDisabled();
+  for (let i = 0; i < 3; i++) await boxes.nth(i).uncheck();
+  await dialog.getByLabel("Search context").fill("Quote");
+  await dialog.getByRole("checkbox").check();
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Use local rules").click();
+  const context = page.getByRole("region", { name: "Run context" });
+  await expect(context).toContainText("Check empty files");
+  await expect(context).toContainText("Quote CSV fields");
+  await expect(context).not.toContainText("Verify names");
+  await btn("Trace run").click();
+  const select = page.getByLabel("Find graph node");
+  const saved = await (await page.request.get(url)).json();
+  const note = saved.notes.find(
+    (n: { text: string }) => n.text === "Quote CSV fields",
+  );
+  await select.selectOption("memory-" + note.id);
+  await expect(
+    page.getByRole("region", { name: "Node details" }),
+  ).toContainText("Quote CSV fields");
+  await page.getByRole("button", { name: /View run #/ }).click();
+  await expect(context).toContainText("Quote CSV fields");
+  // Another tab forgets the note. Reopening the trace must fetch fresh sources.
+  expect(
+    (
+      await page.request.post(url, {
+        data: {
+          projectId,
+          revision: saved.revision,
+          op: "forget",
+          id: note.id,
+        },
+      })
+    ).status(),
+  ).toBe(200);
+  await btn("Trace run").click();
+  await select.selectOption("memory-" + note.id);
+  await expect(
+    page.getByRole("region", { name: "Node details" }),
+  ).toContainText("Unavailable");
+  await page.getByRole("button", { name: /View run #/ }).click();
+  await expect(
+    page.getByRole("button", { name: /Approve .*subtasks/ }),
+  ).toBeDisabled();
+  await expect(context).not.toContainText("Quote CSV fields");
+  await btn("Reject").click();
+  await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+});
+test("Agent recall · local preview can be canceled and only confirmation dispatches", async ({
+  page,
+}) => {
+  const { btn, dialog } = await recallPage(page, "Ollama notes workshop");
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  const ops: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url().endsWith("/agents")) {
+      const body = r.postDataJSON();
+      ops.push(body.op);
+      expect(JSON.stringify(body)).not.toContain("Check empty files");
+    }
+  });
+  const preview = async () => {
+    await btn("Context").click();
+    await dialog.getByRole("checkbox", { name: /Check empty files/ }).check();
+    await btn("Preview Ollama request").click();
+    const prompt = dialog.getByLabel("Ollama prompt");
+    await expect(prompt).toContainText("Check empty files");
+    await expect(prompt).not.toContainText("Quote CSV fields");
+  };
+  await preview();
+  await page.keyboard.press("Escape");
+  expect(ops).toEqual(["localPreview"]);
+  await preview();
+  await btn("Send to Ollama").click();
+  await expect(page.getByRole("region", { name: "Run context" })).toContainText(
+    "Notes sent to Ollama",
+  );
+  await expect(page.getByText("Confirm the release checklist.")).toBeVisible();
+  expect(ops).toEqual(["localPreview", "localPreview", "generate"]);
+});

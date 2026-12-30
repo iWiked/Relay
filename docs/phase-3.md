@@ -136,7 +136,17 @@ Open **Agents → Memory**. Choose **New note** to save a project decision or as
 
 The project-scoped `GET /api/projects/:id/agents/memory` endpoint returns the notes and collection revision. POST operations `save`, `forget`, `preview` and `retention` require the project ID and current revision. Confirming retention also requires the preview’s one-use, session-bound ticket within two minutes. If the impact changes, preview again.
 
-Notes are stored separately from agent instructions. No rule or model reads them in this release. The [Phase 3.4 design draft](phase-3.4.md) describes the next steps for explicit selection, review and delegation.
+## Phase 3.4.2 · Choose context for a run
+
+In **Agents**, select a task and open **Context**. Search by text or author and choose up to four project notes or notes assigned to the selected agent. Each run starts with an empty selection. Renaming an agent preserves its assignments. A duplicate starts with no assignments.
+
+- **Use local rules** lists the selected notes beside the draft as review criteria. You decide whether the plan meets them.
+- **Preview Ollama request** shows the entire prompt. **Send to Ollama** confirms the request and uses one local attempt. A preview is valid once for two minutes in the same session. Opening a new preview in that session replaces it.
+- **Trace run** shows the same sources. A missing, expired or changed note makes a pending plan ineligible for approval. You can reject the plan or start a new one. Generated output may repeat note text even after you forget a note.
+
+Relay checks the full prompt and output allowance against an 8,192-token context. For runs with notes, the local model must report compatible Qwen 2 or Qwen 3.5 architecture and byte-level tokenizer metadata. The conservative byte count can reject a prompt that would fit. Try fewer notes, a shorter task or local rules. Runs without notes keep their existing model support. Automatic triggers and OpenAI never receive a note selection.
+
+The agent endpoint accepts ordered `{id, revision}` references in `notes` for `run` and `localPreview`. Send the same references and the returned ticket to `generate`. Relay checks the selection again before sending, saving and approving. Run history stores references. The [Phase 3.4 design](phase-3.4.md) covers planned review and delegation.
 
 ## Verification and boundaries
 

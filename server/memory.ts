@@ -96,7 +96,7 @@ export function memoryRoutes(
     const notes = db
       .prepare(
         `
- SELECT n.id,n.agentId,n.sourceId,n.author,n.created,n.expires,
+ SELECT n.id,n.agentId,n.sourceId,n.author,n.created,n.expires,n.expires AS revision,
  json_extract(r.body,'$.source') AS sourceKey,
  CASE WHEN n.sourceId IS NULL OR t.state='Active' THEN n.text END AS text
  FROM agent_notes n LEFT JOIN agent_runs r ON r.id=n.sourceId AND r.projectId=n.projectId

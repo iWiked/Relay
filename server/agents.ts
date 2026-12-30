@@ -1,4 +1,6 @@
 import { memoryRoutes } from "./memory";
+import { recallService, selection } from "./recall";
+import type { NoteRef } from "../src/memory";
 import { cloudProvider, type OpenAIConfig } from "./openai";
 import { randomUUID } from "node:crypto";
 import { modelInput, localName, type ModelProvider, type Draft } from "./ai";
@@ -55,7 +57,17 @@ const edit = z.discriminatedUnion("op", [
     limit: level,
     supervisor: z.string().trim().max(64),
   }),
-  z.strictObject({ op: z.literal("run"), ...manual }),
+  z.strictObject({
+    op: z.literal("run"),
+    ...manual,
+    notes: selection.optional(),
+  }),
+  z.strictObject({
+    op: z.literal("localPreview"),
+    ...manual,
+    settingsRevision: id,
+    notes: selection,
+  }),
   z.strictObject({ op: z.literal("preview"), ...manual }),
   z.strictObject({ op: z.literal("openai"), ...manual, ticket: z.uuid() }),
   z.strictObject({
@@ -65,14 +77,21 @@ const edit = z.discriminatedUnion("op", [
     revision: z.number().int().nonnegative(),
   }),
   z.strictObject({ op: z.literal("warmup"), settingsRevision: id }),
-  z.strictObject({
-    op: z.literal("generate"),
-    agentId: identifier,
-    taskId: id,
-    revision: id,
-    version: id,
-    settingsRevision: id,
-  }),
+  z
+    .strictObject({
+      op: z.literal("generate"),
+      agentId: identifier,
+      taskId: id,
+      revision: id,
+      version: id,
+      settingsRevision: id,
+      notes: selection.optional(),
+      ticket: z.uuid().optional(),
+    })
+    .refine(
+      (x) => !!x.notes === !!x.ticket,
+      "Preview selected notes before sending.",
+    ),
   z.strictObject({ op: z.literal("decide"), runId: id, approve: z.boolean() }),
 ]);
 type Services = {
@@ -93,6 +112,7 @@ type Services = {
   ) => void;
 };
 type RunRow = {
+  projectId: number;
   id: number;
   taskId: number;
   agentId: string;
@@ -335,6 +355,10 @@ export function agentService(
       ),
     );
   }
+  function available(pid: number, agentId: string, body: string) {
+    const { notes } = JSON.parse(body) as SavedProposal;
+    return !notes || !!recall.resolve(pid, agentId, notes);
+  }
   function prepare(
     event: Activation,
     lib: Library,
@@ -343,6 +367,7 @@ export function agentService(
     t: Task,
     peers: Task[],
     actor: Org["members"][number],
+    notes?: NoteRef[],
   ) {
     const events: RunEvent[] = [event];
     const pid = t.projectId;
@@ -359,13 +384,21 @@ export function agentService(
       Boolean,
     );
     const context = fingerprint(lib, chain, project, t, peers);
+    const texts = notes ? recall.resolve(pid, agent.id, notes) : undefined;
+    if (notes && !texts)
+      throw new Invalid(
+        "A note changed, expired or is unavailable to this agent. Choose context again.",
+        409,
+      );
     if (
       planning &&
       db
         .prepare(
-          "SELECT 1 FROM agent_runs WHERE projectId=? AND agentId=? AND taskId=? AND state='Pending' AND json_extract(body,'$.context')=?",
+          "SELECT body FROM agent_runs WHERE projectId=? AND agentId=? AND taskId=? AND state='Pending' AND json_extract(body,'$.context')=?",
         )
-        .get(pid, agent.id, t.id, context)
+        .pluck()
+        .all(pid, agent.id, t.id, context)
+        .some((body) => available(pid, agent.id, String(body)))
     )
       throw new Invalid(
         "A plan for this revision is already awaiting review.",
@@ -373,6 +406,8 @@ export function agentService(
       );
     return {
       context,
+      notes,
+      texts,
       events,
       project,
       t,
@@ -396,6 +431,7 @@ export function agentService(
     if (planning) validateGraph(steps);
     events.push(planning ? "plan.proposed" : "advice.ready");
     const body: SavedProposal = {
+      ...(prepared.notes ? { notes: prepared.notes } : {}),
       ...("usage" in output ? { usage: output.usage } : {}),
       agent: agent.name,
       version: agent.version,
@@ -440,6 +476,7 @@ export function agentService(
     const chain = route(lib, agent, org, task);
     if (
       chain.length &&
+      available(row.projectId, row.agentId, row.body) &&
       fingerprint(lib, chain, project, task, peers) ===
         JSON.parse(row.body).context
     )
@@ -541,14 +578,14 @@ export function agentService(
   type Generate = Extract<z.infer<typeof edit>, { op: "generate" | "openai" }>;
   type Manual = Extract<
     z.infer<typeof edit>,
-    { op: "generate" | "run" | "preview" | "openai" }
+    { op: "generate" | "run" | "preview" | "openai" | "localPreview" }
   >;
   function checkRequest(c: Context, pid: number, input: Manual) {
     access(c, pid);
     check(c, "runAgents", pid);
     const ai = settings(pid);
     if (
-      input.op === "generate" &&
+      (input.op === "generate" || input.op === "localPreview") &&
       (!ai.model || ai.revision !== input.settingsRevision)
     )
       conflict();
@@ -571,6 +608,7 @@ export function agentService(
       task,
       peers,
       c.me,
+      "notes" in input ? input.notes : undefined,
     );
     const scope = JSON.stringify([
       c.id,
@@ -579,6 +617,7 @@ export function agentService(
       agent.id,
       task.id,
       ready.context,
+      ...(ready.notes ? [ready.notes, ai.revision, ai.model] : []),
     ]);
     return { ai, ready, scope };
   }
@@ -589,6 +628,7 @@ export function agentService(
       ready.t,
       ready.project,
       ready.planning,
+      ready.texts,
     );
   }
   // Warm-ups and generations share a single slot. Never hold SQLite open while waiting for a model.
@@ -615,6 +655,28 @@ export function agentService(
       generating = false;
     }
   }
+  // Only tag and tokenizer metadata are requested before explicit consent.
+  async function preflight(
+    req: Request,
+    c: Context,
+    pid: number,
+    input: Extract<Manual, { op: "generate" | "localPreview" }>,
+  ) {
+    const before = checkRequest(c, pid, input);
+    const prompt = await service.provider.inspectContext(
+      before.ai.model,
+      payload(before.ready),
+    );
+    const fresh = await service.refresh(req, c.id);
+    if (
+      fresh.actor.id !== c.actor.id ||
+      fresh.actor.session !== c.actor.session
+    )
+      conflict();
+    const after = checkRequest(fresh, pid, input);
+    if (after.scope !== before.scope) conflict();
+    return { prompt, scope: after.scope, fresh };
+  }
   async function generate(
     req: Request,
     c: Context,
@@ -622,9 +684,15 @@ export function agentService(
     input: Generate,
   ) {
     checkIdle();
-    // Reserve once before I/O. The automatic warm-up is part of this attempt.
+    const checked =
+      input.op === "generate" && input.notes
+        ? await preflight(req, c, pid, input)
+        : undefined;
+    // Preflight can yield to another request. Reacquire the slot before reserving.
+    checkIdle();
+    // Reserve once before model I/O. The automatic warm-up is part of this attempt.
     const { ai, ready, reservation } = db.transaction(() => {
-      const request = checkRequest(c, pid, input);
+      const request = checkRequest(checked?.fresh ?? c, pid, input);
       if (input.op === "openai") {
         const reservation = cloud.reserve(c, request.scope, input.ticket);
         service.audit(c, "Model attempt", cloud.model, "", "Confirmed", pid);
@@ -636,6 +704,15 @@ export function agentService(
           "Daily model limit reached. It resets at 00:00 UTC.",
           429,
         );
+      if (checked && input.ticket) {
+        if (request.scope !== checked.scope) conflict();
+        recall.confirm(
+          c.actor.session,
+          request.scope,
+          checked.prompt,
+          input.ticket,
+        );
+      }
       db.prepare(
         "UPDATE agent_ai SET used=?,day=date('now') WHERE projectId=?",
       ).run(ai.used + 1, pid);
@@ -666,9 +743,23 @@ export function agentService(
         draft = await cloud.generate(payload(ready), reservation);
       } else {
         const model = await service.provider.prepare(ai.model);
+        if (checked) {
+          const latest = await service.provider.inspectContext(
+            ai.model,
+            payload(ready),
+          );
+          if (
+            latest.digest !== checked.prompt.digest ||
+            latest.content !== checked.prompt.content
+          )
+            conflict();
+        }
         // Loading can take minutes. Verify access and task freshness before disclosing any text.
         const currentRequest = checkFresh(await service.refresh(req, c.id));
-        draft = await model.generate(payload(currentRequest.ready));
+        draft = await model.generate(
+          payload(currentRequest.ready),
+          checked?.prompt,
+        );
       }
       const fresh = await service.refresh(req, c.id);
       return db.transaction(() => {
@@ -730,6 +821,11 @@ export function agentService(
     const input = edit.parse(req.body);
     if (input.op === "warmup") {
       res.json(await warmup(c, pid, input.settingsRevision));
+      return;
+    }
+    if (input.op === "localPreview") {
+      const { scope, prompt } = await preflight(req, c, pid, input);
+      res.json(recall.preview(c.actor.session, scope, prompt));
       return;
     }
     if (input.op === "preview") {
@@ -966,6 +1062,7 @@ export function agentService(
         .map(({ id, name }) => ({ id, name }))
         .sort((a, b) => a.name.localeCompare(b.name)),
   });
+  const recall = recallService(db);
   const tick = () => {
     try {
       dispatch();

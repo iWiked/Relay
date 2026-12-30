@@ -259,8 +259,8 @@ export function AgentMemory({
               <>
                 <p>
                   Anyone with agent access in this project can read these notes.
-                  Agent scope labels a note for one agent. Notes are not sent to
-                  models or used in runs yet.
+                  Use Context to select project notes or notes assigned to the
+                  current agent for one manual run.
                 </p>
                 {data.notes.length >= noteLimit && (
                   <p>Memory is full. Forget a note to make room.</p>

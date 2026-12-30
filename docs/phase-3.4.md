@@ -1,6 +1,6 @@
 # Phase 3.4 · Agent memory and collaboration
 
-**Design draft.** [Phase 3.3](phase-3.md) is the shipped behavior. All controls, limits and examples on this page describe the proposed next release.
+[Saved memory and manual context selection](phase-3.md#phase-341--saved-memory) are implemented through Phase 3.4.2. Review, delegation and the remaining collaboration controls are proposed.
 
 ## Problem statement
 

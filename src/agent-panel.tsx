@@ -24,6 +24,8 @@ import {
   type Run,
 } from "./agents";
 import { CloudReview, dollars, ModelSettings } from "./ai-settings";
+import type { NoteSource } from "./memory";
+import { ContextPicker, RunContext, useRunSources } from "./agent-context";
 import { AgentMemory } from "./agent-memory";
 import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
@@ -54,7 +56,9 @@ function Review({
   canApprove,
   trace,
   remember,
+  sources,
 }: {
+  sources: NoteSource[];
   run: Run;
   open: Props["open"];
   tasks: Task[];
@@ -109,6 +113,7 @@ function Review({
               : " · " + dollars(run.usage.costMicros, 6) + " estimated")
           : "Local rules"}
       </small>
+      <RunContext sources={sources} model={run.usage?.provider === "Ollama"} />
       {run.summary.map((line, i) => (
         <p key={i}>{line}</p>
       ))}
@@ -183,7 +188,9 @@ function Review({
           <div className="agentRow">
             <button
               className="primary"
-              disabled={busy || !task || run.stale}
+              disabled={
+                busy || !task || run.stale || sources.some((s) => !s.available)
+              }
               onClick={() => decide(true)}
             >
               <ShieldCheck /> Approve {run.steps.length}{" "}
@@ -261,6 +268,16 @@ export function Agents({
     revision: number;
   }>();
   const [memory, openMemory] = useState<{ source?: Run }>();
+  const [contextOpen, pickContext] = useState(false);
+  const runs = panel?.runs ?? [];
+  const run = runs.find((r) => r.id === runId) ?? runs[0];
+  const displayedRun = runs.find((r) => r.id === graphId);
+  const inspecting = graphId === undefined ? run : displayedRun;
+  const sources = useRunSources(
+    { path, space },
+    memory || (!manage && !canRun) ? undefined : inspecting,
+    graphId !== undefined,
+  );
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -320,9 +337,6 @@ export function Agents({
       ),
   );
   const task = options.find((t) => t.id === selected);
-  const runs = panel.runs;
-  const run = runs.find((r) => r.id === runId) ?? runs[0];
-  const displayedRun = runs.find((r) => r.id === graphId);
   const pending = runs.filter((r) => r.state === "Pending").length;
   // A workspace refresh can render before the effect starts the library request.
   // Keep writes locked until this exact snapshot has matching agent data.
@@ -452,6 +466,7 @@ export function Agents({
           panel={panel}
           agentId={agent.id}
           run={displayedRun}
+          sources={sources}
           tasks={tasks}
           open={open}
           showRun={graph}
@@ -605,6 +620,17 @@ export function Agents({
                       ))}
                     </select>
                     <button
+                      className="outline"
+                      disabled={locked || !task || !cap}
+                      onClick={() => {
+                        clear();
+                        pickContext(true);
+                      }}
+                    >
+                      <BookOpen />
+                      Context
+                    </button>
+                    <button
                       className="primary"
                       disabled={locked || !task || !cap}
                       onClick={() =>
@@ -723,6 +749,7 @@ export function Agents({
             {run ? (
               <Review
                 key={run.id}
+                sources={sources}
                 remember={
                   manage ? () => openMemory({ source: run }) : undefined
                 }
@@ -749,12 +776,30 @@ export function Agents({
           </div>
         </div>
       )}
+      {contextOpen && task && canRun && (
+        <ContextPicker
+          {...{ path, space, ai, agent, task }}
+          close={() => {
+            pickContext(false);
+            refresh((n) => n + 1);
+          }}
+          complete={(id) => {
+            select(id);
+            pickContext(false);
+            refresh((n) => n + 1);
+            history.current?.scrollIntoView({ block: "start" });
+          }}
+        />
+      )}
       {memory && (
         <AgentMemory
           {...{ path, space, manage }}
           owner={org.me.role === "Owner"}
           source={memory.source}
-          close={() => openMemory(undefined)}
+          close={() => {
+            openMemory(undefined);
+            refresh((n) => n + 1);
+          }}
         />
       )}
       {cloudRequest && (

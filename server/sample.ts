@@ -1,4 +1,4 @@
-import type { ModelProvider } from "./ai";
+import { contextPrompt, type ModelProvider } from "./ai";
 import type { workspace } from "./api";
 import type { Stage, Task } from "../src/model";
 
@@ -174,6 +174,18 @@ export function seed(store: Awaited<ReturnType<typeof workspace>>) {
 // The disposable browser fixture must never probe or run host models.
 export const fixtureModel: ModelProvider = {
   models: async () => ["fixture:local"],
+  inspectContext: async (name, input) =>
+    contextPrompt(
+      name,
+      "fixture",
+      {
+        "general.architecture": "qwen35",
+        "qwen35.context_length": 8192,
+        "tokenizer.ggml.model": "gpt2",
+        "tokenizer.ggml.pre": "qwen35",
+      },
+      input,
+    ),
   async prepare(model) {
     return {
       async generate(input) {
