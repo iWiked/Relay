@@ -648,3 +648,28 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.briefPrompt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 32dvh;
+  overflow: auto;
+  padding: 14px;
+  margin: 0;
+  background: var(--soft);
+  border-radius: 10px;
+  font-size: 12px;
+}
+.workerBrief h3 {
+  font-size: 13px;
+  margin: 16px 0 5px;
+}
+.workerBrief p {
+  white-space: pre-wrap;
+  color: #31394c;
+  margin: 0 0 10px;
+}
+.workerBody .contextNotes {
+  max-height: 210px;
+  overflow: auto;
+}

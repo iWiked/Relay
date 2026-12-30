@@ -1792,7 +1792,7 @@ async function workerPage(page: import("@playwright/test").Page, name: string) {
   await btn("Propose plan").click();
   await btn("Approve 3 subtasks").click();
   await expect(page.getByText(/3 subtasks added/)).toBeVisible();
-  const open = page.getByRole("button", { name: /^Open [A-Z]+-\d+$/ });
+  const open = page.getByRole("button", { name: /^Open [A-Z]+\d*-\d+$/ });
   const dialog = page.getByRole("dialog", {
     name: "Checklist worker",
     exact: true,
@@ -1878,4 +1878,177 @@ test("Worker checklist · mobile trace, rejection and persistent reason", async 
   await dialog.getByText(/Planner · Rejected/).click();
   await expect(dialog).toContainText("Add a test for a blank row.");
   await expect(btn("Reject checklist")).toHaveCount(0);
+});
+
+async function briefPage(page: import("@playwright/test").Page, name: string) {
+  const { btn, open } = await workerPage(page, name);
+  await btn("Checklist workers").click();
+  await btn("Enable Ollama briefs").click();
+  await expect(page.getByText("Ollama brief · Not granted")).toBeVisible();
+  await btn("Edit agent").click();
+  await page.getByLabel("Grant Ollama brief").check();
+  await btn("Save new version").click();
+  await expect(page.getByText("Ollama brief · Select a model")).toBeVisible();
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  await expect(page.getByText("Ollama brief · Enabled")).toBeVisible();
+  await open.first().click();
+  await btn("Assign worker").click();
+  const dialog = page.getByRole("dialog", {
+    name: "Worker assignment",
+    exact: true,
+  });
+  await expect(dialog).toBeVisible();
+  return { btn, dialog };
+}
+
+test("Worker brief · mobile request previews only selected references and shows usage before a decision", async ({
+  page,
+}) => {
+  const { btn, dialog } = await briefPage(page, "Brief delivery");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("Which fields require quotes?");
+  await expect(dialog.getByLabel("Include task description")).not.toBeChecked();
+  await dialog.getByText(/Optional context/).click();
+  await dialog.getByRole("checkbox", { name: /Check empty files/ }).check();
+  await expect(dialog.getByText(/Hidden supervisor detail/)).toHaveCount(0);
+  await btn("Preview brief").press("Enter");
+  const prompt = dialog.getByLabel("Outgoing brief prompt");
+  await expect(prompt).toContainText("Check empty files");
+  await expect(prompt).toContainText("Which fields require quotes?");
+  await expect(prompt).not.toContainText("Quote CSV fields");
+  await expect(prompt).not.toContainText("Complete this work");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Send brief to Ollama").press("Enter");
+  await expect(dialog.getByRole("heading", { name: "Findings" })).toBeVisible();
+  await expect(dialog).toContainText("Quote fields containing commas.");
+  await expect(dialog).toContainText("120 input tokens · 30 output tokens");
+  await expect(dialog).toContainText("Open questions");
+  await expect(dialog).toContainText("Next steps");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Accept brief").press("Enter");
+  await expect(dialog.getByText(/Planner · Brief · Accepted/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("combobox", { name: "Status", exact: true }),
+  ).toHaveValue("Backlog");
+});
+
+test("Worker brief · checklist context is explicit and switching deliverables clears it", async ({
+  page,
+}) => {
+  const { btn, dialog } = await briefPage(page, "Context for workers");
+  await dialog.getByText(/Optional context/).click();
+  await dialog.getByRole("checkbox", { name: /Quote CSV fields/ }).check();
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await expect(dialog.getByText(/Optional context · 0 selected/)).toBeVisible();
+  await dialog.getByLabel("Deliverable").selectOption("checklist");
+  const note = dialog.getByRole("checkbox", { name: /Check empty files/ });
+  await note.check();
+  await btn("Preview checklist").click();
+  await expect(dialog).toContainText("Check empty files");
+  await expect(dialog).not.toContainText("Quote CSV fields");
+  await btn("Confirm assignment").click();
+  await expect(dialog).toContainText("Selected notes");
+  await btn("Reject checklist").click();
+  await expect(dialog.getByText(/Planner · Rejected/)).toBeVisible();
+  await expect(
+    dialog.getByRole("region", { name: "Brief attempts" }),
+  ).toHaveCount(0);
+});
+
+test("Worker brief · disabling briefs while assigning restores the offline checklist", async ({
+  page,
+}) => {
+  const { btn, dialog } = await briefPage(page, "Worker policy changes");
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("Private question");
+  await dialog.getByText(/Optional context/).click();
+  await dialog.getByRole("checkbox", { name: /Check empty files/ }).check();
+  await page.route(/\/agents\/work\?taskId=/, async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, briefs: false } });
+  });
+  await btn("Refresh worker activity").click();
+  const offline = page.getByRole("dialog", {
+    name: "Checklist worker",
+    exact: true,
+  });
+  await expect(offline.getByLabel("Additional criterion")).toHaveValue("");
+  await expect(
+    offline.getByText(/Optional context · 0 selected/),
+  ).toBeVisible();
+  await btn("Preview checklist").click();
+  await expect(offline).not.toContainText("Private question");
+  await expect(btn("Confirm assignment")).toBeVisible();
+});
+
+test("Worker brief · slow activity reads show cancellation from another tab before Ollama finishes", async ({
+  page,
+}) => {
+  const { btn, dialog } = await briefPage(page, "Slow worker");
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("What is a CSV?");
+  await btn("Preview brief").click();
+  await expect(btn("Send brief to Ollama")).toBeVisible();
+  let release!: () => void;
+  const drain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let requestId = "",
+    reads = 0;
+  await page.route(/\/agents\/work$/, async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.op !== "confirmBrief") return route.continue();
+    requestId = body.requestId;
+    await drain;
+    await route.fulfill({ json: { id: 1, status: "Cancelled" } });
+  });
+  await page.route(/\/agents\/work\?taskId=/, async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const running = ++reads === 1;
+    // The first read outlasts the usual one-second polling interval.
+    if (running) await new Promise((resolve) => setTimeout(resolve, 1250));
+    const attempt = {
+      id: 1,
+      requestId,
+      agent: "Planner",
+      model: "fixture:local",
+      created: Date.now(),
+      attempt: 1,
+      status: running ? "Running" : "Cancelled",
+      canCancel: running,
+      notes: [],
+    };
+    await route.fulfill({ response, json: { ...data, attempts: [attempt] } });
+  });
+  const closed = page.waitForResponse(
+    (r) =>
+      r.url().endsWith("/agents/work") &&
+      r.request().postDataJSON()?.op === "confirmBrief",
+  );
+  try {
+    await btn("Send brief to Ollama").click();
+    await expect(btn("Cancel brief")).toBeVisible();
+    await expect(dialog.getByText(/Brief cancelled\./)).toBeVisible();
+    await expect(dialog.getByLabel("Deliverable")).toBeVisible();
+    await btn("Preview brief").click();
+    await expect(btn("Send brief to Ollama")).toBeVisible();
+  } finally {
+    release();
+  }
+  await closed;
+  await expect(btn("Send brief to Ollama")).toBeVisible();
 });

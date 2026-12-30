@@ -250,6 +250,11 @@ export function agentService(
   ) {
     const old = lib.agents.find((a) => a.id === input.id);
     if ((input.id && !old) || input.version !== (old?.version ?? 0)) conflict();
+    if (input.body.brief && !old?.brief && !workerPolicy(pid).briefs)
+      throw new Invalid(
+        "An owner must enable Ollama briefs before granting access.",
+        409,
+      );
     if (input.body.checklist && !old?.checklist && !workerPolicy(pid).enabled)
       throw new Invalid(
         "Enable checklist workers in this project before granting access.",
@@ -1218,6 +1223,14 @@ export function agentService(
     tasks: service.tasks,
     audit: service.audit,
     tickets: recall,
+    provider: service.provider,
+    refresh: service.refresh,
+    settings,
+    reserve: reserveLocal,
+    checkIdle,
+    busy: (running) => {
+      generating = running;
+    },
   });
   reviewRoutes(app, db, path, {
     authorize: access,

@@ -16,29 +16,34 @@ export const selection = z
   );
 
 export function recallService(db: Database.Database) {
-  const lookup = db
-    .prepare(
-      `
- SELECT n.text FROM agent_notes n
+  const lookup = db.prepare(
+    `
+ SELECT n.text, t.revision AS sourceRevision FROM agent_notes n
  JOIN agent_memory m ON m.projectId=n.projectId
  LEFT JOIN agent_runs r ON r.id=n.sourceId AND r.projectId=n.projectId
  LEFT JOIN tasks t ON t.id=r.taskId AND t.projectId=n.projectId
  WHERE n.projectId=? AND n.id=? AND n.expires=? AND n.expires>?
  AND m.days>0 AND (n.agentId IS NULL OR n.agentId=?)
  AND (n.sourceId IS NULL OR t.state='Active')`,
-    )
-    .pluck();
+  );
 
-  function resolve(pid: number, agentId: string, refs: NoteRef[]) {
+  function resolveWithSources(pid: number, agentId: string, refs: NoteRef[]) {
     const now = Date.now();
     const texts: string[] = [];
+    const revisions: (number | null)[] = [];
     for (const ref of refs) {
-      const text = lookup.get(pid, ref.id, ref.revision, now, agentId);
-      if (typeof text !== "string") return;
-      texts.push(text);
+      const note = lookup.get(pid, ref.id, ref.revision, now, agentId) as
+        { text: string; sourceRevision: number | null } | undefined;
+      if (!note) return;
+      texts.push(note.text);
+      revisions.push(note.sourceRevision);
     }
-    return texts;
+    return { texts, revisions };
   }
+  function resolve(pid: number, agentId: string, refs: NoteRef[]) {
+    return resolveWithSources(pid, agentId, refs)?.texts;
+  }
+
   // Keep one short-lived confirmation per session and no preview text.
   const tickets = new Map<
     string,
@@ -79,6 +84,7 @@ export function recallService(db: Database.Database) {
         409,
       );
     tickets.delete(session);
+    return saved.expires;
   }
-  return { resolve, preview, confirm };
+  return { resolve, resolveWithSources, preview, confirm };
 }

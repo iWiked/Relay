@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { BriefResult, WorkerNotes, AttemptHistory } from "./agent-brief";
+import type { NoteRef } from "./memory";
+import type { BriefInput, BriefPreview, BriefAttempt } from "./work";
 import { ClipboardList, RefreshCw } from "lucide-react";
 import { Modal } from "./ui";
 import { message, request } from "./session";
 import type {
   Checklist,
-  ChecklistInput,
   ChecklistPreview,
   WorkerActivity,
   WorkerPolicy,
@@ -19,7 +21,7 @@ export function WorkerSettings({
   error,
 }: {
   policy: WorkerPolicy;
-  save: () => void;
+  save: (enabled: boolean, briefs: boolean) => void;
   busy: boolean;
   close: () => void;
   error: string;
@@ -33,20 +35,41 @@ export function WorkerSettings({
     >
       <div className="stack agentForm">
         <p>
-          Workers build an offline checklist for a subtask from an approved
-          plan. They never move tasks or call a model.
+          Checklists use offline rules. Enable Ollama briefs separately to let a
+          person send previewed context to a local model. Neither option moves
+          tasks.
         </p>
         <p>
           {policy.enabled
             ? "Turning this off makes pending results historical. Agent grants stay saved and will apply again if you re-enable workers."
             : "After enabling workers, use Edit agent to grant Checklist to a level 2 agent."}
         </p>
+        {policy.enabled && (
+          <>
+            <p>
+              Briefs also require an installed model in AI settings and a
+              separate agent grant. Changing worker policy makes pending results
+              historical.
+            </p>
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() => save(true, !policy.briefs)}
+            >
+              {policy.briefs ? "Disable Ollama briefs" : "Enable Ollama briefs"}
+            </button>
+          </>
+        )}
         {error && <div role="alert">{error}</div>}
         <div className="agentRow">
           <button className="outline" disabled={busy} onClick={close}>
             Cancel
           </button>
-          <button className="primary" disabled={busy} onClick={save}>
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() => save(!policy.enabled, false)}
+          >
             {policy.enabled ? "Disable workers" : "Enable workers"}
           </button>
         </div>
@@ -81,7 +104,12 @@ function RecordDetails({ item }: { item: WorkerRecord }) {
   const decision = item.decision;
   return (
     <>
-      <Checks item={item} />
+      {item.brief ? <BriefResult item={item} /> : <Checks item={item} />}
+      {item.notes?.length && (
+        <small>
+          Selected notes · {item.notes.map((n) => "#" + n.id).join(", ")}
+        </small>
+      )}
       <details>
         <summary>Input revisions</summary>
         <p>
@@ -198,51 +226,124 @@ export function WorkerDialog({
   const [busy, wait] = useState(false);
   const [error, report] = useState("");
   const [selected, select] = useState("");
+  const [brief, mode] = useState(false);
+  const [picked, pick] = useState<NoteRef[]>([]);
+  const [retry, setRetry] = useState<BriefAttempt>();
+  const [sending, send] = useState(false);
+  const submission = useRef<string | null>(null);
   const [criterion, edit] = useState("");
   const [include, toggle] = useState(true);
   const [preview, show] = useState<{
-    input: ChecklistInput;
-    value: ChecklistPreview;
+    input: BriefInput;
+    value: ChecklistPreview | BriefPreview;
   }>();
   const [reason, explain] = useState("");
   const [status, announce] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
   const pending = data?.history.find((h) => !h.stale && !h.decision);
+  const running = data?.attempts.find((a) => a.status === "Running");
+  const workers =
+    data?.workers.map((a) => ({
+      ...a,
+      reason: brief ? a.briefReason : a.reason,
+    })) ?? [];
   const worker =
-    data?.workers.find((a) => a.id === selected && !a.reason) ??
-    data?.workers.find((a) => !a.reason);
+    workers.find((a) => a.id === selected && !a.reason) ??
+    workers.find((a) => !a.reason);
+  const label = pending?.brief ? "brief" : "checklist";
   const prior = data?.history.filter((h) => h !== pending) ?? [];
   useEffect(() => {
     let active = true;
     request<WorkerActivity>(path + "?taskId=" + taskId, undefined, space)
       .then((d) => {
-        if (active) setData(d);
+        if (!active) return;
+        const cancelled =
+          submission.current &&
+          d.attempts.find(
+            (a) =>
+              a.requestId === submission.current && a.status === "Cancelled",
+          );
+        if (cancelled) {
+          submission.current = null;
+          send(false);
+          pick([]);
+          setRetry(undefined);
+          announce(
+            "Brief cancelled. The attempt counts and Ollama may still be busy.",
+          );
+        }
+        setData(d);
       })
       .catch((e) => {
-        if (active) report(message(e));
+        if (active) {
+          setData(undefined);
+          report(message(e));
+        }
       });
     return () => {
       active = false;
     };
   }, [path, taskId, space, refresh]);
   useEffect(() => {
+    // Each completed read supplies fresh data and starts the next timer.
+    // Starting a read must not invalidate a slower pending response.
+    if (!data || (!running && !sending) || error) return;
+    const timer = setTimeout(() => reload((n) => n + 1), 1000);
+    return () => clearTimeout(timer);
+  }, [running, sending, data, error]);
+  useEffect(() => {
     title.current?.focus();
-  }, [preview, data, error]);
+  }, [preview, !!data, pending?.id, running?.id, error, retry]);
+  function changeMode(value: boolean, attempt?: BriefAttempt) {
+    mode(value);
+    setRetry(attempt);
+    select(attempt?.agentId ?? "");
+    pick([]);
+    edit("");
+    report("");
+    announce("");
+    toggle(!value);
+  }
+  useEffect(() => {
+    if (brief && data?.briefs === false) changeMode(false);
+  }, [brief, data?.briefs]);
   function reset() {
     report("");
     show(undefined);
     setData(undefined);
     explain("");
+    pick([]);
+    setRetry(undefined);
     reload((n) => n + 1);
+  }
+  async function cancel(id: number) {
+    wait(true);
+    try {
+      await request(path, { op: "cancel", id, taskId }, space);
+      submission.current = null;
+      send(false);
+      reset();
+      announce(
+        "Brief cancelled. The attempt counts and Ollama may still be busy.",
+      );
+    } catch (e) {
+      report(message(e));
+    } finally {
+      wait(false);
+    }
   }
   async function submit(action: "preview" | "confirm" | "accept" | "reject") {
     if (!data || busy) return;
+    const sendingBrief =
+      action === "confirm" && preview && "content" in preview.value;
     wait(true);
     report("");
     announce("");
     try {
       if (action === "preview" && worker) {
-        const input: ChecklistInput = {
+        const input: BriefInput = {
+          notes: picked.length ? picked : undefined,
+          retryOf: retry?.id,
           taskId,
           revision: data.revision,
           agentId: worker.id,
@@ -251,21 +352,50 @@ export function WorkerDialog({
           criterion,
           requestId: crypto.randomUUID(),
         };
-        const value = await request<ChecklistPreview>(
+        const value = await request<ChecklistPreview | BriefPreview>(
           path,
-          { op: "preview", ...input },
+          { op: brief ? "previewBrief" : "preview", ...input },
           space,
         );
         show({ input, value });
       } else if (action === "confirm" && preview) {
-        await request(
-          path,
-          { ...preview.input, op: "confirm", ticket: preview.value.ticket },
-          space,
-        );
-        edit("");
-        announce("Checklist ready for a decision.");
-        reset();
+        const local = "content" in preview.value;
+        if (local) {
+          submission.current = preview.input.requestId;
+          send(true);
+          wait(false);
+          show(undefined);
+        }
+        try {
+          const response = await request<{ status?: string }>(
+            path,
+            {
+              ...preview.input,
+              op: local ? "confirmBrief" : "confirm",
+              ticket: preview.value.ticket,
+            },
+            space,
+          );
+          if (local && submission.current !== preview.input.requestId) return;
+          edit("");
+          announce(
+            local
+              ? response.status === "Completed"
+                ? "Brief ready for a decision."
+                : "Brief · " + response.status
+              : "Checklist ready for a decision.",
+          );
+          reset();
+        } catch (e) {
+          if (local && submission.current !== preview.input.requestId) return;
+          if (local) reset();
+          throw e;
+        } finally {
+          if (local && submission.current === preview.input.requestId) {
+            submission.current = null;
+            send(false);
+          }
+        }
       } else if (pending && (action === "accept" || action === "reject")) {
         const accepted = action === "accept";
         await request(
@@ -282,25 +412,31 @@ export function WorkerDialog({
         );
         announce(
           accepted
-            ? "Checklist accepted. The task is unchanged."
-            : "Checklist rejected. The task is unchanged.",
+            ? (pending.brief ? "Brief" : "Checklist") +
+                " accepted. The task is unchanged."
+            : (pending.brief ? "Brief" : "Checklist") +
+                " rejected. The task is unchanged.",
         );
         reset();
       } else throw new Error("Refresh worker activity and try again.");
     } catch (e) {
       report(message(e));
     } finally {
-      wait(false);
+      if (!sendingBrief) wait(false);
     }
   }
   const heading = preview
-    ? "Preview checklist"
+    ? "content" in preview.value
+      ? "Preview brief"
+      : "Preview checklist"
     : pending
-      ? "Review checklist"
-      : "Worker activity";
+      ? "Review " + label
+      : running || sending
+        ? "Generating brief"
+        : "Worker activity";
   return (
     <Modal
-      title="Checklist worker"
+      title={data?.briefs ? "Worker assignment" : "Checklist worker"}
       close={() => {
         if (!busy) close();
       }}
@@ -355,29 +491,78 @@ export function WorkerDialog({
                 </small>
               )}
             </div>
-            {preview ? (
-              <>
-                <Checks item={preview.value.result} />
-                <details>
-                  <summary>Inputs and worker settings</summary>
-                  <p>Goal · {preview.value.goal || "None"}</p>
-                  <p>Priority · {preview.value.priority}</p>
-                  <p>
-                    Description ·{" "}
-                    {preview.input.includeDescription
-                      ? preview.value.description || "Empty"
-                      : "Excluded"}
-                  </p>
-                  <p>Skills · {preview.value.skills.join(", ")}</p>
-                  <p>
-                    Agent instructions · {preview.value.instructions || "None"}
-                  </p>
-                </details>
-                <p>
-                  Project members with agent access can read this result.
-                  Confirm within two minutes. Local rules use the task, your
-                  criterion and Verify skills. No model or tools run.
+            {running || sending ? (
+              <div>
+                <p role="status">
+                  {running
+                    ? running.model + " · Attempt " + running.attempt + " of 3"
+                    : "Submitting brief…"}
                 </p>
+                <p>
+                  You can close this window and return to Worker activity.
+                  Cancellation discards the result and still counts as one
+                  attempt.
+                </p>
+                {running?.canCancel && (
+                  <button
+                    className="outline"
+                    disabled={busy}
+                    onClick={() => cancel(running.id)}
+                  >
+                    Cancel brief
+                  </button>
+                )}
+              </div>
+            ) : preview ? (
+              <>
+                {"content" in preview.value ? (
+                  <>
+                    <strong>{preview.value.route.join(" → ")}</strong>
+                    <small>
+                      {preview.value.model} · Attempt {preview.value.attempt} of
+                      3 · {preview.value.remaining} model attempts available
+                      today
+                    </small>
+                    <pre
+                      className="briefPrompt"
+                      tabIndex={0}
+                      aria-label="Outgoing brief prompt"
+                    >
+                      {preview.value.content}
+                    </pre>
+                    <p>
+                      Confirm within two minutes to send this exact prompt to
+                      local Ollama. This uses one project attempt even if it
+                      fails. People with agent access can read the result.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <Checks item={preview.value.result} />
+                    <details>
+                      <summary>Inputs and worker settings</summary>
+                      <p>Goal · {preview.value.goal || "None"}</p>
+                      <p>Priority · {preview.value.priority}</p>
+                      <p>
+                        Description ·{" "}
+                        {preview.input.includeDescription
+                          ? preview.value.description || "Empty"
+                          : "Excluded"}
+                      </p>
+                      <p>Skills · {preview.value.skills.join(", ")}</p>
+                      <p>
+                        Agent instructions ·{" "}
+                        {preview.value.instructions || "None"}
+                      </p>
+                    </details>
+                    <p>
+                      Project members with agent access can read this result.
+                      Confirm within two minutes. Local rules use the task, your
+                      criterion, selected notes and Verify skills. No model or
+                      tools run.
+                    </p>
+                  </>
+                )}
                 <div className="agentRow">
                   <button
                     className="outline"
@@ -391,7 +576,9 @@ export function WorkerDialog({
                     disabled={busy}
                     onClick={() => submit("confirm")}
                   >
-                    Confirm assignment
+                    {"content" in preview.value
+                      ? "Send brief to Ollama"
+                      : "Confirm assignment"}
                   </button>
                 </div>
               </>
@@ -401,8 +588,8 @@ export function WorkerDialog({
                 {data.canAssign && (
                   <>
                     <p>
-                      Your decision records the result. It leaves the checks
-                      unverified and the task unchanged.
+                      Your decision records the result and leaves the task
+                      unchanged.
                     </p>
                     <label>
                       Rejection reason (optional)
@@ -418,14 +605,14 @@ export function WorkerDialog({
                         disabled={busy || !!reason.trim()}
                         onClick={() => submit("accept")}
                       >
-                        Accept checklist
+                        Accept {label}
                       </button>
                       <button
                         className="outline"
                         disabled={busy}
                         onClick={() => submit("reject")}
                       >
-                        Reject checklist
+                        Reject {label}
                       </button>
                     </div>
                   </>
@@ -436,16 +623,45 @@ export function WorkerDialog({
             ) : (
               data.canAssign && (
                 <>
+                  {data.briefs && (
+                    <label>
+                      Deliverable
+                      <select
+                        value={brief ? "brief" : "checklist"}
+                        disabled={busy}
+                        onChange={(e) => changeMode(e.target.value === "brief")}
+                      >
+                        <option value="checklist">
+                          Checklist · Local rules
+                        </option>
+                        <option value="brief">Research brief · Ollama</option>
+                      </select>
+                    </label>
+                  )}
+                  {retry && (
+                    <div>
+                      <p>
+                        Retry #{retry.id} · Select notes and confirm a new
+                        prompt. Attempt {retry.attempt + 1} of 3.
+                      </p>
+                      <button className="text" onClick={() => changeMode(true)}>
+                        Start a separate assignment
+                      </button>
+                    </div>
+                  )}
                   {worker ? (
                     <>
                       <label>
-                        Checklist worker
+                        {brief ? "Brief worker" : "Checklist worker"}
                         <select
                           value={worker.id}
-                          onChange={(e) => select(e.target.value)}
-                          disabled={busy}
+                          onChange={(e) => {
+                            select(e.target.value);
+                            pick([]);
+                          }}
+                          disabled={busy || !!retry}
                         >
-                          {data.workers.map((a) => (
+                          {workers.map((a) => (
                             <option
                               value={a.id}
                               key={a.id}
@@ -458,13 +674,19 @@ export function WorkerDialog({
                         </select>
                       </label>
                       <label>
-                        Additional criterion (optional)
+                        {brief
+                          ? "Brief request"
+                          : "Additional criterion (optional)"}
                         <input
                           value={criterion}
                           disabled={busy}
                           maxLength={400}
                           onChange={(e) => edit(e.target.value)}
-                          placeholder="For example, check empty exports"
+                          placeholder={
+                            brief
+                              ? "Which CSV fields need quoting?"
+                              : "For example, check empty exports"
+                          }
                         />
                       </label>
                       <div>
@@ -478,25 +700,37 @@ export function WorkerDialog({
                           Include task description
                         </label>
                         <p>
-                          Unchecked items become checks. The description may
-                          include text from the original plan.
+                          {!brief && "Unchecked items become checks. "}The
+                          description may include text from the original plan.
                         </p>
                       </div>
+                      <WorkerNotes
+                        key={worker.id}
+                        path={"projects/" + projectId + "/agents"}
+                        space={space}
+                        agentId={worker.id}
+                        revision={worker.version}
+                        picked={picked}
+                        select={pick}
+                        busy={busy}
+                      />
                       <button
                         className="primary"
                         disabled={busy}
                         onClick={() => submit("preview")}
                       >
-                        <ClipboardList /> Preview checklist
+                        <ClipboardList />{" "}
+                        {brief ? "Preview brief" : "Preview checklist"}
                       </button>
                     </>
                   ) : (
                     <>
                       <p>
-                        Grant Checklist to an eligible level 2 agent in Agents →
-                        Edit agent. Check the task team and supervisor limits.
+                        Grant {brief ? "Ollama brief" : "Checklist"} to an
+                        eligible level 2 agent in Agents → Edit agent. Check the
+                        task team and supervisor limits.
                       </p>
-                      {data.workers.map((a) => (
+                      {workers.map((a) => (
                         <small key={a.id}>
                           {a.name} · {a.reason}
                         </small>
@@ -509,13 +743,33 @@ export function WorkerDialog({
             {!data.canAssign && (
               <p>Assignment and decisions require Run agents and Edit tasks.</p>
             )}
+            {!preview && (
+              <AttemptHistory
+                attempts={data.attempts}
+                retry={
+                  !pending &&
+                  !sending &&
+                  !busy &&
+                  !running &&
+                  !data.blocker &&
+                  data.briefs
+                    ? (attempt) => changeMode(true, attempt)
+                    : undefined
+                }
+              />
+            )}
             {!preview && prior.length > 0 && (
-              <section className="workerHistory" aria-label="Checklist history">
+              <section
+                className="workerHistory"
+                aria-label={
+                  data.briefs ? "Worker history" : "Checklist history"
+                }
+              >
                 <h3>History</h3>
                 {prior.map((item) => (
                   <details key={item.id}>
                     <summary>
-                      #{item.id} · {item.agent} ·{" "}
+                      #{item.id} · {item.agent} · {item.brief ? "Brief · " : ""}
                       {item.decision
                         ? item.decision.accepted
                           ? "Accepted"

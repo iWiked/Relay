@@ -1,4 +1,4 @@
-# Phase 4.1.1 · Offline checklist workers
+# Phase 4.1 · Checklist and brief workers
 
 [Worker design and delivery order](phase-4.1.md) · [Acceptance criteria](phase-4.1/01-checklist.md)
 
@@ -32,4 +32,23 @@ Use the existing project session and workspace header. The agent library include
 
 POST to the same path without a query. Use `op: policy` with the expected policy revision and enabled flag, or `op: preview` with the fields in [ChecklistInput](../src/work.ts). Repeat the preview fields with `op: confirm` and the ticket. Exact duplicate confirmations return the original ID after access checks. For `op: decide`, send taskId, result ID as id, result revision, accepted and an optional rejection reason. Result creation and decisions each commit with their audit event.
 
-The offline operation completes synchronously. It has no external work to cancel. Model briefs, saved-note selection for workers, handoffs, code drafts and VM tests remain planned.
+The offline operation completes synchronously. It has no external work to cancel. Handoffs, code drafts and VM tests remain planned.
+
+## Local research briefs
+
+1. As workspace owner, set up [local Ollama](phase-3.md#phase-33--local-models) with a compatible Qwen model. In **Agents → Checklist workers**, enable workers, then reopen the settings and choose **Enable Ollama briefs**. Both options are off by default. A change to worker policy makes previously pending results historical.
+2. A manager can now edit an eligible agent or create a Researcher and select **Grant Ollama brief**. Publish the version. Checklists have their own grant. Duplicates start with both grants cleared.
+3. Open an unfinished subtask from an approved plan. Choose **Assign worker → Deliverable → Research brief · Ollama**. Pick the worker and ask a question such as “Which CSV fields need quotes, and what examples should we test?” The task description starts excluded because it may contain inherited text.
+4. For either deliverable, **Optional context** lets you select up to four project or worker notes. Switching workers or deliverables clears that selection. If a selected note came from a run, changing its source task makes the result historical. Checklist notes become unverified checks. A brief includes their text in the prompt. Saved output may repeat it even after the note expires.
+5. Inspect **Preview brief**. The exact prompt includes the task title and priority, project goal, selected worker instructions and skills, your request and any explicitly included context. No parent description, other results, credentials, web search or tools are added. Only model metadata is checked before confirmation. Select **Send brief to Ollama**. Confirmation and model warm-up must both finish within two minutes of preview. If the ticket expires during warm-up, preview again.
+6. Read **Findings**, **Open questions** and **Next steps**. Token counts appear when the model reports them. Check factual claims before deciding. Accepting or rejecting changes neither the board nor saved notes.
+
+### Limits and recovery
+
+- Each confirmed brief uses one project attempt, including warm-up, timeout, cancellation and invalid output. A busy model or rejected preview uses none. Relay shares the [model slot, timeouts and daily quota](phase-3.md#resource-limits) with other local requests. The 8,192-token context reserves 2,048 output tokens. The saved result is capped at 8 KiB.
+- Close the window to leave generation running. The requester with current assignment rights or a manager can cancel. A request already sent cannot be recalled. Cancellation prevents a late answer from being published. The model slot stays busy until the outstanding call settles or times out. During that time you can preview an offline checklist, but must wait to confirm it. Access, input and note changes can discard a response or make a result historical.
+- Open **Brief attempts** to see the outcome or select **Retry brief**. Review the new request and reselect notes. Each chain allows three attempts total for the same worker and task version. Changed assignments need a separate request. A restart marks interrupted work failed. There is no automatic retry or cloud fallback.
+
+### Brief API
+
+The same worker endpoint accepts an optional `briefs` flag with `op: policy`. Publish the agent's `brief` flag separately. Use `previewBrief` and `confirmBrief` with the [brief input fields](../src/work.ts), adding the ticket for confirmation. The optional `notes` field for both deliverables accepts ordered note IDs and revisions. Use a new request UUID and `retryOf` for a retry. While confirmation runs, GET worker activity for the attempt ID and status. POST `op: cancel` with the taskId and attempt id to stop it. Use the result ID for decisions.

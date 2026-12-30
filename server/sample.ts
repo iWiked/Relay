@@ -190,11 +190,22 @@ export const fixtureModel: ModelProvider = {
     return {
       async generate(input) {
         return {
-          summary: [
-            input.question
-              ? "Check empty results and fields that contain commas."
-              : "Confirm the release checklist.",
-          ],
+          ...(input.brief
+            ? {
+                brief: {
+                  findings: "Quote fields containing commas.",
+                  openQuestions: "Should empty exports include headers?",
+                  nextSteps: "Verify a quoted field and a blank row.",
+                },
+              }
+            : {}),
+          summary: input.brief
+            ? []
+            : [
+                input.question
+                  ? "Check empty results and fields that contain commas."
+                  : "Confirm the release checklist.",
+              ],
           steps: input.planning
             ? [
                 {

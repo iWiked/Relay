@@ -207,6 +207,20 @@ function AgentFields({
           />
           Grant Checklist
         </label>
+        <label className="tick">
+          <input
+            type="checkbox"
+            checked={!!body.brief}
+            disabled={!panel.workers.briefs && !body.brief}
+            onChange={(e) => update({ brief: e.target.checked })}
+          />
+          Grant Ollama brief
+        </label>
+        {!panel.workers.briefs && (
+          <small>
+            Workspace owners can turn on briefs under Checklist workers.
+          </small>
+        )}
         <small>
           {panel.workers.enabled
             ? "Requires effective level 2 and a matching task team. Builds unverified checks offline."
@@ -315,6 +329,7 @@ export function AgentEditor({
       ? {
           ...original,
           checklist: false,
+          brief: false,
           name: ("Copy of " + agent.name).slice(0, 64),
           reportsTo: original.reportsTo || "supervisor",
           onCreate: false,

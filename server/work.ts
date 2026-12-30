@@ -1,3 +1,8 @@
+import { briefService } from "./brief";
+import { selection } from "./recall";
+import { modelInput, type ModelProvider } from "./ai";
+import type { AISettings } from "../src/agents";
+import type { Request } from "express";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { Express } from "express";
@@ -6,6 +11,7 @@ import { isOwner, inspect, type Org } from "../src/access";
 import { effective, type Agent, type Library, type Run } from "../src/agents";
 import type { Project, Task } from "../src/model";
 import type {
+  BriefInput,
   WorkerActivity,
   Checklist,
   ChecklistInput,
@@ -20,6 +26,7 @@ import type { recallService } from "./recall";
 
 const id = z.number().int().positive();
 const assignment = {
+  notes: selection.optional(),
   taskId: id,
   revision: id,
   agentId: z.string().min(1).max(64),
@@ -33,7 +40,20 @@ const commands = z.discriminatedUnion("op", [
     op: z.literal("policy"),
     revision: z.number().int().nonnegative(),
     enabled: z.boolean(),
+    briefs: z.boolean().optional(),
   }),
+  z.strictObject({
+    op: z.literal("previewBrief"),
+    ...assignment,
+    retryOf: id.optional(),
+  }),
+  z.strictObject({
+    op: z.literal("confirmBrief"),
+    ...assignment,
+    retryOf: id.optional(),
+    ticket: z.uuid(),
+  }),
+  z.strictObject({ op: z.literal("cancel"), taskId: id, id }),
   z.strictObject({ op: z.literal("preview"), ...assignment }),
   z.strictObject({ op: z.literal("confirm"), ...assignment, ticket: z.uuid() }),
   z.strictObject({
@@ -45,7 +65,13 @@ const commands = z.discriminatedUnion("op", [
     reason: z.string().trim().max(400).default(""),
   }),
 ]);
-type Services = {
+export type WorkerServices = {
+  settings: (pid: number) => AISettings;
+  provider: ModelProvider;
+  refresh: (req: Request, space: number) => Promise<Context>;
+  reserve: (c: Context, pid: number, ai: AISettings) => void;
+  checkIdle: () => void;
+  busy: (running: boolean) => void;
   access: (c: Context, pid: number) => boolean;
   library: (space: number, pid: number) => Library;
   route: (lib: Library, a: Agent, org: Org, t: Task) => Agent[];
@@ -81,6 +107,7 @@ function checklist(
   lib: Library,
   agent: Agent,
   input: ChecklistInput,
+  notes: string[],
 ) {
   const items = new Map<string, ChecklistItem>();
   function add(value: string, source: string) {
@@ -99,6 +126,7 @@ function checklist(
     if (skill.phase === "Verify")
       add(skill.description, "Verify skill · " + skill.name);
   }
+  notes.forEach((text, i) => add(text, "Note #" + input.notes![i].id));
   if (items.size > 20)
     throw new Invalid(
       "A checklist can have up to 20 checks. Narrow the task or exclude its description.",
@@ -110,7 +138,7 @@ export function workerRoutes(
   app: Express,
   db: Database.Database,
   path: string,
-  s: Services,
+  s: WorkerServices,
 ) {
   // Task row IDs can be reused after deletion. Bind each approved step once,
   // including pre-upgrade approvals, and let foreign keys retire the binding.
@@ -150,11 +178,28 @@ export function workerRoutes(
    UNIQUE(projectId,requestId));
  CREATE INDEX IF NOT EXISTS worker_task ON worker_checklists(projectId,taskId,id);
  `);
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('worker_policy') WHERE name='briefs'",
+      )
+      .get()
+  )
+    db.exec(
+      "ALTER TABLE worker_policy ADD COLUMN briefs INTEGER NOT NULL DEFAULT 0",
+    );
   function policy(pid: number): WorkerPolicy {
     const row = db
-      .prepare("SELECT enabled,revision FROM worker_policy WHERE projectId=?")
-      .get(pid) as { enabled: number; revision: number } | undefined;
-    return { enabled: !!row?.enabled, revision: row?.revision ?? 0 };
+      .prepare(
+        "SELECT enabled,briefs,revision FROM worker_policy WHERE projectId=?",
+      )
+      .get(pid) as
+      { enabled: number; briefs: number; revision: number } | undefined;
+    return {
+      enabled: !!row?.enabled,
+      revision: row?.revision ?? 0,
+      ...(row?.briefs ? { briefs: true } : {}),
+    };
   }
   // Recover the original approval even outside the library's recent runs.
   function origin(pid: number, taskId: number) {
@@ -217,15 +262,24 @@ export function workerRoutes(
       return "";
     }
     const blocker = blocked(task);
+    const ai = s.settings(pid);
     const choices = lib.agents.map((agent) => {
       const chain = s.route(lib, agent, c.org, task);
-      const reason = !agent.checklist
-        ? "Checklist permission required"
-        : !chain.length
-          ? "Outside the task team"
-          : effective(agent, lib) < 2
-            ? "Requires level 2"
-            : "";
+      const routeError = !chain.length
+        ? "Outside the task team"
+        : effective(agent, lib) < 2
+          ? "Requires level 2"
+          : "";
+      const reason = agent.checklist
+        ? routeError
+        : "Checklist permission required";
+      const briefReason = !config.briefs
+        ? "Ollama briefs are disabled"
+        : !agent.brief
+          ? "Brief permission required"
+          : !ai.model
+            ? "Choose a local model in AI settings"
+            : routeError;
       const inputs: Checklist["inputs"] = {
         planId: source?.runId ?? 0,
         step: source?.step ?? 0,
@@ -244,16 +298,26 @@ export function workerRoutes(
           d ? [{ id: d.id, revision: d.revision }] : [],
         ),
       };
-      return { agent, chain, snapshot: digest(inputs), inputs, reason };
+      return {
+        agent,
+        chain,
+        snapshot: digest(inputs),
+        inputs,
+        reason,
+        briefReason,
+      };
     });
     const rows = db
       .prepare(
         "SELECT id,created,revision,requester,snapshot,result,decision FROM worker_checklists WHERE projectId=? AND taskId=? ORDER BY id DESC",
       )
       .all(pid, taskId) as Stored[];
-    const history = rows.map((row): WorkerRecord => {
+    const history = rows.map((row, index): WorkerRecord => {
       const result: Checklist = JSON.parse(row.result);
       const match = choices.find((x) => x.agent.id === result.agentId);
+      const currentNotes =
+        result.notes &&
+        s.tickets.resolveWithSources(pid, result.agentId, result.notes);
       return {
         ...result,
         id: row.id,
@@ -262,7 +326,20 @@ export function workerRoutes(
         by: row.requester,
         stale:
           blocker ||
-          match?.reason ||
+          (result.brief ? match?.briefReason : match?.reason) ||
+          (result.brief && result.brief.settingsRevision !== ai.revision
+            ? "Model settings changed."
+            : "") ||
+          (result.notes &&
+          (!currentNotes ||
+            currentNotes.revisions.some(
+              (rev, i) => rev !== result.noteSourceRevisions?.[i],
+            ))
+            ? "A selected note or its source changed."
+            : "") ||
+          (!row.decision && index > 0
+            ? "A later worker result superseded this one."
+            : "") ||
           (match?.snapshot !== row.snapshot
             ? "The task, worker route or policy changed."
             : ""),
@@ -288,7 +365,24 @@ export function workerRoutes(
               parentKey: parent.key,
             }
           : null,
-      workers: choices.map(({ agent, reason }) => ({
+      briefs: !!config.briefs,
+      model: ai.model,
+      attempts: briefs.history(
+        c,
+        pid,
+        taskId,
+        canAssign,
+        (agentId, snapshot) =>
+          !blocker &&
+          choices.some(
+            (choice) =>
+              choice.agent.id === agentId &&
+              !choice.briefReason &&
+              choice.snapshot === snapshot,
+          ),
+      ),
+      workers: choices.map(({ agent, reason, briefReason }) => ({
+        briefReason,
         id: agent.id,
         name: agent.name,
         version: agent.version,
@@ -298,6 +392,63 @@ export function workerRoutes(
     };
     return { activity, choices, task, lib, project };
   }
+  function briefSource(c: Context, pid: number, input: BriefInput) {
+    s.access(c, pid);
+    check(c, "runAgents", pid);
+    check(c, "editTasks", pid);
+    const { task, activity, choices, lib, project } = load(
+      c,
+      pid,
+      input.taskId,
+    );
+    if (activity.blocker) throw new Invalid(activity.blocker, 409);
+    const choice = choices.find((x) => x.agent.id === input.agentId);
+    if (
+      !choice ||
+      choice.briefReason ||
+      choice.agent.version !== input.version ||
+      task.revision !== input.revision ||
+      !activity.source
+    )
+      changed();
+    if (activity.history.some((h) => !h.stale && !h.decision))
+      throw new Invalid("Decide the current worker result first.", 409);
+    const { agent, chain, snapshot, inputs } = choice;
+    const notes = input.notes
+      ? s.tickets.resolveWithSources(pid, agent.id, input.notes)
+      : undefined;
+    if (input.notes && !notes) changed();
+    const base: Checklist = {
+      agent: agent.name,
+      agentId: agent.id,
+      version: agent.version,
+      inputs,
+      route: [lib.workspace.supervisor, ...chain.map((a) => a.name)].filter(
+        Boolean,
+      ),
+      title: task.title,
+      checks: [],
+      includeDescription: input.includeDescription,
+      notes: input.notes,
+      noteSourceRevisions: notes?.revisions,
+    };
+    const payload = {
+      ...modelInput(
+        agent,
+        lib.skills,
+        {
+          ...task,
+          description: input.includeDescription ? task.description : "",
+        },
+        project,
+        false,
+        notes?.texts,
+      ),
+      brief: { request: input.criterion },
+    };
+    return { snapshot, base, payload, latest: activity.history[0]?.id };
+  }
+  const briefs = briefService(db, s, briefSource);
   const taskQuery = z.strictObject({
     taskId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
   });
@@ -322,26 +473,41 @@ export function workerRoutes(
     const { taskId } = taskQuery.parse(req.query);
     res.json(load(c, pid, taskId).activity);
   });
-  function submit(c: Context, pid: number, input: z.infer<typeof commands>) {
+  function submit(
+    c: Context,
+    pid: number,
+    input: Exclude<
+      z.infer<typeof commands>,
+      { op: "previewBrief" | "confirmBrief" }
+    >,
+  ) {
     s.access(c, pid);
     if (input.op === "policy") {
       if (!isOwner(c.me))
         throw new Invalid("Only owners can enable workers.", 403);
       const before = policy(pid);
       if (before.revision !== input.revision) changed();
+      const enabledBriefs = input.enabled && (input.briefs ?? !!before.briefs);
       db.prepare(
-        "INSERT INTO worker_policy(projectId,revision,enabled) VALUES(?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled",
-      ).run(pid, input.revision + 1, Number(input.enabled));
+        "INSERT INTO worker_policy(projectId,revision,enabled,briefs) VALUES(?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,briefs=excluded.briefs",
+      ).run(
+        pid,
+        input.revision + 1,
+        Number(input.enabled),
+        Number(enabledBriefs),
+      );
       s.audit(
         c,
         "Worker policy changed",
         String(pid),
-        String(before.enabled),
-        String(input.enabled),
+        JSON.stringify([before.enabled, !!before.briefs]),
+        JSON.stringify([input.enabled, enabledBriefs]),
         pid,
       );
       return policy(pid);
     }
+    if (input.op === "cancel")
+      return briefs.cancel(c, pid, input.taskId, input.id);
     check(c, "runAgents", pid);
     check(c, "editTasks", pid);
     const { task, activity, choices, lib, project } = load(
@@ -374,7 +540,7 @@ export function workerRoutes(
       if (!update.changes) changed();
       s.audit(
         c,
-        "Worker checklist decided",
+        item.brief ? "Worker brief decided" : "Worker checklist decided",
         String(item.id),
         "Pending",
         decision.accepted ? "Accepted" : "Rejected",
@@ -395,6 +561,11 @@ export function workerRoutes(
         return { id: prior.id };
       }
     }
+    if (
+      activity.attempts.some((a) => a.status === "Running") ||
+      briefs.used(pid, input.requestId)
+    )
+      changed();
     if (activity.blocker) throw new Invalid(activity.blocker, 409);
     const choice = choices.find((x) => x.agent.id === input.agentId);
     if (
@@ -408,7 +579,13 @@ export function workerRoutes(
     if (activity.history.some((h) => !h.stale && !h.decision))
       throw new Invalid("Decide the current checklist first.", 409);
     const { agent, chain, snapshot } = choice;
+    const notes = input.notes
+      ? s.tickets.resolveWithSources(pid, agent.id, input.notes)
+      : undefined;
+    if (input.notes && !notes) changed();
     const result: Checklist = {
+      notes: input.notes,
+      noteSourceRevisions: notes?.revisions,
       agent: agent.name,
       inputs: choice.inputs,
       agentId: agent.id,
@@ -418,7 +595,7 @@ export function workerRoutes(
       ),
       title: task.title,
       includeDescription: input.includeDescription,
-      checks: checklist(task, lib, agent, input),
+      checks: checklist(task, lib, agent, input, notes?.texts ?? []),
     };
     const content = JSON.stringify(result);
     if (Buffer.byteLength(content) > 8192)
@@ -448,6 +625,8 @@ export function workerRoutes(
         ),
       };
     }
+    if (briefs.occupied())
+      throw new Invalid("A worker is busy. Try again when it finishes.", 429);
     s.tickets.confirm(c.actor.session, scope, prompt, input.ticket);
     const { lastInsertRowid } = db
       .prepare(
@@ -475,10 +654,14 @@ export function workerRoutes(
     );
     return { id: Number(lastInsertRowid) };
   }
-  app.post(path, (req, res) => {
+  app.post(path, async (req, res) => {
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
     const input = commands.parse(req.body);
+    if (input.op === "previewBrief" || input.op === "confirmBrief") {
+      res.json(await briefs.run(req, c, pid, input));
+      return;
+    }
     res.json(db.transaction(() => submit(c, pid, input)).immediate());
   });
   return policy;

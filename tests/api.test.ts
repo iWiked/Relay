@@ -1,3 +1,4 @@
+import type { BriefInput, BriefPreview } from "../src/work";
 import type {
   WorkerActivity,
   ChecklistInput,
@@ -1680,8 +1681,9 @@ async function agentProject(
   t: TestContext,
   provider?: ModelProvider,
   cloud?: OpenAIConfig,
+  file = ":memory:",
 ) {
-  const a = await start(":memory:", false, {}, provider, cloud);
+  const a = await start(file, false, {}, provider, cloud);
   t.after(a.stop);
   const call = a.request;
   await call("projects", { name: "Launch", goal: "Ship the app" });
@@ -2920,8 +2922,12 @@ test("Agent memory · notes become unreadable at the exact 7, 30 and 90 day cuto
   }
 });
 
-async function recallFixture(t: TestContext, provider?: ModelProvider) {
-  const p = await agentProject(t, provider);
+async function recallFixture(
+  t: TestContext,
+  provider?: ModelProvider,
+  file?: string,
+) {
+  const p = await agentProject(t, provider, undefined, file);
   await p.create("Export documents");
   const write = (body: object) => memoryResult(p.call(memoryPath, body));
   const add = async (
@@ -3058,7 +3064,7 @@ function recallModel(
   control: {
     arch?: string;
     warm?: () => Promise<void>;
-    respond?: (prompt: string) => Promise<void>;
+    respond?: (prompt: string, signal?: AbortSignal | null) => Promise<void>;
     response?: () => unknown;
     digest?: () => string;
   } = {},
@@ -3097,7 +3103,7 @@ function recallModel(
     assert.equal(body.raw, true);
     assert.equal(body.truncate, false);
     assert.equal(body.options.num_ctx, 8192);
-    await control.respond?.(body.prompt);
+    await control.respond?.(body.prompt, init?.signal);
     return Response.json({
       done: true,
       done_reason: "stop",
@@ -4817,4 +4823,624 @@ test("Worker checklist · upgrade, restart, audit, archive and permanent deletio
   } finally {
     db.close();
   }
+});
+
+const briefExample = {
+  findings: "Quote commas and doubled quotes.",
+  openQuestions: "Do we keep headers?",
+  nextSteps: "Check a blank export.",
+};
+async function briefFixture(
+  t: TestContext,
+  control: Parameters<typeof recallModel>[0] = {},
+  provider?: ModelProvider,
+  file?: string,
+) {
+  const p = await recallFixture(
+    t,
+    provider ?? recallModel({ response: () => briefExample, ...control }),
+    file,
+  );
+  await p.call(
+    "tasks/1",
+    { revision: 1, description: "Sensitive parent content" },
+    "PATCH",
+  );
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: "planner",
+      version: 1,
+      body: { ...fromTemplate(0), instructions: "Inherited planner secret" },
+    }),
+  );
+  const plan = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, revision: 2, version: 2 }),
+  );
+  await memoryResult(p.agents({ op: "decide", runId: plan.id, approve: true }));
+  await memoryResult(p.call(workerPath, { ...enableWorkers, briefs: true }));
+  await memoryResult(p.agents({ ...aiSettings, dailyLimit: 10 }));
+  const researcher = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(2), brief: true, checklist: true },
+    }),
+  );
+  const scoped = await p.add(3, "Quote embedded commas", researcher.id);
+  const send = (body: object) => p.call(workerPath, body);
+  const history = () =>
+    memoryResult<WorkerActivity>(p.call(workerPath + "?taskId=2"));
+  const input = (extra: Partial<BriefInput> = {}): BriefInput => ({
+    taskId: 2,
+    revision: 1,
+    agentId: researcher.id,
+    version: 1,
+    criterion: "Which CSV fields need quoting?",
+    includeDescription: false,
+    requestId: randomUUID(),
+    ...extra,
+  });
+  async function preview(extra?: Partial<BriefInput>) {
+    const data = input(extra);
+    const shown = await memoryResult<BriefPreview>(
+      send({ ...data, op: "previewBrief" }),
+    );
+    return {
+      shown,
+      confirm: { ...data, op: "confirmBrief", ticket: shown.ticket },
+    };
+  }
+  return { ...p, scoped, send, history, input, preview };
+}
+
+test("Worker brief · exact preview, explicit context and human decision leave the task and memory unchanged", async (t) => {
+  const sent: string[] = [];
+  const p = await briefFixture(t, {
+    respond: async (prompt) => {
+      sent.push(prompt);
+    },
+  });
+  const tasks = await p.tasks();
+  const notes = (await memoryResult(p.call(memoryPath))).notes;
+  const first = await p.preview({ includeDescription: true });
+  assert.match(first.shown.content, /Inherited planner secret/);
+  const { shown, confirm } = await p.preview({ notes: [p.shared, p.scoped] });
+  assert.match(shown.content, /UTF-8 CSV/);
+  assert.match(shown.content, /Quote embedded commas/);
+  assert.doesNotMatch(
+    shown.content,
+    /Inherited planner secret|Sensitive parent content|Never disclose|Check empty input|one@example|password|attachments|comments|steps":/,
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(
+    (await p.send({ ...confirm, includeDescription: true })).status,
+    409,
+  );
+  const receipt = await memoryResult<{ status: string; resultId: number }>(
+    p.send(confirm),
+  );
+  assert.equal(receipt.status, "Completed");
+  assert.deepEqual(sent, [shown.content]);
+  const row = (await p.history()).history[0];
+  assert.deepEqual(row.brief?.text, briefExample);
+  assert.deepEqual(row.notes, [p.shared, p.scoped]);
+  assert.deepEqual(row.checks, []);
+  assert.equal(row.id, receipt.resultId);
+  assert.equal(row.decision, null);
+  await memoryResult(
+    p.send({
+      op: "decide",
+      id: row.id,
+      taskId: 2,
+      accepted: true,
+      revision: 1,
+    }),
+  );
+  assert.ok((await p.history()).history[0].decision?.accepted);
+  const another = await p.preview();
+  assert.doesNotMatch(
+    another.shown.content,
+    /Quote commas and doubled quotes|UTF-8 CSV|Quote embedded commas/,
+  );
+  assert.deepEqual(await p.tasks(), tasks);
+  assert.deepEqual((await memoryResult(p.call(memoryPath))).notes, notes);
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Worker brief · both outputs enforce note scope, order, four-note limit and expiry", async (t) => {
+  const p = await briefFixture(t);
+  const extra = [await p.add(4, "Headers"), await p.add(5, "Newlines")];
+  const notes = [p.scoped, p.shared, ...extra];
+  const fifth = await p.add(6, "UTF-16");
+  for (const op of ["preview", "previewBrief"]) {
+    for (const refs of [
+      [p.assigned],
+      [p.excluded],
+      [...notes, fifth],
+      [p.shared, p.shared],
+    ]) {
+      assert.ok(
+        [400, 409].includes(
+          (await p.send({ ...p.input({ notes: refs }), op })).status,
+        ),
+      );
+    }
+  }
+  const data = p.input({ notes });
+  const { ticket, result } = await memoryResult<ChecklistPreview>(
+    p.send({ ...data, op: "preview" }),
+  );
+  assert.deepEqual(
+    result.checks.slice(-4).map((x) => x.text),
+    ["Quote embedded commas", "UTF-8 CSV", "Headers", "Newlines"],
+  );
+  const saved = await memoryResult<{ id: number }>(
+    p.send({ ...data, op: "confirm", ticket }),
+  );
+  await p.write({ op: "forget", projectId: 1, revision: 7, id: p.shared.id });
+  assert.ok((await p.history()).history[0].stale);
+  assert.equal(
+    (
+      await p.send({
+        op: "decide",
+        taskId: 2,
+        id: saved.id,
+        revision: 1,
+        accepted: true,
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.read()).ai.used, 0);
+});
+
+async function briefDeadline(t: TestContext, expireOnWarmup: boolean) {
+  const dir = mkdtempSync(join(tmpdir(), "brief-expiry-"));
+  const file = join(dir, "db");
+  let now = Date.now(),
+    sent = 0;
+  const p = await briefFixture(
+    t,
+    {
+      warm: async () => {
+        if (expireOnWarmup) now++;
+      },
+      respond: async () => {
+        sent++;
+      },
+    },
+    undefined,
+    file,
+  );
+  t.after(() => rmSync(dir, { recursive: true }));
+  const db = new Database(file);
+  now = Date.now();
+  db.prepare("UPDATE agent_notes SET expires=? WHERE id=?").run(
+    now + 1,
+    p.scoped.id,
+  );
+  db.close();
+  const note = { id: p.scoped.id, revision: now + 1 };
+  const clock = t.mock.method(Date, "now", () => now);
+  try {
+    const { confirm } = await p.preview({ notes: [note] });
+    if (!expireOnWarmup) now++;
+    assert.equal((await p.send(confirm)).status, 409);
+  } finally {
+    clock.mock.restore();
+  }
+  assert.equal(sent, 0);
+  assert.equal((await p.read()).ai.used, expireOnWarmup ? 1 : 0);
+  const { attempts } = await p.history();
+  if (expireOnWarmup) assert.equal(attempts[0].status, "Discarded");
+  else assert.equal(attempts.length, 0);
+}
+
+test("Worker brief · a note expiring before confirmation spends no attempts", async (t) => {
+  await briefDeadline(t, false);
+});
+
+test("Worker brief · expired tickets before confirmation spend no attempts", async (t) => {
+  const p = await briefFixture(t);
+  const { confirm } = await p.preview();
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 120001);
+  try {
+    assert.equal((await p.send(confirm)).status, 409);
+  } finally {
+    clock.mock.restore();
+  }
+  assert.equal((await p.read()).ai.used, 0);
+  assert.equal((await p.history()).attempts.length, 0);
+});
+
+test("Worker brief · a ticket expiring during warm-up with no notes prevents disclosure", async (t) => {
+  let sent = 0;
+  let time = Date.now();
+  const p = await briefFixture(t, {
+    warm: async () => {
+      time += 120001;
+    },
+    respond: async () => {
+      sent++;
+    },
+  });
+  time = Date.now();
+  const clock = t.mock.method(Date, "now", () => time);
+  try {
+    const { confirm } = await p.preview();
+    assert.equal((await p.send(confirm)).status, 409);
+  } finally {
+    clock.mock.restore();
+  }
+  assert.equal(sent, 0);
+  assert.equal((await p.read()).ai.used, 1);
+  assert.equal((await p.history()).attempts[0].status, "Discarded");
+});
+
+test("Worker brief · expiring a selected note during warm-up blocks disclosure", async (t) => {
+  await briefDeadline(t, true);
+});
+
+test("Worker brief · duplicate confirmation, competing requests, cancellation and late output", async (t) => {
+  let release!: () => void,
+    start!: () => void,
+    sent = 0;
+  const gate = new Promise<void>((r) => (release = r)),
+    started = new Promise<void>((r) => (start = r));
+  let transport: AbortSignal | null | undefined;
+  const p = await briefFixture(t, {
+    respond: async (_, signal) => {
+      transport = signal;
+      sent++;
+      start();
+      await gate;
+    },
+  });
+  const other = await (await p.create("Second export")).json();
+  const plan = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, taskId: other.id, version: 2 }),
+  );
+  const decision = await memoryResult<{ created: number[] }>(
+    p.agents({ op: "decide", runId: plan.id, approve: true }),
+  );
+  const separate = p.input({ taskId: decision.created[0] });
+  const { confirm } = await p.preview();
+  const response = p.send(confirm);
+  await Promise.race([
+    started,
+    response.then(() => {
+      throw Error("Brief ended before generation");
+    }),
+  ]);
+  const checklist = async () => {
+    const { ticket } = await memoryResult<ChecklistPreview>(
+      p.send({ ...separate, op: "preview" }),
+    );
+    return p.send({ ...separate, op: "confirm", ticket });
+  };
+  try {
+    const receipt = await memoryResult<{ id: number; status: string }>(
+      p.send(confirm),
+    );
+    assert.equal(receipt.status, "Running");
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+    assert.equal((await p.send({ ...p.input(), op: "preview" })).status, 409);
+    assert.equal((await checklist()).status, 429);
+    await memoryResult(p.send({ op: "cancel", id: receipt.id, taskId: 2 }));
+    assert.equal(transport?.aborted, false);
+    assert.equal((await checklist()).status, 429);
+    const cancelled = (await p.history()).attempts[0];
+    assert.equal(cancelled.status, "Cancelled");
+    assert.equal(cancelled.requestId, confirm.requestId);
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+  } finally {
+    release();
+  }
+  assert.equal(
+    (await memoryResult<{ status: string }>(response)).status,
+    "Cancelled",
+  );
+  assert.equal(sent, 1);
+  assert.equal((await p.read()).ai.used, 1);
+  const h = await p.history();
+  assert.equal(h.history.length, 0);
+  assert.ok(h.attempts[0].canRetry);
+  assert.equal((await checklist()).status, 200);
+});
+
+test("Worker brief · malformed and action-bearing output fail safely, manual retries stop at three", async (t) => {
+  const outputs = [
+    { ...briefExample, actions: ["write my secret"] },
+    { findings: 42 },
+    {
+      ...briefExample,
+      findings: "界".repeat(1700),
+      nextSteps: "界".repeat(1700),
+    },
+  ];
+  const p = await briefFixture(t, { response: () => outputs.shift() });
+  let retryOf: number | undefined;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { confirm, shown } = await p.preview({ retryOf });
+    assert.equal(shown.attempt, attempt);
+    const result = await p.send(confirm);
+    assert.equal(result.status, 502);
+    assert.doesNotMatch(await result.text(), /my secret|findings|界/);
+    const replay = await memoryResult<{ id: number; status: string }>(
+      p.send(confirm),
+    );
+    assert.equal(replay.status, "Failed");
+    if (retryOf)
+      assert.equal(
+        (await p.send({ ...p.input({ retryOf }), op: "previewBrief" })).status,
+        409,
+      );
+    retryOf = replay.id;
+  }
+  assert.equal(
+    (await p.send({ ...p.input({ retryOf }), op: "previewBrief" })).status,
+    409,
+  );
+  const h = await p.history();
+  assert.equal(h.attempts.length, 3);
+  assert.equal(h.history.length, 0);
+  assert.ok(h.attempts.every((r) => !r.canRetry));
+  assert.equal((await p.read()).ai.used, 3);
+});
+
+test("Worker brief · loss of project permission during inference discards the answer", async (t) => {
+  let revoke!: () => Promise<void>;
+  const a = await start(
+    ":memory:",
+    false,
+    {},
+    recallModel({
+      respond: async () => revoke(),
+      response: () => briefExample,
+    }),
+  );
+  t.after(a.stop);
+  const { id } = await memoryResult<{ id: number }>(
+    a.request("organizations", {
+      name: "Briefs",
+      kind: "Standard",
+      discoverable: true,
+      confirm: true,
+    }),
+  );
+  const owner = client(a, a.cookie, id);
+  const cookie = await account(a, "analyst@example.org"),
+    member = client(a, cookie, id);
+  const person = (await (await client(a, cookie)("me")).json()).user;
+  await memoryResult(client(a, cookie)("join", { id, request: true }));
+  await memoryResult(owner("manage", { op: "approve", id: person.id }));
+  const project = await (await owner("projects", { name: "Briefs" })).json();
+  const task = await (
+    await owner("tasks", { projectId: project.id, title: "CSV" })
+  ).json();
+  const path = "projects/" + project.id + "/agents",
+    work = path + "/work";
+  const plan = await memoryResult<{ id: number }>(
+    owner(path, {
+      op: "run",
+      taskId: task.id,
+      agentId: "planner",
+      version: 1,
+      revision: 1,
+    }),
+  );
+  const { created } = await memoryResult<{ created: number[] }>(
+    owner(path, { op: "decide", runId: plan.id, approve: true }),
+  );
+  await memoryResult(owner(path, aiSettings));
+  await memoryResult(owner(work, { ...enableWorkers, briefs: true }));
+  const who = await memoryResult<{ id: string }>(
+    owner(path, {
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(2), brief: true },
+    }),
+  );
+  const data = {
+    taskId: created[0],
+    agentId: who.id,
+    version: 1,
+    revision: 1,
+    requestId: randomUUID(),
+    criterion: "Identify risks",
+    includeDescription: false,
+  };
+  const { ticket } = await memoryResult<BriefPreview>(
+    member(work, { ...data, op: "previewBrief" }),
+  );
+  revoke = async () => {
+    await memoryResult(
+      owner("manage", { op: "membership", id: person.id, state: "Suspended" }),
+    );
+  };
+  assert.equal(
+    (await member(work, { ...data, ticket, op: "confirmBrief" })).status,
+    409,
+  );
+  const h = await memoryResult<WorkerActivity>(
+    owner(work + "?taskId=" + created[0]),
+  );
+  assert.equal(h.attempts[0].status, "Discarded");
+  assert.equal(h.history.length, 0);
+  assert.equal((await member(work + "?taskId=" + created[0])).status, 403);
+});
+
+test("Worker brief · restart fails interrupted reservations without resubmitting or refunding", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-brief-")),
+    path = join(dir, "db");
+  let sent = 0;
+  const provider = recallModel({
+    respond: async () => {
+      sent++;
+    },
+    response: () => ({ bad: true }),
+  });
+  let a = await start(path, false, {}, provider);
+  t.after(() => {
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await a.request("projects", { name: "Brief recovery" });
+  await a.request("tasks", { projectId: 1, title: "CSV" });
+  const agents = (body?: object) => a.request("projects/1/agents", body);
+  const run = await memoryResult<{ id: number }>(
+    agents({
+      op: "run",
+      taskId: 1,
+      agentId: "planner",
+      version: 1,
+      revision: 1,
+    }),
+  );
+  await memoryResult(agents({ op: "decide", runId: run.id, approve: true }));
+  const grant = {
+    ...grantChecklist,
+    body: { ...grantChecklist.body, brief: true },
+  };
+  assert.equal((await agents(grant)).status, 409);
+  await memoryResult(a.request(workerPath, { ...enableWorkers, briefs: true }));
+  await memoryResult(agents(grant));
+  await memoryResult(agents({ ...aiSettings, dailyLimit: 1 }));
+  const input = {
+    requestId: randomUUID(),
+    agentId: "planner",
+    taskId: 2,
+    version: 2,
+    revision: 1,
+    criterion: "",
+    includeDescription: false,
+  };
+  const { ticket } = await memoryResult<BriefPreview>(
+    a.request(workerPath, { ...input, op: "previewBrief" }),
+  );
+  assert.equal(
+    (await a.request(workerPath, { ...input, op: "confirmBrief", ticket }))
+      .status,
+    502,
+  );
+  a.stop();
+  const db = new Database(path);
+  try {
+    assert.equal(
+      db
+        .prepare(
+          "UPDATE worker_briefs SET status='Running',finished=NULL,reason=''",
+        )
+        .run().changes,
+      1,
+    );
+  } finally {
+    db.close();
+  }
+  a = await start(path, false, {}, provider);
+  const history = await memoryResult<WorkerActivity>(
+    a.request(workerPath + "?taskId=2"),
+  );
+  assert.match(history.attempts[0].reason, /restarted/);
+  assert.equal(history.attempts[0].status, "Failed");
+  assert.equal(sent, 1);
+  assert.equal((await memoryResult<AgentPanel>(agents())).ai.used, 1);
+  assert.equal(
+    (
+      await a.request(workerPath, {
+        ...input,
+        op: "previewBrief",
+        requestId: randomUUID(),
+        retryOf: history.attempts[0].id,
+      })
+    ).status,
+    429,
+  );
+});
+
+test("Worker brief · simultaneous confirms share a receipt and expired context prevents acceptance", async (t) => {
+  let count = 0;
+  const p = await briefFixture(t, {
+    respond: async () => {
+      count++;
+    },
+  });
+  const { confirm } = await p.preview({ notes: [p.scoped] });
+  const [first, second] = await Promise.all([p.send(confirm), p.send(confirm)]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal((await first.json()).id, (await second.json()).id);
+  assert.equal(count, 1);
+  const record = (await p.history()).history[0];
+  assert.equal(record.stale, "");
+  await p.write({ op: "forget", id: p.scoped.id, revision: 4, projectId: 1 });
+  assert.match((await p.history()).history[0].stale, /note/);
+  assert.equal(
+    (
+      await p.send({
+        op: "decide",
+        id: record.id,
+        revision: 1,
+        taskId: 2,
+        accepted: true,
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Worker brief · restoring a note source never revives superseded results or old previews", async (t) => {
+  const p = await briefFixture(t);
+  const task = await (await p.create("Source")).json();
+  const source = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, taskId: task.id, version: 2 }),
+  );
+  const saved = await p.write(
+    saveNote(4, "Export decision", { sourceId: source.id }),
+  );
+  const note = saved.notes[0];
+  const notes = [{ id: note.id, revision: note.revision }];
+  const batch = async (action: string, revision: number) =>
+    assert.equal(
+      (
+        await p.call("tasks/batch", {
+          projectId: 1,
+          tasks: [{ id: task.id, revision }],
+          action,
+        })
+      ).status,
+      200,
+    );
+  const stale = await p.preview({ notes });
+  await batch("archive", 1);
+  await batch("restore", 2);
+  assert.equal((await p.send(stale.confirm)).status, 409);
+  assert.equal((await p.read()).ai.used, 0);
+  const first = await p.preview({ notes });
+  await memoryResult(p.send(first.confirm));
+  const original = (await p.history()).history[0];
+  await batch("archive", 3);
+  const data = p.input({ notes: [p.shared] });
+  const { ticket } = await memoryResult<ChecklistPreview>(
+    p.send({ ...data, op: "preview" }),
+  );
+  await memoryResult(p.send({ ...data, op: "confirm", ticket }));
+  await batch("restore", 4);
+  const [replacement, prior] = (await p.history()).history;
+  assert.equal(replacement.stale, "");
+  assert.match(prior.stale, /source/);
+  const accept = (id: number) =>
+    p.send({ op: "decide", taskId: 2, id, revision: 1, accepted: true });
+  assert.equal((await accept(original.id)).status, 409);
+  assert.equal((await accept(replacement.id)).status, 200);
+  assert.equal((await accept(original.id)).status, 409);
 });

@@ -1,0 +1,384 @@
+import { createHash } from "node:crypto";
+import type Database from "better-sqlite3";
+import type { Request } from "express";
+import type { BriefAttempt, BriefInput, Checklist } from "../src/work";
+import type { WorkerServices } from "./work";
+import { briefText, type ModelInput } from "./ai";
+import { check, type Context } from "./directory";
+import { Invalid } from "./identity";
+
+type Source = {
+  snapshot: string;
+  base: Checklist;
+  payload: ModelInput;
+  latest?: number;
+};
+type Command = BriefInput &
+  ({ op: "previewBrief" } | { op: "confirmBrief"; ticket: string });
+type State = BriefAttempt["status"];
+type Row = Omit<BriefAttempt, "canCancel" | "canRetry" | "notes"> & {
+  notes: string;
+  actor: string;
+  receipt: string;
+  snapshot: string;
+  taskId: number;
+};
+function hash(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function stale(): never {
+  throw new Invalid(
+    "Brief inputs changed or expired. Refresh worker activity and preview again.",
+    409,
+  );
+}
+
+export function briefService(
+  db: Database.Database,
+  s: WorkerServices,
+  source: (c: Context, pid: number, input: BriefInput) => Source,
+) {
+  db.exec(`
+ CREATE TABLE IF NOT EXISTS worker_briefs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ projectId INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ taskId INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ runId INTEGER NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+ requestId TEXT NOT NULL, receipt TEXT NOT NULL, actor TEXT NOT NULL, "by" TEXT NOT NULL,
+ agentId TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, snapshot TEXT NOT NULL,
+ notes TEXT NOT NULL, created INTEGER NOT NULL, finished INTEGER, status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',
+ retryOf INTEGER UNIQUE REFERENCES worker_briefs(id) ON DELETE CASCADE,
+ attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),
+ resultId INTEGER UNIQUE REFERENCES worker_checklists(id) ON DELETE CASCADE,
+ UNIQUE(projectId,requestId));
+ CREATE INDEX IF NOT EXISTS worker_brief_task ON worker_briefs(projectId,taskId,id);
+ UPDATE worker_briefs SET status='Failed',reason='Relay restarted before the brief completed.',finished=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE status='Running';
+ `);
+  let occupied = false;
+  const used = (pid: number, key: string) =>
+    db
+      .prepare("SELECT * FROM worker_briefs WHERE projectId=? AND requestId=?")
+      .get(pid, key) as Row | undefined;
+  const lookup = (pid: number, id: number) =>
+    db
+      .prepare("SELECT * FROM worker_briefs WHERE projectId=? AND id=?")
+      .get(pid, id) as Row | undefined;
+  function history(
+    c: Context,
+    pid: number,
+    taskId: number,
+    canAssign: boolean,
+    eligible: (agentId: string, snapshot: string) => boolean,
+  ): BriefAttempt[] {
+    const rows = db
+      .prepare(
+        "SELECT * FROM worker_briefs WHERE projectId=? AND taskId=? ORDER BY id DESC",
+      )
+      .all(pid, taskId) as Row[];
+    const retried = new Set(rows.map((r) => r.retryOf));
+    const manage = s.access(c, pid);
+    return rows.map((r) => ({
+      id: r.id,
+      requestId: r.actor === c.actor.id ? r.requestId : undefined,
+      by: r.by,
+      agentId: r.agentId,
+      agent: r.agent,
+      model: r.model,
+      created: r.created,
+      finished: r.finished,
+      attempt: r.attempt,
+      status: r.status,
+      reason: r.reason,
+      retryOf: r.retryOf,
+      resultId: r.resultId,
+      notes: JSON.parse(r.notes),
+      canCancel:
+        r.status === "Running" &&
+        (manage || (canAssign && r.actor === c.actor.id)),
+      canRetry:
+        canAssign &&
+        eligible(r.agentId, r.snapshot) &&
+        r.attempt < 3 &&
+        !retried.has(r.id) &&
+        ["Failed", "Discarded", "Cancelled"].includes(r.status),
+    }));
+  }
+  function finish(
+    c: Context,
+    pid: number,
+    id: number,
+    status: State,
+    reason: string,
+    resultId: number | null = null,
+  ) {
+    const write = db
+      .prepare(
+        "UPDATE worker_briefs SET status=?,reason=?,finished=?,resultId=? WHERE projectId=? AND id=? AND status='Running'",
+      )
+      .run(status, reason, Date.now(), resultId, pid, id);
+    if (!write.changes) stale();
+    s.audit(
+      c,
+      "Worker brief " + status.toLowerCase(),
+      String(id),
+      "Running",
+      status,
+      pid,
+    );
+  }
+  function cancel(c: Context, pid: number, taskId: number, id: number) {
+    const row = lookup(pid, id);
+    if (!row || row.taskId !== taskId || row.status !== "Running") stale();
+    if (!s.access(c, pid)) {
+      if (row.actor !== c.actor.id)
+        throw new Invalid(
+          "Only the requester or an agent manager can cancel this brief.",
+          403,
+        );
+      check(c, "runAgents", pid);
+      check(c, "editTasks", pid);
+    }
+    finish(c, pid, id, "Cancelled", "Cancelled by a person. No brief saved.");
+    // Drain any in-flight Ollama call under the shared lock. Disconnecting
+    // the HTTP client would not confirm that generation had stopped.
+    return { id, status: "Cancelled" };
+  }
+  async function run(req: Request, c: Context, pid: number, input: Command) {
+    const session = c.actor.session;
+    const receipt = hash([session, input]);
+    function authorize(fresh: Context) {
+      if (
+        fresh.id !== c.id ||
+        fresh.actor.id !== c.actor.id ||
+        fresh.actor.session !== session
+      )
+        stale();
+      s.access(fresh, pid);
+      check(fresh, "runAgents", pid);
+      check(fresh, "editTasks", pid);
+    }
+    function replay() {
+      const prior = used(pid, input.requestId);
+      if (!prior) return;
+      if (input.op !== "confirmBrief" || prior.receipt !== receipt) stale();
+      return { id: prior.id, status: prior.status, resultId: prior.resultId };
+    }
+    function build(actor: Context, running?: number) {
+      authorize(actor);
+      const data = source(actor, pid, input);
+      const ai = s.settings(pid);
+      const attempt = input.retryOf ? lookup(pid, input.retryOf) : undefined;
+      if (
+        input.retryOf &&
+        (!attempt ||
+          attempt.taskId !== input.taskId ||
+          attempt.agentId !== input.agentId ||
+          attempt.snapshot !== data.snapshot ||
+          attempt.attempt >= 3 ||
+          !["Failed", "Cancelled", "Discarded"].includes(attempt.status) ||
+          db
+            .prepare("SELECT 1 FROM worker_briefs WHERE retryOf=? AND id<>?")
+            .get(input.retryOf, running ?? 0))
+      )
+        stale();
+      const last = db
+        .prepare(
+          "SELECT id,status FROM worker_briefs WHERE projectId=? AND taskId=? AND id<>? ORDER BY id DESC LIMIT 1",
+        )
+        .get(pid, input.taskId, running ?? 0) as
+        { id: number; status: State } | undefined;
+      if (
+        last?.status === "Running" ||
+        db
+          .prepare(
+            "SELECT 1 FROM worker_checklists WHERE projectId=? AND requestId=?",
+          )
+          .get(pid, input.requestId)
+      )
+        stale();
+      const scope = hash([
+        "brief",
+        pid,
+        actor.id,
+        actor.actor.id,
+        input.requestId,
+        data.snapshot,
+        data.latest,
+        data.base.noteSourceRevisions,
+        last,
+        input.notes,
+        input.includeDescription,
+        input.retryOf,
+        ai.revision,
+        ai.model,
+        data.payload,
+      ]);
+      return { ...data, scope, ai, attempt: (attempt?.attempt ?? 0) + 1 };
+    }
+    authorize(c);
+    const duplicate = replay();
+    if (duplicate) return duplicate;
+    const before = build(c);
+    const prompt = await s.provider.inspectContext(
+      before.ai.model,
+      before.payload,
+    );
+    const fresh = await s.refresh(req, c.id);
+    authorize(fresh);
+    const reserved = db
+      .transaction(() => {
+        const existing = replay();
+        if (existing) return { existing };
+        const next = build(fresh);
+        if (next.scope !== before.scope) stale();
+        const remaining = next.ai.dailyLimit - next.ai.used;
+        if (remaining <= 0)
+          throw new Invalid(
+            "The project's daily Ollama allowance is used up.",
+            429,
+          );
+        if (input.op === "previewBrief") {
+          const { ticket } = s.tickets.preview(session, next.scope, prompt);
+          return {
+            preview: {
+              ticket,
+              remaining,
+              content: prompt.content,
+              model: prompt.model,
+              attempt: next.attempt,
+              route: next.base.route,
+            },
+          };
+        }
+        s.checkIdle();
+        const expires = s.tickets.confirm(
+          session,
+          next.scope,
+          prompt,
+          input.ticket,
+        );
+        s.reserve(fresh, pid, next.ai);
+        const id = Number(
+          db
+            .prepare(
+              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?)`,
+            )
+            .run(
+              pid,
+              input.taskId,
+              next.base.inputs.planId,
+              input.requestId,
+              receipt,
+              c.actor.id,
+              c.actor.name,
+              input.agentId,
+              next.base.agent,
+              next.ai.model,
+              next.snapshot,
+              JSON.stringify(input.notes ?? []),
+              Date.now(),
+              input.retryOf ?? null,
+              next.attempt,
+            ).lastInsertRowid,
+        );
+        s.audit(
+          fresh,
+          "Worker brief requested",
+          String(id),
+          String(input.taskId),
+          input.agentId,
+          pid,
+        );
+        return { id, expires };
+      })
+      .immediate();
+    if (reserved.existing) return reserved.existing;
+    if (reserved.preview) return reserved.preview;
+    const id = reserved.id!;
+    occupied = true;
+    s.busy(true);
+    function validate(actor: Context) {
+      if (lookup(pid, id)?.status !== "Running") stale();
+      const now = build(actor, id);
+      if (now.scope !== before.scope) stale();
+      return now;
+    }
+    let validating = false;
+    try {
+      const model = await s.provider.prepare(prompt.model);
+      validating = true;
+      if (lookup(pid, id)?.status !== "Running") stale();
+      const verified = await s.provider.inspectContext(
+        prompt.model,
+        before.payload,
+      );
+      if (hash(verified) !== hash(prompt)) stale();
+      const ready = validate(await s.refresh(req, c.id));
+      if (reserved.expires === undefined || reserved.expires <= Date.now())
+        stale();
+      validating = false;
+      const draft = await model.generate(ready.payload, prompt);
+      const text = briefText.parse(draft.brief);
+      if (
+        draft.steps.length ||
+        draft.summary.length ||
+        draft.usage.provider !== "Ollama" ||
+        draft.usage.model !== prompt.model
+      )
+        throw new Error("Invalid brief");
+      const result = JSON.stringify({
+        ...ready.base,
+        brief: {
+          text,
+          usage: draft.usage,
+          settingsRevision: ready.ai.revision,
+          attemptId: id,
+        },
+      });
+      if (Buffer.byteLength(result) > 8192) throw new Error("Brief too large");
+      validating = true;
+      const final = await s.refresh(req, c.id);
+      return db
+        .transaction(() => {
+          const current = validate(final);
+          const resultId = Number(
+            db
+              .prepare(
+                `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result)
+ VALUES(?,?,?,?,?,?,?,?,?)`,
+              )
+              .run(
+                pid,
+                input.taskId,
+                current.base.inputs.planId,
+                input.requestId,
+                receipt,
+                current.snapshot,
+                c.actor.name,
+                Date.now(),
+                result,
+              ).lastInsertRowid,
+          );
+          finish(final, pid, id, "Completed", "", resultId);
+          return { id, status: "Completed", resultId };
+        })
+        .immediate();
+    } catch {
+      const live = lookup(pid, id);
+      if (live?.status === "Cancelled") return { id, status: "Cancelled" };
+      const reason = validating
+        ? "Access or context changed, or the preview expired. No brief saved."
+        : "Ollama did not return a valid brief. Check the model or shorten the request.";
+      if (live?.status === "Running")
+        db.transaction(() =>
+          finish(c, pid, id, validating ? "Discarded" : "Failed", reason),
+        ).immediate();
+      throw new Invalid(reason, validating ? 409 : 502);
+    } finally {
+      occupied = false;
+      s.busy(false);
+    }
+  }
+  return { history, cancel, used, run, occupied: () => occupied };
+}
