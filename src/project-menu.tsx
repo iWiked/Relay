@@ -2,6 +2,10 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   Columns3,
+  Archive,
+  Trash2,
+  CalendarDays,
+  GanttChart,
   Ellipsis,
   Inbox,
   LayoutDashboard,
@@ -16,6 +20,10 @@ export const tabs = [
   ["List", List],
   ["Board", Columns3],
   ["Backlog", Inbox],
+  ["Timeline", GanttChart],
+  ["Calendar", CalendarDays],
+  ["Archive", Archive],
+  ["Trash", Trash2],
 ] as const;
 type Tab = (typeof tabs)[number][0];
 type Anchor = { x: number; y: number; trigger: HTMLButtonElement };

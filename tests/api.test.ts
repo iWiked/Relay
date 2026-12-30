@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { snapshot, emptyFilters } from "../src/model";
 import { workspace } from "../server/api";
 
 import { providerConfig } from "../server/providers";
@@ -450,6 +451,31 @@ test("a comment-only member can post while the task and its revision stay unchan
     ).status,
     403,
   );
+  assert.equal(
+    (
+      await reviewer("tasks/batch", {
+        projectId: project.id,
+        tasks: [{ id: task.id, revision: 1 }],
+        action: "trash",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await reviewer(path + "/duplicate", { revision: 1, subtasks: true }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (
+      await reviewer(
+        "projects/" + project.id,
+        { revision: 1, columns: [] },
+        "PATCH",
+      )
+    ).status,
+    403,
+  );
   const state = await (await reviewer("workspace")).json();
   assert.deepEqual(state.permissions[project.id], ["view", "comment"]);
   assert.deepEqual(state.tasks, [task]);
@@ -548,6 +574,38 @@ test("verified accounts, single-use invitations, access restrictions and suspens
   assert.equal((await client(a, b)("join", { id, invite })).status, 200);
   assert.equal((await client(a, b)("join", { id, invite })).status, 403);
   assert.equal((await other("files/1")).status, 200);
+  const view = {
+    projectId: project.id,
+    mode: "Board",
+    name: "Mine",
+    filters: emptyFilters,
+  };
+  assert.equal((await other("views", view)).status, 200);
+  assert.equal((await (await owner("workspace")).json()).views.length, 0);
+  assert.equal(
+    (
+      await owner(
+        "tasks/" + task.id,
+        { revision: 1, owner: profile.user.email },
+        "PATCH",
+      )
+    ).status,
+    200,
+  );
+  const handle = "@" + profile.user.username;
+  await owner("tasks/" + task.id + "/comments", {
+    body: handle + " hello " + handle.toUpperCase(),
+  });
+  const inbox = snapshot.parse(await (await other("workspace")).json());
+  assert.equal(inbox.notifications.length, 2);
+  assert.equal(inbox.views.length, 1);
+  const note = { id: inbox.notifications[0].id };
+  assert.equal((await owner("notifications/read", note)).status, 404);
+  assert.equal((await other("notifications/read", note)).status, 200);
+  assert.equal(
+    (await (await other("workspace")).json()).notifications[0].seen,
+    1,
+  );
   const o = await (await owner("management")).json();
   const access = { ...o.projects[project.id], restricted: true };
   assert.equal(
@@ -555,9 +613,20 @@ test("verified accounts, single-use invitations, access restrictions and suspens
     200,
   );
   const hidden = await (await other("workspace")).json();
-  for (const key of ["projects", "tasks", "files", "comments", "activity"])
+  for (const key of [
+    "projects",
+    "tasks",
+    "files",
+    "comments",
+    "activity",
+    "inactive",
+    "views",
+    "notifications",
+  ])
     assert.deepEqual(hidden[key], []);
   assert.equal((await other("files/1")).status, 404);
+  assert.equal((await other("notifications/read", note)).status, 404);
+  assert.equal((await other("views", view)).status, 404);
   assert.equal(
     (await other("tasks/1", { revision: 1, title: "Changed" }, "PATCH")).status,
     404,
@@ -729,6 +798,13 @@ test("local import is explicit, one-time, and preserves legacy tasks and attachm
   assert.equal((await a.request("claim", { code: "test-claim" })).status, 409);
   const state = await (await a.request("workspace")).json();
   assert.equal(state.tasks[0].revision, 3);
+  assert.equal(state.tasks[0].state, "Active");
+  assert.deepEqual(state.projects[0].columns, [
+    "To Do",
+    "In Progress",
+    "Review",
+    "Done",
+  ]);
   assert.equal(state.activity[0].actor, "You");
   assert.equal(await (await a.request("files/1")).text(), "AB");
 });
@@ -1394,4 +1470,167 @@ test("Google sign-in preserves Relay two-factor protection on a linked account",
       .status,
     200,
   );
+});
+
+test("Phase 2.5 task lifecycle preserves links and history and rejects stale batches", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const call = a.request;
+  await call("projects", { name: "Orbit" });
+  await call("tasks", { projectId: 1, title: "Release" });
+  await call("tasks", {
+    projectId: 1,
+    title: "Notes",
+    parentId: 1,
+    dependencies: [1],
+  });
+  await call("tasks/1/comments", { body: "Check layouts" });
+  const first = { id: 1, revision: 1 },
+    second = { id: 2, revision: 1 };
+  const batch = (tasks: object[], action: string, changes?: object) =>
+    call("tasks/batch", { projectId: 1, tasks, action, changes });
+  const state = async () =>
+    snapshot.parse(await (await call("workspace")).json());
+  assert.equal(
+    (await batch([first, { ...second, revision: 2 }], "archive")).status,
+    409,
+  );
+  assert.equal((await state()).tasks.length, 2);
+  assert.equal((await batch([first], "archive")).status, 200);
+  assert.equal((await call("tasks/1/comments", { body: "late" })).status, 409);
+  assert.equal(
+    (await call("tasks/1", { revision: 2, title: "late" }, "PATCH")).status,
+    409,
+  );
+  let data = await state();
+  assert.equal(data.tasks[0].parentId, 1);
+  assert.equal(data.inactive[0].state, "Archived");
+  assert.equal((await batch([{ id: 1, revision: 2 }], "trash")).status, 200);
+  assert.equal((await state()).inactive[0].state, "Trash");
+  assert.equal((await batch([{ id: 1, revision: 3 }], "restore")).status, 200);
+  assert.equal(
+    (
+      await batch([{ id: 1, revision: 4 }, second], "edit", {
+        stage: "Review",
+        priority: "High",
+      })
+    ).status,
+    200,
+  );
+  data = await state();
+  assert.equal(data.inactive.length, 0);
+  assert.equal(data.comments[0].body, "Check layouts");
+  assert.deepEqual(
+    data.tasks.map((t) => t.stage),
+    ["Review", "Review"],
+  );
+  assert.ok(
+    data.activity.find(
+      (e) =>
+        e.taskId === 1 &&
+        e.details.includes("Medium") &&
+        e.details.includes("High"),
+    ),
+  );
+});
+test("Phase 2.5 duplicates remap nested links and workflows migrate occupied columns", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const call = a.request;
+  await call("projects", { name: "Orbit" });
+  await call("tasks", { projectId: 1, title: "Release", stage: "Review" });
+  await call("tasks", {
+    projectId: 1,
+    title: "Notes",
+    parentId: 1,
+    dependencies: [1],
+  });
+  await call("tasks", {
+    projectId: 1,
+    title: "Draft",
+    parentId: 2,
+    dependencies: [1, 2],
+  });
+  await call("tasks/1/comments", { body: "Private draft" });
+  const state = async () =>
+    snapshot.parse(await (await call("workspace")).json());
+  const duplicate = () =>
+    call("tasks/1/duplicate", { revision: 1, subtasks: true });
+  assert.equal((await duplicate()).status, 201);
+  let data = await state();
+  assert.equal(data.tasks.length, 6);
+  assert.equal(data.tasks[3].title, "Copy of Release");
+  assert.deepEqual(data.tasks[5].dependencies, [4, 5]);
+  assert.equal(data.tasks[5].parentId, 5);
+  assert.equal(data.comments.length, 1);
+  assert.equal(
+    (
+      await call("views", {
+        projectId: 1,
+        mode: "Board",
+        name: "Review work",
+        filters: { ...emptyFilters, status: "Review" },
+      })
+    ).status,
+    200,
+  );
+  const workflow = (columns: object[]) =>
+    call("projects/1", { revision: 1, columns }, "PATCH");
+  assert.equal((await workflow([])).status, 409);
+  assert.equal((await workflow([{ name: "done", from: null }])).status, 400);
+  assert.equal(
+    (
+      await workflow([
+        { name: "QA", from: "Review" },
+        { name: "Ready", from: null },
+      ])
+    ).status,
+    200,
+  );
+  data = await state();
+  assert.deepEqual(data.projects[0].columns, ["To Do", "QA", "Ready", "Done"]);
+  assert.equal(data.tasks[3].stage, "QA");
+  assert.equal(data.views[0].filters.status, "QA");
+  assert.equal((await duplicate()).status, 409);
+  assert.equal(
+    (await call("tasks", { projectId: 1, title: "Other", stage: "Review" }))
+      .status,
+    400,
+  );
+  assert.equal(
+    (await call("tasks", { projectId: 1, title: "Other", stage: "Ready" }))
+      .status,
+    201,
+  );
+});
+
+test("Phase 2.5 batches roll back late validation failures and cannot cross project boundaries", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  for (const name of ["One", "Two"]) await a.request("projects", { name });
+  for (const projectId of [1, 1, 2])
+    await a.request("tasks", {
+      projectId,
+      title: "Work",
+      start: projectId === 1 ? "2026-04-01" : "",
+    });
+  await a.request("tasks/2", { revision: 1, start: "2026-04-12" }, "PATCH");
+  const batch = (id: number, revision: number) =>
+    a.request("tasks/batch", {
+      action: "edit",
+      projectId: 1,
+      tasks: [
+        { id: 1, revision: 1 },
+        { id, revision },
+      ],
+      changes: { due: "2026-04-04" },
+    });
+  assert.equal((await batch(2, 2)).status, 400);
+  assert.equal((await batch(3, 1)).status, 404);
+  const { tasks, activity } = snapshot.parse(
+    await (await a.request("workspace")).json(),
+  );
+  assert.equal(tasks[0].revision, 1);
+  assert.equal(tasks[0].due, "");
+  assert.equal(activity.length, 6);
 });

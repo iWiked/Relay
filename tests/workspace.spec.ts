@@ -1,12 +1,32 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIRequestContext } from "@playwright/test";
+// Browser tests share the same loopback address. Respect Better Auth's
+// sign-in cooldown when creating a fixture session, including after worker restarts.
+async function fixtureSignIn(
+  request: APIRequestContext,
+  email: string,
+  password: string,
+) {
+  const signIn = () =>
+    request.post("/api/auth/sign-in/email", {
+      headers: { origin: "http://127.0.0.1:4389" },
+      data: { email, password },
+    });
+  const first = await signIn();
+  if (first.status() !== 429) return first;
+  const seconds = Number(first.headers()["x-retry-after"]);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 10) return first;
+  await new Promise((resolve) => setTimeout(resolve, seconds * 1000 + 100));
+  return signIn();
+}
 let login: Awaited<
   ReturnType<import("@playwright/test").BrowserContext["cookies"]>
 >;
 test.beforeAll(async ({ request }) => {
-  const res = await request.post("/api/auth/sign-in/email", {
-    headers: { origin: "http://127.0.0.1:4389" },
-    data: { email: "tester@example.org", password: "test-only-784512" },
-  });
+  const res = await fixtureSignIn(
+    request,
+    "tester@example.org",
+    "test-only-784512",
+  );
   expect(res.ok()).toBeTruthy();
   login = (await request.storageState()).cookies;
 });
@@ -631,4 +651,242 @@ test("board links span columns, remain navigable when filtered and reflect compl
   await expect(
     page.getByRole("button", { name: /Subtasks of .*2 of 2 done/ }),
   ).toBeVisible();
+});
+
+test("Phase 2.5 custom board, batch edits, history, recoverable trash and duplication", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await field("Project name").fill("Recovery");
+  await btn("Create project").click();
+  await expect(page.getByRole("heading", { name: "Recovery" })).toBeVisible();
+  await btn("Project settings").click();
+  await page.getByText("Board columns").click();
+  await btn("Add column").click();
+  await field("Column 3").fill("Ready  now");
+  await btn("Move column 3 up").click();
+  await btn("Save changes").click();
+  await btn("Add task to Ready now").click();
+  await expect(
+    page.getByRole("combobox", { name: "Status", exact: true }),
+  ).toHaveValue("Ready  now");
+  await field("Title").fill("Ship release");
+  await btn("Create task").click();
+  const title = page.getByText("Ship release", { exact: true });
+  await title.click();
+  await field("Subtask title").fill("Release notes");
+  await btn("Add subtask").click();
+  await expect(
+    page
+      .getByRole("dialog")
+      .getByRole("button", { name: /Release notes To Do/ }),
+  ).toBeVisible();
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route(
+    "**/duplicate",
+    async (route) => {
+      await held;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  const pending = page.waitForRequest("**/duplicate");
+  await btn("Duplicate").click();
+  await pending;
+  try {
+    await field("Title").focus();
+    await page.keyboard.insertText("late edit");
+    await expect(field("Title")).toHaveValue("Ship release");
+  } finally {
+    release();
+  }
+  await expect(
+    page
+      .getByRole("region", { name: "Ready" })
+      .getByText("Copy of Ship release", { exact: true }),
+  ).toBeVisible();
+  await tab("List").click();
+  await expect(page.getByRole("row")).toHaveCount(5);
+  await btn("Filters").click();
+  await field("status filter").selectOption({ value: "Ready  now" });
+  await expect(page.getByRole("row")).toHaveCount(3);
+  await btn("Clear").click();
+  await field("Select all visible tasks").check();
+  await field("Bulk status").selectOption({ value: "Ready  now" });
+  await field("Bulk priority").selectOption("Urgent");
+  await field("Bulk status").selectOption("Done");
+  await btn("Apply changes").click();
+  await expect(
+    page.getByRole("table").getByText("Urgent", { exact: true }),
+  ).toHaveCount(4);
+  await page.getByRole("button", { name: /REC-\d+ Ship release/ }).click();
+  await page.getByText(/Activity and history/).click();
+  await expect(page.getByText(/Medium → Urgent/)).toBeVisible();
+  await btn("Archive").click();
+  await expect(page.getByRole("row")).toHaveCount(4);
+  await tab("Archive").click();
+  await page.getByRole("button", { name: /Ship release/ }).click();
+  await expect(field("Title")).toBeDisabled();
+  page.once("dialog", (d) => d.accept());
+  await btn("Move to trash").click();
+  await expect(page.getByText("Archive is empty")).toBeVisible();
+  await tab("Trash").click();
+  await field("Select all visible tasks").check();
+  await btn("Restore").click();
+  await expect(page.getByText("Trash is empty")).toBeVisible();
+  await page.reload();
+  await expect(
+    page
+      .getByRole("region", { name: "Done" })
+      .getByRole("button", { name: /^REC-\d+ Urgent priority Ship release/ }),
+  ).toBeVisible();
+  await tab("Summary").click();
+  await expect(page.getByText("4 of 4 completed")).toBeVisible();
+});
+test("Phase 2.5 saved filters, workspace search, shortcuts and mobile schedule", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  await page.goto("/");
+  await expect(btn("New task")).toBeVisible();
+  await page.keyboard.press("n");
+  await field("Title").fill("Portfolio snapshot");
+  await field("Labels").fill("Portfolio");
+  await field("Start date").fill("2029-03-31");
+  await field("Due date").fill("2029-04-02");
+  await btn("Create task").click();
+  await btn("Filters").click();
+  await field("label filter").selectOption("Portfolio");
+  await field("View name").fill("Portfolio work");
+  await btn("Save view").click();
+  await expect(btn("Portfolio work")).toBeVisible();
+  await page.reload();
+  await btn("Portfolio work").click();
+  await expect(
+    page.getByText("Portfolio snapshot", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Test offline sync")).toHaveCount(0);
+  await btn("Remove view Portfolio work").click();
+  await expect(btn("Portfolio work")).toHaveCount(0);
+  await page.keyboard.press("/");
+  await field("Search all projects").fill("Audit the landing page");
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Audit the landing page/ })
+    .click();
+  await expect(field("Title")).toHaveValue("Audit the landing page");
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await tab("Calendar").click();
+  const jump = field("Jump to month");
+  // Simulate a browser that falls back to text for type=month.
+  await jump.evaluate((input) => input.setAttribute("type", "text"));
+  await jump.fill("2029-");
+  await expect(jump).toHaveAttribute("value", "2029-");
+  await expect(jump).toHaveAttribute("aria-invalid", "true");
+  // React restores the native type after each render in Chromium.
+  await jump.evaluate((input) => input.setAttribute("type", "text"));
+  await jump.fill("2029-13");
+  await expect(jump).toHaveAttribute("aria-invalid", "true");
+  await jump.fill("2029-04");
+  await expect(
+    page.locator(".calendar button").filter({ hasText: "Portfolio snapshot" }),
+  ).toHaveCount(2);
+  await btn("Previous month").click();
+  await expect(
+    page.locator(".calendar button").filter({ hasText: "Portfolio snapshot" }),
+  ).toHaveCount(1);
+  await tab("Timeline").click();
+  await field("Jump to month").fill("2029-04");
+  await expect(
+    page.locator(".timeline").getByText(/Portfolio snapshot/),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page
+    .locator(".timeline button")
+    .filter({ hasText: "Portfolio snapshot" })
+    .click();
+  await expect(field("Title")).toHaveValue("Portfolio snapshot");
+});
+
+test("Phase 2.5 mentions open the correct task and stay read after reload", async ({
+  page,
+  request,
+}) => {
+  const sender = await fixtureSignIn(
+    request,
+    "colleague@example.org",
+    "test-only-947231",
+  );
+  if (sender.status() === 429)
+    throw new Error("Mention fixture sign-in still rate limited after setup");
+  expect(sender.status()).toBe(200);
+  const org = await request.post("/api/organizations", {
+    data: { name: "Planning group", kind: "Standard" },
+  });
+  expect(org.ok()).toBeTruthy();
+  const { id } = await org.json();
+  const headers = { "x-workspace": String(id) };
+  const invite = await request.post("/api/manage", {
+    headers,
+    data: { op: "invite", role: "Member", email: "tester@example.org" },
+  });
+  expect(invite.ok()).toBeTruthy();
+  const me = await (await page.request.get("/api/me")).json();
+  const joined = await page.request.post("/api/join", {
+    data: {
+      id,
+      invite: me.invitations.find((i: { id: number }) => i.id === id).invite,
+    },
+  });
+  expect(joined.ok()).toBeTruthy();
+  const project = await request.post("/api/projects", {
+    headers,
+    data: { name: "Planning" },
+  });
+  const task = await request.post("/api/tasks", {
+    headers,
+    data: {
+      projectId: (await project.json()).id,
+      title: "Review release plan",
+    },
+  });
+  const original = await task.json();
+  const comment = await request.post(
+    "/api/tasks/" + original.id + "/comments",
+    { headers, data: { body: "Please review @" + me.user.username } },
+  );
+  expect(comment.ok()).toBeTruthy();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+  await page.getByRole("button", { name: /Planning group/ }).click();
+  const bell = page.getByRole("button", { name: "Notifications", exact: true });
+  await expect(bell).toHaveText("1");
+  await bell.click();
+  const alert = page.getByRole("button", { name: /New .*mentioned you on/ });
+  await expect(alert).toContainText("Review release plan");
+  const updated = await request.patch("/api/tasks/" + original.id, {
+    headers,
+    data: { revision: original.revision, title: "Review revised plan" },
+  });
+  expect(updated.ok()).toBeTruthy();
+  await alert.click();
+  await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
+    "Review revised plan",
+  );
+  await page.reload();
+  await expect(bell).toHaveText("");
+  await bell.click();
+  await expect(
+    page.getByRole("button", { name: /mentioned you on/ }),
+  ).not.toContainText("New ·");
 });

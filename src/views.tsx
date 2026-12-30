@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   CalendarDays,
   Plus,
@@ -6,27 +6,30 @@ import {
   MessageSquare,
   ListChecks,
   Link2,
-  Search,
-  SlidersHorizontal,
-  ArrowUpDown,
   Inbox,
   CornerDownRight,
   ChevronDown,
 } from "lucide-react";
 import {
-  columns,
   priorities,
-  stages,
+  type Project,
   type Stage,
   type Task,
   type Workspace,
 } from "./model";
-import { Avatar, Status, Priority, Tag, shortDate } from "./ui";
+import type { Change } from "./editor";
+import { Bulk } from "./task-actions";
+import { useFilters } from "./filters";
+import { Schedule } from "./schedule";
+import { stageColor, Avatar, Status, Priority, Tag, shortDate } from "./ui";
 
 type ViewProps = { data: Workspace; tasks: Task[]; open: (t: Task) => void };
 type BoardProps = ViewProps & {
   canCreate: boolean;
   mode: string;
+  change: Change;
+  busy: boolean;
+  project: Project;
   create: (stage: Stage) => void;
   move: (t: Task, s: Stage) => Promise<void>;
 };
@@ -183,128 +186,58 @@ export function Tasks({
   create,
   move,
   canCreate,
+  project,
+  change,
+  busy,
 }: BoardProps) {
-  const [search, setSearch] = useState("");
-  const [priority, setPriority] = useState("");
-  const [owner, setOwner] = useState("");
-  const [filters, setFilters] = useState(false);
-  const [sort, setSort] = useState("");
+  const columns = project?.columns ?? [];
+  const inactive = mode === "Archive" || mode === "Trash";
+  const selectable =
+    (mode === "List" || mode === "Backlog" || inactive) &&
+    data.permissions[project.id].includes("editTasks");
+  const [selection, select] = useState<number[]>([]);
+  // A refresh may replace task revisions or permissions. Require a fresh selection.
+  useEffect(() => select([]), [data]);
   const [over, setOver] = useState<Stage>();
   const board = mode === "Board";
   const backlog = mode === "Backlog";
   const source = tasks.filter((t) =>
     board ? t.stage !== "Backlog" : backlog ? t.stage === "Backlog" : true,
   );
-  const names = [...new Set(source.map((t) => t.owner).filter(Boolean))];
-  if (owner && !names.includes(owner)) names.push(owner);
-  const filtered = source.filter(
-    (t) =>
-      (!priority || t.priority === priority) &&
-      (!owner || t.owner === owner) &&
-      [t.title, t.key, t.team, t.owner, ...t.labels, t.description]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.toLowerCase().trim()),
+  const { filtered, active, tools } = useFilters(
+    source,
+    data,
+    project,
+    mode,
+    change,
+    busy,
+    () => select([]),
   );
-  if (sort === "Priority")
-    filtered.sort(
-      (a, b) => priorities.indexOf(a.priority) - priorities.indexOf(b.priority),
-    );
-  if (sort === "Due date")
-    filtered.sort((a, b) => (a.due || "z").localeCompare(b.due || "z"));
-  if (sort === "Newest") filtered.sort((a, b) => b.id - a.id);
-  const active = Boolean(owner || priority || search);
+  const selected = filtered.filter((t) => selection.includes(t.id));
+  const all = selected.length > 0 && selected.length === filtered.length;
   return (
     <>
-      <div className="tools">
-        <label className="search">
-          <Search />
-          <input
-            placeholder="Search tasks"
-            aria-label="Search tasks"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </label>
-        {names.length > 0 && (
-          <div className="people">
-            {names.slice(0, 5).map((n) => (
-              <button
-                key={n}
-                aria-pressed={owner === n}
-                aria-label={"Filter by " + n}
-                onClick={() => setOwner(n === owner ? "" : n)}
-              >
-                <Avatar name={n} />
-              </button>
-            ))}
-          </div>
-        )}
-        <button
-          className={
-            "outline " + (filters || priority || owner ? "selected" : "")
-          }
-          onClick={() => setFilters(!filters)}
-          aria-expanded={filters}
-        >
-          <SlidersHorizontal />
-          Filters{(priority || owner) && " •"}
-        </button>
-        {active && (
-          <button
-            className="text"
-            onClick={() => {
-              setPriority("");
-              setOwner("");
-              setSearch("");
-            }}
-          >
-            Clear
-          </button>
-        )}
-        <label className="sort outline">
-          <ArrowUpDown />
-          {sort || "Sort"}
-          <select
-            aria-label="Sort tasks"
-            value={sort}
-            onChange={(e) => setSort(e.target.value)}
-          >
-            <option value="">Default order</option>
-            {["Priority", "Due date", "Newest"].map((s) => (
-              <option key={s}>{s}</option>
-            ))}
-          </select>
-        </label>
-      </div>
-      {filters && (
-        <div className="filters">
-          <select
-            aria-label="Priority filter"
-            value={priority}
-            onChange={(e) => setPriority(e.target.value)}
-          >
-            <option value="">All priorities</option>
-            {priorities.map((p) => (
-              <option key={p}>{p}</option>
-            ))}
-          </select>
-          <select
-            aria-label="Owner filter"
-            value={owner}
-            onChange={(e) => setOwner(e.target.value)}
-          >
-            <option value="">All owners</option>
-            {names.map((p) => (
-              <option key={p}>{p}</option>
-            ))}
-          </select>
-        </div>
+      {tools}
+      {selectable && selected.length > 0 && (
+        <Bulk
+          project={project}
+          assign={data.permissions[project.id].includes("assignTasks")}
+          {...{ selected, change, busy }}
+          finish={() => select([])}
+        />
       )}
       {active && !filtered.length ? (
         <div className="empty">No matching tasks</div>
+      ) : mode === "Calendar" || mode === "Timeline" ? (
+        <Schedule tasks={filtered} mode={mode} open={open} />
       ) : board ? (
-        <div className="board">
+        <div
+          className="board"
+          style={{
+            gridTemplateColumns:
+              "repeat(" + columns.length + ", var(--lane-width))",
+          }}
+        >
           {columns.map((stage) => {
             const items = filtered.filter((t) => t.stage === stage);
             return (
@@ -365,6 +298,19 @@ export function Tasks({
           <table>
             <thead>
               <tr>
+                {selectable && (
+                  <th>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible tasks"
+                      checked={all}
+                      disabled={busy}
+                      onChange={() =>
+                        select(all ? [] : filtered.map((t) => t.id))
+                      }
+                    />
+                  </th>
+                )}
                 {[
                   "Task",
                   "Status",
@@ -380,6 +326,23 @@ export function Tasks({
             <tbody>
               {filtered.map((t) => (
                 <tr key={t.id} onClick={() => open(t)}>
+                  {selectable && (
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={"Select " + t.key}
+                        checked={selection.includes(t.id)}
+                        disabled={busy}
+                        onChange={(e) =>
+                          select(
+                            e.target.checked
+                              ? [...selection, t.id]
+                              : selection.filter((id) => id !== t.id),
+                          )
+                        }
+                      />
+                    </td>
+                  )}
                   <td>
                     <button className="taskName">
                       <small>{t.key}</small>
@@ -428,15 +391,22 @@ export function Tasks({
         </div>
       ) : (
         <div className="empty">
-          <Inbox /> {backlog ? "Your backlog is empty" : "No tasks yet"}{" "}
-          <button
-            className="outline"
-            disabled={!canCreate}
-            onClick={() => create(backlog ? "Backlog" : "To Do")}
-          >
-            <Plus />
-            Add task
-          </button>
+          <Inbox />{" "}
+          {inactive
+            ? mode + " is empty"
+            : backlog
+              ? "Your backlog is empty"
+              : "No tasks yet"}{" "}
+          {!inactive && (
+            <button
+              className="outline"
+              disabled={!canCreate}
+              onClick={() => create(backlog ? "Backlog" : "To Do")}
+            >
+              <Plus />
+              Add task
+            </button>
+          )}
         </div>
       )}
     </>
@@ -452,14 +422,18 @@ export function Summary({
   const done = tasks.filter((t) => t.stage === "Done").length;
   const percent = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
   let edge = 0;
-  const groups = stages.map((s, i) => {
+  const stages = [
+    "Backlog",
+    ...data.projects.find((p) => p.id === projectId)!.columns,
+  ];
+  const groups = stages.map((s) => {
     const count = tasks.filter((t) => t.stage === s).length;
     const start = edge;
     edge += (count * 100) / (tasks.length || 1);
     return {
       s,
       count,
-      slice: "var(--s" + i + ") " + start + "% " + edge + "%",
+      slice: "var(--s" + stageColor(s) + ") " + start + "% " + edge + "%",
     };
   });
   const history = data.activity

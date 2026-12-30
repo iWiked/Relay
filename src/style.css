@@ -463,7 +463,7 @@ textarea::placeholder {
 }
 .board {
   display: grid;
-  grid-template-columns: repeat(4, minmax(232px, 1fr));
+  --lane-width: minmax(232px, 1fr);
   overflow: auto;
   gap: 16px;
   align-items: stretch;

@@ -190,7 +190,7 @@ footer {
   }
   .board {
     gap: 11px;
-    grid-template-columns: repeat(4, minmax(205px, 1fr));
+    --lane-width: minmax(205px, 1fr);
   }
   .card {
     --card-pad: 12px;
@@ -218,7 +218,7 @@ footer {
     grid-template-columns: minmax(0, 1fr);
   }
   .board {
-    grid-template-columns: repeat(4, min(78vw, 280px));
+    --lane-width: min(78vw, 280px);
     scroll-snap-type: x proximity;
   }
   .lane {

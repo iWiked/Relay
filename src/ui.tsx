@@ -40,13 +40,17 @@ export function Avatar({ name }: { name: string }) {
     </span>
   );
 }
+export function stageColor(stage: string) {
+  const index = (stages as readonly string[]).indexOf(stage);
+  return index < 0 ? 2 : index;
+}
 export function Status({ stage }: { stage: Stage }) {
-  const Icon = [CircleDashed, Circle, Clock3, CircleDot, CircleCheck][
-    stages.indexOf(stage)
-  ];
+  const index = (stages as readonly string[]).indexOf(stage);
+  const Icon =
+    [CircleDashed, Circle, Clock3, CircleDot, CircleCheck][index] ?? CircleDot;
   return (
     <span className="status">
-      <Icon className={"s" + stages.indexOf(stage)} />
+      <Icon className={"s" + stageColor(stage)} />
       {stage}
     </span>
   );

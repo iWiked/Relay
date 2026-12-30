@@ -29,6 +29,18 @@ The server binds to loopback. Use `npm run build` then `npm start` to serve comp
 - Open a subtask's parent from the strip above the card title. Expand **Subtasks** on a parent card to see progress and open children across stages, including the backlog. Filters affect which cards appear on the board. Completion counts include all direct children.
 - Press Enter in task or project text fields to save. Shift+Enter adds a line to a description or goal. In **Comment** and **Subtask title**, Enter submits only that entry and keeps the editor open.
 
+## Task management
+
+- Open a task for **Task actions** and **Activity and history**. Archive completed work or move it to Trash. Both tabs let editors restore the original task with the same ID, status, comments and files. These changes affect only the selected tasks. Inactive tasks stay readable to project viewers and are excluded from active totals and blockers. Trash has no automatic purge.
+- **Duplicate** copies saved fields and optionally the active subtask tree. Links within the copy point to the new tasks. Other active links stay connected to their originals. Inactive links, comments, files and history stay behind. Copies use the current creator and only keep assignments when permitted.
+- Select rows in **List** or **Backlog** to change priority, owner, due date or status together. Bulk actions and copies support up to 200 tasks. Use a member email for a shared workspace owner. A conflict cancels the entire edit. Reload before retrying.
+- **Project settings → Board columns** lets project editors create, rename and reorder up to ten intermediate stages. To Do and Done mark the start and finish. Backlog stays separate. To remove a column, move its tasks first, including any in Archive and Trash.
+- **Filters** supports status, priority, owner, team, label, due dates and blockers. Save a private view by name for the current project tab. Reuse the name to update it. **Timeline** and **Calendar** show the selected month, including tasks spanning multiple days. A single date schedules one day.
+- Press `/` or `Ctrl+K` / `⌘K` to search active tasks across accessible projects in this workspace. Press `N` for a task or `?` for shortcuts outside of forms and dialogs.
+- Mention a teammate with `@username` in a comment. Mentions and assignments appear in the recipient's in-app bell when they have project access. Open the bell to refresh and select a notification to mark it read. Self-notifications are skipped. There is no push or email delivery for these alerts.
+
+On startup, Relay updates older databases automatically. Existing tasks start active. Historical events are retained, with field changes recorded from this version onward. Back up the stopped server's `.data` directory before upgrading.
+
 ## Configuration and data
 
 Usernames are unique across Relay, case-insensitive and stored in lowercase. Use 3–24 letters, digits or underscores and start with a letter. Existing and social accounts get a generated username. Change it under **Account security** in the sidebar. Memberships and existing assignments survive renames.

@@ -19,6 +19,8 @@ import {
 import "@fontsource-variable/inter/index.css";
 import "./style.css";
 import "./dialog.css";
+import "./planning.css";
+import { WorkspaceTools } from "./workspace-tools";
 import { snapshot, type Project, type Task, type Workspace } from "./model";
 import { Avatar, Modal, ProjectIcon } from "./ui";
 import { Tasks, Summary } from "./views";
@@ -75,6 +77,12 @@ function App({ s }: { s: Session }) {
   }
   const [dialog, setDialog] = useState<Dialog>();
   const [side, toggle] = useState(() => window.innerWidth > 800);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 800px)");
+    const resize = () => toggle(!narrow.matches);
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
   const [favorites, favorite] = useState(
     () =>
       new Set(
@@ -148,11 +156,21 @@ function App({ s }: { s: Session }) {
       ? "Home"
       : requestedPage;
   const inProject = page !== "Home" && page !== "My tasks";
-  const tasks = data.tasks.filter((t) =>
+  const source =
+    page === "Archive" || page === "Trash"
+      ? data.inactive.filter(
+          (t) => t.state === (page === "Archive" ? "Archived" : "Trash"),
+        )
+      : data.tasks;
+  const tasks = source.filter((t) =>
     page === "My tasks"
       ? t.owner === (personal ? "You" : profile.user.email)
       : t.projectId === project?.id,
   );
+  const editing = dialog?.type === "task" ? dialog.edit.task : undefined;
+  const editProject = editing
+    ? data.projects.find((p) => p.id === editing.projectId)
+    : project;
   const starred = favorites.has(projectId);
   const canCreate = org.allowed.includes("createProjects");
   const canTask =
@@ -355,6 +373,17 @@ function App({ s }: { s: Session }) {
           </button>
           <ChevronRight />
           <strong>{inProject ? project.name : page}</strong>
+          <WorkspaceTools
+            data={data}
+            busy={busy || needsRefresh}
+            change={change}
+            open={open}
+            space={space}
+            refresh={setData}
+            load={load}
+            canCreate={canTask}
+            create={() => create(page === "Backlog" ? "Backlog" : "To Do")}
+          />
           {page === "Home" || !project ? (
             <button
               disabled={!canCreate}
@@ -454,12 +483,15 @@ function App({ s }: { s: Session }) {
             </>
           ) : (
             <Tasks
-              key={projectId + page}
+              key={projectId + page + JSON.stringify(project?.columns)}
               data={data}
               tasks={tasks}
               canCreate={canTask}
               open={open}
               mode={page}
+              change={change}
+              busy={busy}
+              project={project}
               create={create}
               move={async (t, stage) => {
                 await change(
@@ -485,12 +517,12 @@ function App({ s }: { s: Session }) {
           busy={busy}
           error={error}
           close={close}
-          save={async (name, goal, access) => {
+          save={async (name, goal, access, columns) => {
             const p = dialog.project;
             const result = await change(
               p ? "projects/" + p.id : "projects",
               p
-                ? { name, goal, revision: p.revision }
+                ? { name, goal, columns, revision: p.revision }
                 : { name, goal, ...access },
               p ? "PATCH" : "POST",
             );
@@ -514,23 +546,27 @@ function App({ s }: { s: Session }) {
           }}
         />
       )}
-      {dialog?.type === "task" && (
-        <Editor
-          key={dialog.edit.task?.id ?? "new"}
-          project={
-            data.projects.find((p) => p.id === dialog.edit.task?.projectId) ??
-            project
-          }
-          data={data}
-          s={s}
-          edit={dialog.edit}
-          open={open}
-          close={close}
-          change={change}
-          busy={busy}
-          error={error}
-        />
-      )}
+      {dialog?.type === "task" &&
+        (!editProject ? (
+          <Modal title="Task unavailable" close={close}>
+            <p className="stack" role="alert">
+              You no longer have access to this project.
+            </p>
+          </Modal>
+        ) : (
+          <Editor
+            key={dialog.edit.task?.id ?? "new"}
+            project={editProject}
+            data={data}
+            s={s}
+            edit={dialog.edit}
+            open={open}
+            close={close}
+            change={change}
+            busy={busy}
+            error={error}
+          />
+        ))}
       {needsRefresh && (
         <Modal title="Changes saved">
           <div className="stack">

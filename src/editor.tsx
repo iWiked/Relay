@@ -10,13 +10,14 @@ import {
 import {
   defaults,
   priorities,
-  stages,
+  type WorkflowInput,
   taskFields,
   type Task,
   type Workspace,
   type Project,
   type TaskFields,
 } from "./model";
+import { Workflow, TaskActions, History } from "./task-actions";
 import { Modal, Status } from "./ui";
 
 export type Change = (
@@ -110,10 +111,15 @@ export function ProjectEditor({
     name: string,
     goal: string,
     access: { visibility: string; restricted: boolean },
+    columns: WorkflowInput,
   ) => void;
   error: string;
   busy: boolean;
 }) {
+  const [columns, setColumns] = useState<WorkflowInput>(
+    () =>
+      project?.columns.slice(1, -1).map((name) => ({ name, from: name })) ?? [],
+  );
   const [visibility, setVisibility] = useState(
     org.kind === "Personal" || org.settings.forcePrivate
       ? "Private"
@@ -138,7 +144,7 @@ export function ProjectEditor({
         onSubmit={(e) => {
           e.preventDefault();
           if (busy) return;
-          save(name, goal, { visibility, restricted });
+          save(name, goal, { visibility, restricted }, columns);
         }}
       >
         <label>
@@ -165,6 +171,7 @@ export function ProjectEditor({
         <small id="project-enter" className="enterHint">
           Enter to save · Shift+Enter for a new line
         </small>
+        {project && <Workflow rows={columns} set={setColumns} />}
         {!project && org.kind !== "Personal" && (
           <>
             <label>
@@ -251,7 +258,9 @@ export function Editor({
   const t = edit.task;
   const can = (action: string) =>
     data.permissions[project.id]?.includes(action);
-  const editable = can(t ? "editTasks" : "createTasks");
+  const active = !t || t.state === "Active";
+  const stages = ["Backlog", ...project.columns];
+  const editable = active && can(t ? "editTasks" : "createTasks");
   const assignable = editable && can("assignTasks");
   const [initial] = useState(() =>
     t ? taskFields.strip().parse(t) : { ...defaults, ...edit.initial },
@@ -265,19 +274,25 @@ export function Editor({
   const [copied, copy] = useState(false);
   const fields = {
     ...draft,
-    labels: [
-      ...new Set(
-        labels
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      ),
-    ],
+    labels:
+      labels === initial.labels.join(", ")
+        ? initial.labels
+        : [
+            ...new Set(
+              labels
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean),
+            ),
+          ],
   };
-  const peers = data.tasks.filter(
+  const linked = data.inactive.filter(
+    (p) => p.id === initial.parentId || initial.dependencies.includes(p.id),
+  );
+  const peers = [...data.tasks, ...linked].filter(
     (p) => p.projectId === project.id && p.id !== t?.id,
   );
-  const children = peers.filter((p) => p.parentId === t?.id);
+  const children = data.tasks.filter((p) => p.parentId === t?.id);
   const parent = peers.find((p) => p.id === draft.parentId);
   const owners =
     s.org.kind !== "Personal"
@@ -290,15 +305,12 @@ export function Editor({
             ...data.tasks.map((p) => p.owner).filter(Boolean),
           ]),
         ].map((value) => ({ value, label: value }));
+  const dirty =
+    JSON.stringify(fields) !== JSON.stringify(initial) ||
+    !!comment ||
+    !!subtask;
   function leave(action: () => void) {
-    if (
-      !busy &&
-      ((JSON.stringify(fields) === JSON.stringify(initial) &&
-        !comment &&
-        !subtask) ||
-        confirm("Discard your unsaved changes?"))
-    )
-      action();
+    if (!busy && (!dirty || confirm("Discard your unsaved changes?"))) action();
   }
   function field(
     key: "title" | "owner" | "team" | "due" | "start" | "description",
@@ -310,6 +322,16 @@ export function Editor({
         set({ ...draft, [key]: e.currentTarget.value }),
     };
   }
+  // Task actions close the editor on success. Lock drafts for their whole request,
+  // while keeping quick-entry submissions independent.
+  const taskAction: Change = async (...args) => {
+    setSaving(true);
+    try {
+      return await change(...args);
+    } finally {
+      setSaving(false);
+    }
+  };
   async function save(e: FormEvent) {
     e.preventDefault();
     if (busy || saving) return;
@@ -362,6 +384,9 @@ export function Editor({
       >
         <div className="editBody">
           <div className="stack mainFields">
+            {!active && (
+              <p className="notice">{t?.state} · Restore to make changes</p>
+            )}
             <label>
               Title
               <input
@@ -412,7 +437,7 @@ export function Editor({
                     kind="subtask"
                     value={subtask}
                     setValue={setSubtask}
-                    disabled={!can("createTasks")}
+                    disabled={!active || !can("createTasks")}
                     busy={busy}
                     submit={async () => {
                       notify("");
@@ -451,7 +476,7 @@ export function Editor({
                     <input
                       type="file"
                       aria-label="Attach file"
-                      disabled={busy || !can("attach")}
+                      disabled={!active || busy || !can("attach")}
                       onChange={async (e) => {
                         const input = e.target;
                         const file = input.files?.[0];
@@ -471,6 +496,11 @@ export function Editor({
                 </section>
                 <section>
                   <h3>Comments</h3>
+                  {active && can("comment") && s.org.kind !== "Personal" && (
+                    <small>
+                      Use @username to notify a member with project access.
+                    </small>
+                  )}
                   {data.comments
                     .filter((c) => c.taskId === t.id)
                     .map((c) => (
@@ -484,7 +514,7 @@ export function Editor({
                     kind="comment"
                     value={comment}
                     setValue={setComment}
-                    disabled={!can("comment")}
+                    disabled={!active || !can("comment")}
                     busy={busy}
                     submit={async () => {
                       notify("");
@@ -499,6 +529,7 @@ export function Editor({
                     }}
                   />
                 </section>
+                <History task={t} data={data} />
                 <section>
                   <h3>
                     <GitBranch />
@@ -525,6 +556,13 @@ export function Editor({
             {!t && <p>Save the task to add subtasks, files and comments.</p>}
           </div>
           <div className="stack details">
+            {t && (
+              <TaskActions
+                task={t}
+                change={taskAction}
+                {...{ data, busy, close, dirty }}
+              />
+            )}
             <h3>Details</h3>
             <div>Creator · {t?.creator || s.profile.user.name}</div>
             {project.goal && (
@@ -542,7 +580,9 @@ export function Editor({
                 }
               >
                 {stages.map((s) => (
-                  <option key={s}>{s}</option>
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
                 ))}
               </select>
             </label>
@@ -589,11 +629,16 @@ export function Editor({
                 }
               >
                 <option value="">None</option>
-                {peers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.key} · {p.title}
-                  </option>
-                ))}
+                {peers
+                  .filter(
+                    (p) => p.state === "Active" || p.id === initial.parentId,
+                  )
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.key} · {p.title}
+                      {p.state !== "Active" && " · " + p.state}
+                    </option>
+                  ))}
               </select>
             </label>
             {parent && (
@@ -627,7 +672,9 @@ export function Editor({
                 >
                   <option value="">Unassigned</option>
                   {s.org.teams.map((t) => (
-                    <option key={t.id}>{t.name}</option>
+                    <option key={t.id} value={t.name}>
+                      {t.name}
+                    </option>
                   ))}
                 </select>
               )}
@@ -643,39 +690,45 @@ export function Editor({
             <details open={draft.dependencies.length > 0}>
               <summary>Depends on ({draft.dependencies.length})</summary>
               {!peers.length && <p>No other tasks yet.</p>}
-              {peers.map((p) => {
-                const checked = draft.dependencies.includes(p.id);
-                return (
-                  <div key={p.id} className="dep">
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={!editable}
-                        onChange={() =>
-                          set({
-                            ...draft,
-                            dependencies: checked
-                              ? draft.dependencies.filter((id) => id !== p.id)
-                              : [...draft.dependencies, p.id],
-                          })
-                        }
-                      />
-                      {p.key} · {p.title} · {p.stage}
-                    </label>
-                    {checked && (
-                      <button
-                        className="icon"
-                        aria-label={"Open " + p.key}
-                        type="button"
-                        onClick={() => leave(() => open(p))}
-                      >
-                        <ArrowUpRight />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+              {peers
+                .filter(
+                  (p) =>
+                    p.state === "Active" || initial.dependencies.includes(p.id),
+                )
+                .map((p) => {
+                  const checked = draft.dependencies.includes(p.id);
+                  return (
+                    <div key={p.id} className="dep">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!editable}
+                          onChange={() =>
+                            set({
+                              ...draft,
+                              dependencies: checked
+                                ? draft.dependencies.filter((id) => id !== p.id)
+                                : [...draft.dependencies, p.id],
+                            })
+                          }
+                        />
+                        {p.key} · {p.title} ·{" "}
+                        {p.state === "Active" ? p.stage : p.state}
+                      </label>
+                      {checked && (
+                        <button
+                          className="icon"
+                          aria-label={"Open " + p.key}
+                          type="button"
+                          onClick={() => leave(() => open(p))}
+                        >
+                          <ArrowUpRight />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
             </details>
           </div>
         </div>

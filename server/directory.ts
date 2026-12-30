@@ -133,6 +133,12 @@ export function directory(
   db: Database.Database,
   config: Config,
   authenticate: (req: import("express").Request) => Promise<Actor>,
+  onReassignment: (
+    c: Context,
+    id: number,
+    field: "owner" | "team",
+    before: string,
+  ) => void,
 ) {
   db.exec(`CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY AUTOINCREMENT, personal TEXT UNIQUE, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, space INTEGER, actor TEXT, event TEXT,target TEXT, previous TEXT, next TEXT, time INTEGER,result TEXT,projectId INTEGER);
@@ -829,9 +835,14 @@ export function directory(
                   ? to
                   : undefined;
               if (p.creator === u.id) p.creator = replacement?.id ?? o.primary;
-              db.prepare(
-                "UPDATE tasks SET fields=json_set(fields,'$.owner',?),revision=revision+1 WHERE projectId=? AND json_extract(fields,'$.owner')=?",
-              ).run(replacement?.email ?? "", Number(id), u.email);
+              const updated = db
+                .prepare(
+                  "UPDATE tasks SET fields=json_set(fields,'$.owner',?),revision=revision+1 WHERE projectId=? AND json_extract(fields,'$.owner')=? RETURNING id",
+                )
+                .pluck()
+                .all(replacement?.email ?? "", Number(id), u.email);
+              for (const taskId of updated)
+                onReassignment(c, Number(taskId), "owner", u.email);
             }
             o.assignments = o.assignments.filter((r) => r.subject !== u.id);
             o.invites = o.invites.filter((i) => i.email !== u.email);
@@ -938,9 +949,14 @@ export function directory(
           );
           if (old && old.name !== t.name) {
             requireAccess(isOwner(m), "Only owners can rename teams.");
-            db.prepare(
-              "UPDATE tasks SET fields=json_set(fields,'$.team',?),revision=revision+1 WHERE projectId IN (SELECT id FROM projects WHERE space=?) AND json_extract(fields,'$.team')=?",
-            ).run(t.name, c.id, old.name);
+            const updated = db
+              .prepare(
+                "UPDATE tasks SET fields=json_set(fields,'$.team',?),revision=revision+1 WHERE projectId IN (SELECT id FROM projects WHERE space=?) AND json_extract(fields,'$.team')=? RETURNING id",
+              )
+              .pluck()
+              .all(t.name, c.id, old.name);
+            for (const taskId of updated)
+              onReassignment(c, Number(taskId), "team", old.name);
           }
           target = t.name;
           before = JSON.stringify(old ?? {});

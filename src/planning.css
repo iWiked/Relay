@@ -1,0 +1,287 @@
+.tabs button {
+  white-space: nowrap;
+}
+.top .workspaceTools {
+  margin-left: auto;
+  gap: 10px;
+}
+.top .primary {
+  margin-left: 0;
+}
+.workspaceTools button {
+  position: relative;
+}
+.unread {
+  position: absolute;
+  top: -4px;
+  right: -5px;
+  min-width: 16px;
+  line-height: 16px;
+  border-radius: 12px;
+  background: var(--brand);
+  color: white;
+  font-size: 10px;
+  text-align: center;
+}
+.toolDialog {
+  overflow: auto;
+  gap: 12px;
+}
+.toolDialog .linkRow {
+  color: inherit;
+}
+.toolDialog small,
+.workflow p,
+.details small,
+.schedule small {
+  color: var(--muted);
+}
+kbd {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+.workflow p {
+  font-size: 13px;
+  margin: 10px 0;
+}
+.actionRow,
+.filters,
+.saveView {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.actionRow {
+  margin-bottom: 14px;
+}
+.actionRow .outline,
+.saveView button {
+  padding: 0 10px;
+}
+.details .actionRow {
+  gap: 6px;
+}
+.details .actionRow .outline {
+  font-size: 12px;
+}
+.details .actionRow svg {
+  width: 15px;
+}
+.details p {
+  margin-bottom: 10px;
+}
+.details label.tick {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  margin-bottom: 8px;
+}
+.trash {
+  color: #ab3245;
+}
+.bulk,
+.filters {
+  border-radius: 12px;
+  background: var(--soft);
+  padding: 14px;
+  font-size: 13px;
+}
+.bulk {
+  background: var(--lav);
+}
+.bulk select,
+.bulk input,
+.saveView input,
+.schedule input {
+  background: white;
+  width: auto;
+  max-width: 166px;
+  min-width: 0;
+  font-size: 13px;
+  border: 1px solid #dadde7;
+  border-radius: 7px;
+  padding: 7px 9px;
+  min-height: 36px;
+}
+.saveView {
+  width: 100%;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 4px;
+}
+.saved span {
+  padding: 6px 10px;
+  background: var(--lav);
+  color: var(--brand);
+  border-radius: 8px;
+  font-size: 13px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.saved svg {
+  width: 14px;
+  height: 14px;
+}
+.tableWrap input,
+.filters input[type="checkbox"] {
+  accent-color: var(--brand);
+  cursor: pointer;
+  width: 16px;
+  height: 16px;
+}
+.status {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lane header .status {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.2;
+}
+.lane header {
+  height: auto;
+  min-height: 53px;
+  padding: 8px 4px;
+}
+.lane header .count {
+  flex: none;
+}
+.chart .status,
+.linkRow .status {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chart .ring {
+  flex: none;
+}
+.schedule {
+  font-size: 13px;
+}
+.schedule h2 {
+  min-width: 152px;
+  text-align: center;
+}
+.scheduleScroll {
+  overflow: auto;
+  margin: 14px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.calendar {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  background: var(--line);
+  gap: 1px;
+  min-width: 780px;
+}
+.calendar > b {
+  padding: 10px;
+  text-align: center;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+}
+.calendar > div {
+  background: white;
+  min-height: 108px;
+  padding: 6px;
+}
+.calendar time {
+  display: inline-block;
+  padding: 4px 7px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.calendar .today {
+  background: var(--brand);
+  color: white;
+}
+.calendar button,
+.timeline button,
+.schedule details button {
+  display: block;
+  width: 100%;
+  font-size: 12px;
+  border-radius: 5px;
+  padding: 6px;
+  background: var(--lav);
+  color: #4739a0;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.schedule button.complete {
+  background: #dcf6ec;
+  color: #156343;
+}
+.scheduleScroll button:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.timeline {
+  min-width: 930px;
+}
+.timeline > div {
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  border-bottom: 1px solid var(--line);
+}
+.timeline > div > div:first-child,
+.timeScale > b {
+  padding: 8px 12px;
+}
+.timeScale {
+  background: var(--soft);
+}
+.timeScale div {
+  display: flex;
+  align-items: center;
+}
+.timeScale small {
+  flex: 1;
+  text-align: center;
+  font-size: 11px;
+}
+.barTrack {
+  display: flex;
+  align-items: center;
+  background-image: linear-gradient(to right, var(--line) 1px, transparent 1px);
+}
+.barTrack button {
+  height: 20px;
+  background: #8979e8;
+}
+.barTrack button.complete {
+  background: #45b895;
+}
+
+@media (max-width: 800px) {
+  .top .workspaceTools {
+    gap: 5px;
+  }
+  .top .shortcutHelp {
+    display: none;
+  }
+  .top .primary {
+    padding: 0 9px;
+  }
+  .filters select {
+    max-width: 100%;
+  }
+  .filters > * {
+    flex: 1 1 140px;
+  }
+  .chart {
+    flex-wrap: wrap;
+  }
+  .top {
+    gap: 8px;
+  }
+  .schedule h2 {
+    font-size: 15px;
+    min-width: 125px;
+  }
+}

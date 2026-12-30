@@ -3,6 +3,9 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import {
   defaults,
+  columns,
+  workflowInput,
+  task as taskSchema,
   projectInput,
   snapshot,
   taskFields,
@@ -19,6 +22,14 @@ import {
   registerProject,
   type Context,
 } from "./directory";
+import {
+  migrateTasks,
+  personalData,
+  personalRoutes,
+  recordChange,
+  differences,
+  notify,
+} from "./task-data";
 import { actions, inspect } from "../src/access";
 const number = z.coerce.number().int().positive();
 const revision = z.number().int().positive();
@@ -38,10 +49,12 @@ export async function workspace(path: string, config: Config) {
  CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, taskId INTEGER REFERENCES tasks(id),author TEXT,body TEXT,time TEXT);
  CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, taskId INTEGER REFERENCES tasks(id),name TEXT,content BLOB);
  `);
+  migrateTasks(db);
   const taskQuery =
     "SELECT t.*, p.key FROM tasks t JOIN projects p ON p.id=t.projectId";
   const taskRow = z.object({
     fields: z.string(),
+    state: taskSchema.shape.state,
     key: z.string(),
     id: number,
     projectId: number,
@@ -57,7 +70,17 @@ export async function workspace(path: string, config: Config) {
     };
   }
   const projectCols =
-    "id,name,goal,CASE WHEN instr(key,':')>0 THEN substr(key,1,instr(key,':')-1) ELSE key END as key,revision";
+    "id,name,goal,CASE WHEN instr(key,':')>0 THEN substr(key,1,instr(key,':')-1) ELSE key END as key,revision,workflow";
+  function decodeProject(row: unknown) {
+    const { workflow, ...rest } = projectSchema
+      .omit({ columns: true })
+      .extend({ workflow: z.string().nullable() })
+      .parse(row);
+    return projectSchema.parse({
+      ...rest,
+      columns: workflow ? JSON.parse(workflow) : [...columns],
+    });
+  }
   function read(c: Context) {
     const ids = Object.keys(c.org.projects)
       .filter((id) => inspect(c.org, c.me, "view", id).allow)
@@ -72,7 +95,8 @@ export async function workspace(path: string, config: Config) {
           inSet +
           " ORDER BY id",
       )
-      .all(c.id, visible);
+      .all(c.id, visible)
+      .map(decodeProject);
     for (const id of ids) {
       const p = c.org.projects[id];
       if (
@@ -87,7 +111,9 @@ export async function workspace(path: string, config: Config) {
       .map(decodeTask);
     return snapshot.parse({
       projects,
-      tasks,
+      tasks: tasks.filter((t) => t.state === "Active"),
+      inactive: tasks.filter((t) => t.state !== "Active"),
+      ...personalData(db, c.me.id, visible),
       activity: db
         .prepare(
           "SELECT * FROM activity WHERE projectId" +
@@ -117,22 +143,17 @@ export async function workspace(path: string, config: Config) {
       ),
     });
   }
-  function record(
-    projectId: number,
-    taskId: number | null,
-    message: string,
-    actor = "You",
-  ) {
-    db.prepare(
-      "INSERT INTO activity(projectId,taskId,message,time,actor) VALUES(?,?,?,?,?)",
-    ).run(projectId, taskId, message, new Date().toISOString(), actor);
+  const record = recordChange.bind(null, db);
+  function requireActive(t: Task) {
+    if (t.state !== "Active")
+      throw new Invalid("Restore this task before making changes.", 409);
   }
   function getProject(id: number) {
     const project = db
       .prepare("SELECT " + projectCols + " FROM projects WHERE id=?")
       .get(id);
     if (!project) throw new Invalid("Project not found", 404);
-    return projectSchema.parse(project);
+    return decodeProject(project);
   }
   function getTask(id: number) {
     const item = db.prepare(taskQuery + " WHERE t.id=?").get(id);
@@ -208,6 +229,7 @@ export async function workspace(path: string, config: Config) {
       if (id) {
         current = getTask(id);
         if (c) authorize(c, current.projectId, "editTasks");
+        requireActive(current);
         const { revision, ...changes } = patchInput.parse(input);
         checkRevision(revision, current.revision);
         projectId = current.projectId;
@@ -244,14 +266,18 @@ export async function workspace(path: string, config: Config) {
         )
           throw new Invalid("Choose a team from the workspace.");
       }
+      if (
+        fields.stage !== "Backlog" &&
+        !getProject(projectId).columns.includes(fields.stage)
+      )
+        throw new Invalid("Choose a status in this project’s workflow.");
       if (fields.start && fields.due && fields.start > fields.due)
         throw new Invalid("Due date must be on or after the start date.");
       const peers = new Map(
-        db
-          .prepare(taskQuery + " WHERE t.projectId=?")
-          .all(projectId)
-          .map(decodeTask)
-          .map((t) => [t.id, t]),
+        (fields.parentId || fields.dependencies.length
+          ? projectTasks(projectId)
+          : []
+        ).map((t) => [t.id, t]),
       );
       function validateLinks(first: number[], next: (t: Task) => number[]) {
         const pending = [...first],
@@ -268,6 +294,19 @@ export async function workspace(path: string, config: Config) {
           pending.push(...next(peer));
         }
       }
+      const newLinks = [
+        ...fields.dependencies.filter(
+          (d) => !current?.dependencies.includes(d),
+        ),
+      ];
+      if (fields.parentId && fields.parentId !== current?.parentId)
+        newLinks.push(fields.parentId);
+      if (
+        newLinks.some(
+          (id) => peers.has(id) && peers.get(id)?.state !== "Active",
+        )
+      )
+        throw new Invalid("Restore inactive tasks before linking them.");
       fields.dependencies = [...new Set(fields.dependencies)];
       validateLinks(fields.parentId ? [fields.parentId] : [], (t) =>
         t.parentId ? [t.parentId] : [],
@@ -296,10 +335,224 @@ export async function workspace(path: string, config: Config) {
             ? "moved " + saved.key + " to " + saved.stage
             : "updated " + saved.key,
         c?.actor.name,
+        current ? differences(current, saved) : "",
       );
+      if (c && saved.owner && saved.owner !== current?.owner)
+        notify(db, c, saved, "assignment");
       return saved;
     },
   );
+  function projectTasks(id: number) {
+    return db
+      .prepare(taskQuery + " WHERE t.projectId=? ORDER BY t.id")
+      .all(id)
+      .map(decodeTask);
+  }
+  function updateWorkflow(
+    project: z.infer<typeof projectSchema>,
+    input: z.infer<typeof workflowInput>,
+    c: Context,
+  ) {
+    const names = ["To Do", ...input.map((x) => x.name), "Done"];
+    const unique = new Set(["backlog", ...names.map((n) => n.toLowerCase())]);
+    if (unique.size !== names.length + 1)
+      throw new Invalid(
+        "Use unique column names. Backlog, To Do and Done are reserved.",
+      );
+    const renamed = new Map<string, string>();
+    for (const { from, name } of input) {
+      if (from === null) continue;
+      if (!project.columns.slice(1, -1).includes(from) || renamed.has(from))
+        throw new Invalid("Unknown or repeated workflow column.");
+      renamed.set(from, name);
+    }
+    if (
+      project.columns.every((n, i) => names[i] === n) &&
+      names.length === project.columns.length &&
+      renamed.size === input.length &&
+      input.every((x) => x.from === x.name)
+    )
+      return;
+    for (const t of projectTasks(project.id)) {
+      if (["Backlog", "To Do", "Done"].includes(t.stage)) continue;
+      const stage = renamed.get(t.stage);
+      if (!stage)
+        throw new Invalid(
+          "Move all tasks out of " +
+            t.stage +
+            " before removing it, including archived tasks and trash.",
+          409,
+        );
+      if (t.stage === stage) continue;
+      db.prepare(
+        "UPDATE tasks SET fields=json_set(fields,'$.stage',?),revision=revision+1 WHERE id=?",
+      ).run(stage, t.id);
+      record(
+        project.id,
+        t.id,
+        "renamed the status of " + t.key,
+        c.actor.name,
+        "stage · " + t.stage + " → " + stage,
+      );
+    }
+    // Apply swaps in one pass so two exchanged names never collapse into one.
+    db.prepare(
+      `UPDATE savedViews SET filters=json_set(filters,'$.status',
+      (SELECT value FROM json_each(?) WHERE key=json_extract(savedViews.filters,'$.status')))
+      WHERE projectId=? AND json_extract(filters,'$.status') IN (SELECT key FROM json_each(?))`,
+    ).run(
+      JSON.stringify(Object.fromEntries(renamed)),
+      project.id,
+      JSON.stringify(Object.fromEntries(renamed)),
+    );
+    db.prepare("UPDATE projects SET workflow=? WHERE id=?").run(
+      JSON.stringify(names),
+      project.id,
+    );
+  }
+  const batchInput = z.strictObject({
+    projectId: revision,
+    tasks: z
+      .array(z.strictObject({ id: revision, revision }))
+      .min(1)
+      .max(200),
+    action: z.enum(["edit", "archive", "trash", "restore"]),
+    changes: taskFields
+      .pick({
+        priority: true,
+        stage: true,
+        owner: true,
+        team: true,
+        due: true,
+        start: true,
+        labels: true,
+      })
+      .partial()
+      .optional(),
+  });
+  const batch = db.transaction((input: unknown, c: Context) => {
+    const { tasks, projectId, changes, action } = batchInput.parse(input);
+    authorize(c, projectId, "editTasks");
+    if (new Set(tasks.map((t) => t.id)).size !== tasks.length)
+      throw new Invalid("Select each task only once.");
+    if (
+      action === "edit" ? !changes || !Object.keys(changes).length : !!changes
+    )
+      throw new Invalid("Choose fields for an edit only.");
+    const selected = tasks.map((ref) => {
+      const t = getTask(ref.id);
+      if (t.projectId !== projectId) throw new Invalid("Task not found", 404);
+      checkRevision(ref.revision, t.revision);
+      return t;
+    });
+    for (const t of selected) {
+      if (action === "edit") {
+        saveTask({ ...changes, revision: t.revision }, t.id, c);
+        continue;
+      }
+      const state =
+        action === "archive"
+          ? "Archived"
+          : action === "trash"
+            ? "Trash"
+            : "Active";
+      if (state === t.state || (state === "Archived" && t.state !== "Active"))
+        throw new Invalid("Reload to check the current task state.", 409);
+      db.prepare("UPDATE tasks SET state=?,revision=revision+1 WHERE id=?").run(
+        state,
+        t.id,
+      );
+      record(
+        projectId,
+        t.id,
+        {
+          archive: "archived ",
+          trash: "moved to trash ",
+          restore: "restored ",
+        }[action] + t.key,
+        c.actor.name,
+        t.state + " → " + state,
+      );
+    }
+    return { count: selected.length };
+  });
+  const duplicate = db.transaction((id: number, input: unknown, c: Context) => {
+    const root = getTask(id);
+    authorize(c, root.projectId, "createTasks");
+    requireActive(root);
+    const options = z
+      .strictObject({ revision, subtasks: z.boolean() })
+      .parse(input);
+    checkRevision(options.revision, root.revision);
+    const peers = projectTasks(root.projectId).filter(
+      (t) => t.state === "Active",
+    );
+    const active = new Set(peers.map((t) => t.id));
+    const children = new Map<number, Task[]>();
+    for (const t of peers) {
+      if (t.parentId === null) continue;
+      const group = children.get(t.parentId) ?? [];
+      group.push(t);
+      children.set(t.parentId, group);
+    }
+    const tree = [root];
+    if (options.subtasks)
+      for (const t of tree) {
+        for (const child of children.get(t.id) ?? []) tree.push(child);
+        if (tree.length > 200)
+          throw new Invalid("Copy up to 200 tasks at a time.");
+      }
+    // Create every target before remapping links, including dependencies on later siblings.
+    const ids = new Map<number, number>();
+    const assign = inspect(
+      c.org,
+      c.me,
+      "assignTasks",
+      String(root.projectId),
+    ).allow;
+    for (const t of tree) {
+      const fields = taskFields.strip().parse(t);
+      if (!assign) {
+        fields.owner = "";
+        fields.team = "";
+      }
+      if (
+        c.org.kind !== "Personal" &&
+        !c.org.members.some(
+          (m) => m.state === "Active" && m.email === fields.owner,
+        )
+      )
+        fields.owner = "";
+      const created = saveTask(
+        {
+          ...fields,
+          title: t.id === id ? ("Copy of " + t.title).slice(0, 180) : t.title,
+          projectId: t.projectId,
+          parentId: null,
+          dependencies: [],
+        },
+        undefined,
+        c,
+      );
+      ids.set(t.id, created.id);
+    }
+    const remap = (link: number) => ids.get(link) ?? link;
+    for (const t of tree) {
+      const copy = ids.get(t.id)!;
+      const fields = taskFields.strip().parse(getTask(copy));
+      fields.parentId =
+        t.parentId && active.has(t.parentId) ? remap(t.parentId) : null;
+      fields.dependencies = t.dependencies
+        .filter((d) => active.has(d))
+        .map(remap);
+      db.prepare("UPDATE tasks SET fields=? WHERE id=?").run(
+        JSON.stringify(fields),
+        copy,
+      );
+      record(t.projectId, copy, "copied from " + t.key, c.actor.name);
+    }
+    return getTask(ids.get(id)!);
+  });
   const app = express();
   app.use((req, res, next) => {
     // Apply to the HTML shell, account callbacks and errors as well as JSON.
@@ -322,7 +575,18 @@ export async function workspace(path: string, config: Config) {
   });
   const { auth, actor } = await identity(app, db, config);
   app.use("/api", express.json({ limit: "128kb" }));
-  const spaces = directory(app, db, config, actor);
+  const spaces = directory(app, db, config, actor, (c, id, field, before) => {
+    const saved = getTask(id);
+    record(
+      saved.projectId,
+      id,
+      "updated " + saved.key,
+      c.actor.name,
+      differences({ ...saved, [field]: before }, saved),
+    );
+    if (field === "owner" && saved.owner && saved.state === "Active")
+      notify(db, c, saved, "assignment");
+  });
   function authorize(
     c: Context,
     pid: number,
@@ -332,6 +596,7 @@ export async function workspace(path: string, config: Config) {
       throw new Invalid("Project not found", 404);
     check(c, action, pid);
   }
+  personalRoutes(app, db, (c, pid) => authorize(c, pid, "view"));
   app.get("/api/workspace", (_, res) => res.json(read(context(res))));
   app.post("/api/projects", (req, res) =>
     res.status(201).json(createProject(req.body, context(res))),
@@ -343,10 +608,11 @@ export async function workspace(path: string, config: Config) {
     const data = projectInput
       .extend({ goal: projectInput.shape.goal.removeDefault() })
       .partial()
-      .extend({ revision })
+      .extend({ revision, columns: workflowInput.optional() })
       .parse(req.body);
     checkRevision(data.revision, current.revision);
     db.transaction(() => {
+      if (data.columns) updateWorkflow(current, data.columns, c);
       db.prepare(
         "UPDATE projects SET name=?,goal=?,revision=revision+1 WHERE id=?",
       ).run(data.name ?? current.name, data.goal ?? current.goal, current.id);
@@ -357,6 +623,14 @@ export async function workspace(path: string, config: Config) {
   app.post("/api/tasks", (req, res) =>
     res.status(201).json(saveTask(req.body, undefined, context(res))),
   );
+  app.post("/api/tasks/batch", (req, res) =>
+    res.json(batch(req.body, context(res))),
+  );
+  app.post("/api/tasks/:id/duplicate", (req, res) =>
+    res
+      .status(201)
+      .json(duplicate(number.parse(req.params.id), req.body, context(res))),
+  );
   app.patch("/api/tasks/:id", (req, res) =>
     res.json(saveTask(req.body, number.parse(req.params.id), context(res))),
   );
@@ -364,6 +638,7 @@ export async function workspace(path: string, config: Config) {
     const t = getTask(number.parse(req.params.id));
     const c = context(res);
     authorize(c, t.projectId, "comment");
+    requireActive(t);
     const { body } = z
       .strictObject({ body: z.string().trim().min(1).max(5000) })
       .parse(req.body);
@@ -371,6 +646,7 @@ export async function workspace(path: string, config: Config) {
       db.prepare(
         "INSERT INTO comments(taskId,author,body,time) VALUES(?,?,?,?)",
       ).run(t.id, c.actor.name, body, new Date().toISOString());
+      notify(db, c, t, "mention", body);
       record(t.projectId, t.id, "commented on " + t.key, c.actor.name);
     })();
     res.status(201).json({ ok: true });
@@ -383,6 +659,7 @@ export async function workspace(path: string, config: Config) {
       const c = spaces.current(await actor(req), context(res).id);
       const t = getTask(number.parse(req.params.id));
       authorize(c, t.projectId, "attach");
+      requireActive(t);
       const name = z
         .string()
         .trim()

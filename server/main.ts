@@ -53,6 +53,16 @@ if (testing) {
   await store.auth.api.verifyEmail({
     query: { token: new URL(verification).searchParams.get("token")! },
   });
+  await store.auth.api.signUpEmail({
+    body: {
+      email: "colleague@example.org",
+      name: "Colleague",
+      password: "test-only-947231",
+    },
+  });
+  await store.auth.api.verifyEmail({
+    query: { token: new URL(verification).searchParams.get("token")! },
+  });
   const actor = {
     email,
     name: user.name,
