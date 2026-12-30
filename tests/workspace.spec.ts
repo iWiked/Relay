@@ -1775,3 +1775,107 @@ test("Agent delegation · Ollama preview omits the supervisor's notes and shares
   await expect(btn("Ask for review")).toHaveCount(0);
   await expect(btn("Reject")).toBeEnabled();
 });
+
+async function workerPage(page: import("@playwright/test").Page, name: string) {
+  const { btn } = await recallPage(page, name);
+  await btn("Checklist workers").click();
+  await btn("Enable workers").click();
+  await expect(btn("Checklist workers")).toContainText("On");
+  await btn("Edit agent").click();
+  await page.getByLabel("Grant Checklist").check();
+  await btn("Save new version").click();
+  await expect(page.getByText("Checklist worker · Enabled")).toBeVisible();
+  await btn("Duplicate agent").click();
+  await expect(page.getByLabel("Grant Checklist")).not.toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await btn("Propose plan").click();
+  await btn("Approve 3 subtasks").click();
+  await expect(page.getByText(/3 subtasks added/)).toBeVisible();
+  const open = page.getByRole("button", { name: /^Open [A-Z]+-\d+$/ });
+  const dialog = page.getByRole("dialog", {
+    name: "Checklist worker",
+    exact: true,
+  });
+  return { btn, open, dialog };
+}
+test("Worker checklist · desktop blocks dependent work and accepts from an approved subtask", async ({
+  page,
+}) => {
+  const { btn, open, dialog } = await workerPage(page, "Worker demo");
+  await open.nth(1).click();
+  await btn("Assign worker").click();
+  await expect(dialog.getByRole("status")).toContainText("prerequisites");
+  await expect(btn("Preview checklist")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(btn("Assign worker")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await open.first().click();
+  await btn("Assign worker").press("Enter");
+  await dialog.getByLabel("Additional criterion").fill("Verify UTF-8 encoding");
+  await dialog.getByLabel("Include task description").uncheck();
+  await btn("Preview checklist").press("Enter");
+  await expect(
+    dialog.getByRole("heading", { name: "Preview checklist" }),
+  ).toBeFocused();
+  await expect(dialog).toContainText("Verify UTF-8 encoding");
+  await dialog.getByText("Inputs and worker settings").click();
+  await expect(dialog).toContainText("Description · Excluded");
+  await btn("Confirm assignment").press("Enter");
+  await expect(dialog).toContainText("Unverified");
+  await btn("Accept checklist").press("Enter");
+  await expect(dialog.getByRole("status")).toContainText("Checklist accepted");
+  await expect(dialog.getByText(/Planner · Accepted/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(btn("Assign worker")).toBeFocused();
+  await expect(
+    page.getByRole("combobox", { name: "Status", exact: true }),
+  ).toHaveValue("Backlog");
+  await page
+    .getByRole("combobox", { name: "Parent", exact: true })
+    .selectOption({ index: 0 });
+  await btn("Save changes").click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await open.first().click();
+  await btn("Worker activity").click();
+  await dialog.getByText(/Planner · Accepted/).click();
+  await dialog.getByText("Input revisions").click();
+  await expect(dialog).toContainText("Project supervisor v1 → Planner v2");
+  await btn("Trace approved plan").click();
+  await expect(
+    page.getByRole("region", { name: "Worker activity" }),
+  ).toContainText("Define success for Add CSV export");
+});
+test("Worker checklist · mobile trace, rejection and persistent reason", async ({
+  page,
+}) => {
+  const { btn, dialog } = await workerPage(page, "Mobile worker");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await btn("Trace run").click();
+  const start = page
+    .getByRole("region", { name: "Worker activity" })
+    .getByRole("button")
+    .first();
+  await start.click();
+  await btn("Preview checklist").click();
+  await btn("Confirm assignment").click();
+  await expect(btn("Reject checklist")).toBeEnabled();
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await dialog
+    .getByLabel("Rejection reason")
+    .fill("Add a test for a blank row.");
+  await expect(btn("Accept checklist")).toBeDisabled();
+  await btn("Reject checklist").press("Enter");
+  await expect(dialog.getByRole("status")).toContainText("Checklist rejected");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await start.click();
+  await dialog.getByText(/Planner · Rejected/).click();
+  await expect(dialog).toContainText("Add a test for a blank row.");
+  await expect(btn("Reject checklist")).toHaveCount(0);
+});

@@ -64,6 +64,7 @@ function App({ s }: { s: Session }) {
   const [data, setData] = useState<Workspace>();
   const [requestedPage, setPage] = useState<Page>("Board");
   const [agentTask, targetTask] = useState<number>();
+  const [workerTrace, traceWorker] = useState<number>();
   const [projectId, setProjectId] = useState(1);
   const [error, report] = useState("");
   const [busy, setBusy] = useState(false);
@@ -184,6 +185,7 @@ function App({ s }: { s: Session }) {
   function go(target: Page, id = projectId) {
     close();
     targetTask(undefined);
+    traceWorker(undefined);
     setPage(target);
     setProjectId(id);
     localStorage.setItem(preferences + ".project", String(id));
@@ -476,7 +478,10 @@ function App({ s }: { s: Session }) {
             </>
           ) : page === "Agents" ? (
             <Agents
-              key={project.id + ":" + (agentTask ?? "")}
+              key={
+                project.id + ":" + (agentTask ?? "") + ":" + (workerTrace ?? "")
+              }
+              traceId={workerTrace}
               refreshWorkspace={async () => {
                 setBusy(true);
                 try {
@@ -583,9 +588,10 @@ function App({ s }: { s: Session }) {
             data={data}
             s={s}
             edit={dialog.edit}
-            plan={(task) => {
+            plan={(task, traceId) => {
               go("Agents", task.projectId);
               targetTask(task.id);
+              traceWorker(traceId);
             }}
             open={open}
             close={close}

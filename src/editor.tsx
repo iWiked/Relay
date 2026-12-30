@@ -1,3 +1,4 @@
+import { WorkerDialog, WorkerButton } from "./agent-work";
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   Paperclip,
@@ -238,7 +239,7 @@ type Props = {
   project: Project;
   data: Workspace;
   edit: Edit;
-  plan: (task: Task) => void;
+  plan: (task: Task, traceId?: number) => void;
   open: (t: Task) => void;
   close: () => void;
   change: Change;
@@ -268,6 +269,7 @@ export function Editor({
     t ? taskFields.strip().parse(t) : { ...defaults, ...edit.initial },
   );
   const [draft, set] = useState(initial);
+  const [workerOpen, showWorker] = useState(false);
   const [saving, setSaving] = useState(false);
   const [labels, setLabels] = useState(initial.labels.join(", "));
   const [comment, setComment] = useState("");
@@ -372,7 +374,7 @@ export function Editor({
         .slice(0, 48)
         .replace(/-+$/, "")
     : "";
-  return (
+  const editor = (
     <Modal
       wide
       title={project.name + " / " + (t?.key || "New task")}
@@ -575,6 +577,22 @@ export function Editor({
                 Open in Agents
               </button>
             )}
+            {active && t && (can("runAgents") || can("manageAgents")) && (
+              <WorkerButton
+                taskId={t.id}
+                space={s.space}
+                projectId={project.id}
+                assign={
+                  !!t.parentId &&
+                  t.stage !== "Done" &&
+                  !!can("runAgents") &&
+                  !!editable
+                }
+                dirty={dirty}
+                busy={busy}
+                open={() => showWorker(true)}
+              />
+            )}
             <h3>Details</h3>
             <div>Creator · {t?.creator || s.profile.user.name}</div>
             {project.goal && (
@@ -753,5 +771,21 @@ export function Editor({
         />
       </form>
     </Modal>
+  );
+  // Keep the two dialogs as siblings so Escape only cancels the top one.
+  return (
+    <>
+      {editor}
+      {workerOpen && t && (
+        <WorkerDialog
+          key={t.id}
+          projectId={project.id}
+          taskId={t.id}
+          space={s.space}
+          trace={(id) => plan(t, id)}
+          close={() => showWorker(false)}
+        />
+      )}
+    </>
   );
 }

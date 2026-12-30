@@ -591,3 +591,60 @@
   padding-top: 6px;
   color: inherit;
 }
+
+.workerBody {
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.workerBody h2 {
+  margin: 0 auto 0 0;
+  font-size: 17px;
+}
+.workerBody small {
+  display: block;
+}
+.workerBody details p {
+  white-space: pre-wrap;
+}
+.workerSource,
+.workerResult {
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.workerSource small,
+.workerResult small {
+  margin-top: 4px;
+}
+.workerResult {
+  border: 1px solid var(--line);
+  background: white;
+}
+.workerResult strong {
+  color: var(--brand);
+}
+.workerResult ol {
+  padding-left: 21px;
+  margin: 12px 0 0;
+}
+.workerResult li {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  white-space: pre-wrap;
+}
+.workerHistory details {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.workerHistory .workerResult {
+  margin: 12px 0;
+}
+.workerTrace {
+  margin-bottom: 14px;
+}
+.workerTrace button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

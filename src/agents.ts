@@ -25,6 +25,7 @@ export const agentInput = z.strictObject({
   level,
   instructions: z.string().trim().max(1000),
   supervisor: z.boolean(),
+  checklist: z.boolean().optional(),
   reportsTo: z.string().max(64),
   team: z.string().max(100),
   skills: z
@@ -120,6 +121,7 @@ export type Run = Proposal & {
   decision: null | { by: string; at: number; created: number[] };
 };
 export type AgentPanel = Library & {
+  workers: import("./work").WorkerPolicy;
   ai: AISettings;
   cloud?: CloudBudget;
   runs: Run[];

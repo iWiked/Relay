@@ -197,6 +197,22 @@ function AgentFields({
           </label>
         ))}
       </fieldset>
+      <div>
+        <label className="tick">
+          <input
+            type="checkbox"
+            checked={!!body.checklist}
+            disabled={!panel.workers.enabled && !body.checklist}
+            onChange={(e) => update({ checklist: e.target.checked })}
+          />
+          Grant Checklist
+        </label>
+        <small>
+          {panel.workers.enabled
+            ? "Requires effective level 2 and a matching task team. Builds unverified checks offline."
+            : "A workspace owner can enable Checklist workers in Agents."}
+        </small>
+      </div>
       <details open={body.onCreate || !!body.everyHours}>
         <summary>
           Automatic triggers{" "}
@@ -298,6 +314,7 @@ export function AgentEditor({
     return copy
       ? {
           ...original,
+          checklist: false,
           name: ("Copy of " + agent.name).slice(0, 64),
           reportsTo: original.reportsTo || "supervisor",
           onCreate: false,

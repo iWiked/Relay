@@ -1,3 +1,4 @@
+import { WorkerSettings, WorkerDialog } from "./agent-work";
 import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
@@ -43,6 +44,7 @@ type Props = {
   data: Workspace;
   project: Project;
   taskId?: number;
+  traceId?: number;
   change: Change;
   busy: boolean;
   error: string;
@@ -237,6 +239,7 @@ export function Agents({
   data,
   project,
   taskId,
+  traceId,
   change,
   busy,
   error,
@@ -257,10 +260,10 @@ export function Agents({
   const [reload, refresh] = useState(0);
   const [agentId, pick] = useState("planner");
   const [selected, choose] = useState(taskId ?? 0);
-  const [runId, select] = useState<number>();
-  const [linkedId, link] = useState<number>();
+  const [runId, select] = useState<number | undefined>(traceId);
+  const [linkedId, link] = useState<number | undefined>(traceId);
   // Undefined opens the library. Zero displays the current hierarchy.
-  const [graphId, graph] = useState<number>();
+  const [graphId, graph] = useState<number | undefined>(traceId);
   const header = useRef<HTMLDivElement>(null);
   const history = useRef<HTMLDivElement>(null);
   const reviewOnReturn = useRef(false);
@@ -301,6 +304,8 @@ export function Agents({
     memory || (!manage && !canRun) ? undefined : inspecting,
     graphId !== undefined,
   );
+  const [workerSettings, showWorkers] = useState(false);
+  const [workerTask, viewWorkers] = useState<number>();
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -515,6 +520,28 @@ export function Agents({
       {graphId !== undefined ? (
         <>
           {reviewsFor(displayedRun, true)}
+          {displayedRun?.state === "Approved" && (
+            <section
+              className="agentRow workerTrace"
+              aria-label="Worker activity"
+            >
+              <strong>Worker activity</strong>
+              {displayedRun.decision?.created.map((id) => {
+                const child = tasks.find((t) => t.id === id);
+                return (
+                  child && (
+                    <button
+                      key={id}
+                      className="outline"
+                      onClick={() => viewWorkers(id)}
+                    >
+                      {child.key} · {child.title}
+                    </button>
+                  )
+                );
+              })}
+            </section>
+          )}
           <AgentMap
             key={displayedRun?.id ?? 0}
             panel={panel}
@@ -592,6 +619,20 @@ export function Agents({
                   <Settings2 />
                 </button>
               )}
+              {org.me.role === "Owner" && (
+                <button
+                  aria-label="Checklist workers"
+                  disabled={locked}
+                  onClick={() => {
+                    clear();
+                    showWorkers(true);
+                  }}
+                >
+                  <span>Checklist workers</span>
+                  <b>{panel.workers.enabled ? "On" : "Off"}</b>
+                  <Settings2 />
+                </button>
+              )}
               <small>The lowest limit in the supervisor chain applies.</small>
             </section>
           </div>
@@ -646,6 +687,18 @@ export function Agents({
                   ? "Up to " + agent.dailyLimit + " automatic runs per day"
                   : "Automatic triggers off"}
               </p>
+              {(panel.workers.enabled || agent.checklist) && (
+                <small>
+                  Checklist worker ·{" "}
+                  {!panel.workers.enabled
+                    ? "Project disabled"
+                    : !agent.checklist
+                      ? "Not granted"
+                      : cap !== 2
+                        ? "Requires level 2"
+                        : "Enabled"}
+                </small>
+              )}
               {panel.triggerErrors[agent.id] && (
                 <div role="alert">
                   Last automatic run · {panel.triggerErrors[agent.id]}
@@ -898,6 +951,36 @@ export function Agents({
               select(result.id);
             else refresh((n) => n + 1);
             review(undefined);
+          }}
+        />
+      )}
+      {workerTask && (
+        <WorkerDialog
+          projectId={project.id}
+          space={space}
+          taskId={workerTask}
+          close={() => viewWorkers(undefined)}
+        />
+      )}
+      {workerSettings && (
+        <WorkerSettings
+          policy={panel.workers}
+          busy={locked}
+          error={error}
+          close={() => {
+            showWorkers(false);
+            clear();
+          }}
+          save={async () => {
+            const result = await change(path + "/work", {
+              op: "policy",
+              revision: panel.workers.revision,
+              enabled: !panel.workers.enabled,
+            });
+            if (result) {
+              showWorkers(false);
+              refresh((n) => n + 1);
+            }
           }}
         />
       )}

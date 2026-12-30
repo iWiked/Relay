@@ -1,3 +1,4 @@
+import { workerRoutes } from "./work";
 import { reviewRoutes } from "./reviews";
 import type { ReviewRequest } from "../src/reviews";
 import { memoryRoutes } from "./memory";
@@ -249,6 +250,11 @@ export function agentService(
   ) {
     const old = lib.agents.find((a) => a.id === input.id);
     if ((input.id && !old) || input.version !== (old?.version ?? 0)) conflict();
+    if (input.body.checklist && !old?.checklist && !workerPolicy(pid).enabled)
+      throw new Invalid(
+        "Enable checklist workers in this project before granting access.",
+        409,
+      );
     const agent: Agent = {
       ...input.body,
       id: old?.id ?? randomUUID(),
@@ -537,6 +543,9 @@ export function agentService(
           },
           c,
         );
+        db.prepare(
+          "INSERT INTO worker_steps(runId,step,taskId) VALUES(?,?,?)",
+        ).run(runId, created.length, child.id);
         created.push(child.id);
       }
     }
@@ -944,6 +953,7 @@ export function agentService(
       .all(pid) as [string, string][];
     res.json({
       ...lib,
+      workers: workerPolicy(pid),
       ai: settings(pid),
       cloud: cloud.budget(c),
       versions: manage ? versions(pid, true) : [],
@@ -1200,6 +1210,15 @@ export function agentService(
         .sort((a, b) => a.name.localeCompare(b.name)),
   });
   const recall = recallService(db);
+  const workerPolicy = workerRoutes(app, db, path + "/work", {
+    access,
+    library,
+    route,
+    project: service.project,
+    tasks: service.tasks,
+    audit: service.audit,
+    tickets: recall,
+  });
   reviewRoutes(app, db, path, {
     authorize: access,
     load: loadReview,

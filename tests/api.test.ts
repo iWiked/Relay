@@ -1,3 +1,8 @@
+import type {
+  WorkerActivity,
+  ChecklistInput,
+  ChecklistPreview,
+} from "../src/work";
 import type { MemorySnapshot, RetentionPreview } from "../src/memory";
 import { URI, TOTP } from "otpauth";
 import Database from "better-sqlite3";
@@ -4345,4 +4350,471 @@ test("Agent delegation · reassignment during warm-up discards the exchange befo
   const { runs, ai } = await p.read();
   assert.equal(ai.used, 1);
   assert.equal(runs.find((r) => r.id === p.parent)?.stale, false);
+});
+
+const workerPath = "projects/1/agents/work";
+const enableWorkers = { op: "policy", revision: 0, enabled: true };
+const grantChecklist = {
+  op: "agent",
+  id: "planner",
+  version: 1,
+  body: { ...fromTemplate(0), checklist: true },
+};
+test("Worker checklist · projects start disabled and agent grants are versioned", async (t) => {
+  const { read, agents, call } = await agentProject(t);
+  assert.deepEqual((await read()).workers, { enabled: false, revision: 0 });
+  assert.ok((await read()).agents.every((a) => !a.checklist));
+  assert.equal((await agents(grantChecklist)).status, 409);
+  await memoryResult(call(workerPath, enableWorkers));
+  assert.equal((await call(workerPath, enableWorkers)).status, 409);
+  await memoryResult(agents(grantChecklist));
+  const panel = await read();
+  assert.equal(panel.agents.find((a) => a.id === "planner")?.checklist, true);
+  assert.ok(
+    !panel.versions.find((a) => a.id === "planner" && a.version === 1)
+      ?.checklist,
+  );
+});
+
+async function workerFixture(t: TestContext) {
+  const p = await agentProject(t);
+  await p.create("Export contacts");
+  const plan = await memoryResult<{ id: number }>(p.agents(p.run));
+  await memoryResult(p.agents({ op: "decide", runId: plan.id, approve: true }));
+  await memoryResult(p.call(workerPath, enableWorkers));
+  await memoryResult(p.agents(grantChecklist));
+  const send = (data: object) => p.call(workerPath, data);
+  const history = (taskId = 2) =>
+    memoryResult<WorkerActivity>(p.call(workerPath + "?taskId=" + taskId));
+  const input = (extra: Partial<ChecklistInput> = {}): ChecklistInput => ({
+    agentId: "planner",
+    version: 2,
+    taskId: 2,
+    revision: 1,
+    criterion: "Check UTF-8",
+    includeDescription: true,
+    requestId: randomUUID(),
+    ...extra,
+  });
+  async function preview(extra?: Partial<ChecklistInput>) {
+    const request = input(extra);
+    const { ticket, result } = await memoryResult<ChecklistPreview>(
+      send({ ...request, op: "preview" }),
+    );
+    return { result, confirm: { ...request, ticket, op: "confirm" } };
+  }
+  const patch = async (id: number, changes: object) => {
+    const task = (await p.tasks()).find((r) => r.id === id)!;
+    const response = await p.call(
+      "tasks/" + id,
+      { revision: task.revision, ...changes },
+      "PATCH",
+    );
+    assert.equal(response.status, 200);
+  };
+  return { ...p, send, history, input, preview, patch };
+}
+test("Worker checklist · old approvals resolve by step, enforce prerequisites and exclude unrelated tasks", async (t) => {
+  const p = await workerFixture(t);
+  await p.create("Duplicate title", { parentId: 1 });
+  await p.call("projects", { name: "Other" });
+  assert.equal((await p.call("projects/2/agents/work?taskId=2")).status, 404);
+  const agent = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(2), level: 1, checklist: true },
+    }),
+  );
+  for (let i = 0; i < 31; i++)
+    await memoryResult(p.agents({ ...p.run, agentId: agent.id }));
+  assert.ok(!(await p.read()).runs.find((r) => r.id === 1));
+  assert.equal((await p.history()).source?.runId, 1);
+  assert.equal((await p.history(3)).source?.step, 1);
+  const check = (taskId: number, revision = 1) =>
+    p.send({ ...p.input({ taskId, revision }), op: "preview" });
+  assert.equal((await check(5)).status, 409);
+  assert.equal((await check(3)).status, 409);
+  await p.patch(2, { stage: "Done" });
+  assert.equal((await check(2, 2)).status, 409);
+  assert.equal((await check(3)).status, 200);
+  await p.patch(3, { dependencies: [] });
+  assert.equal((await check(3, 2)).status, 409);
+  await p.patch(3, { parentId: null, dependencies: [2] });
+  assert.equal((await check(3, 3)).status, 409);
+  assert.deepEqual(
+    await memoryResult(p.call(workerPath + "/source?taskId=3")),
+    { approved: true },
+  );
+  assert.deepEqual(
+    await memoryResult(p.call(workerPath + "/source?taskId=5")),
+    { approved: false },
+  );
+});
+test("Worker checklist · preview merges sources, excludes checked lines, enforces limits and title fallback", async (t) => {
+  const p = await workerFixture(t);
+  const description =
+    "- [ ] Check UTF-8\n* [ ] Handle commas\n- [x] Already done\n- [ ] Check UTF-8";
+  await p.patch(2, { description });
+  const { result, confirm } = await p.preview({ revision: 2 });
+  assert.deepEqual(result.checks[0], {
+    text: "Check UTF-8",
+    sources: ["Task description", "Requested criterion"],
+  });
+  assert.equal(result.checks[1].text, "Handle commas");
+  assert.deepEqual(result.checks[2].sources, ["Verify skill · Review"]);
+  assert.equal(result.checks.length, 3);
+  assert.equal(
+    (await p.send({ ...confirm, includeDescription: false })).status,
+    409,
+  );
+  const excluded = await p.preview({ revision: 2, includeDescription: false });
+  assert.equal(excluded.result.checks[0].text, (await p.tasks())[1].title);
+  assert.doesNotMatch(JSON.stringify(excluded.result), /Handle commas/);
+  assert.equal((await p.send({ ...excluded.confirm, checks: [] })).status, 400);
+  const verify = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "skill",
+      body: {
+        name: "Requested criterion",
+        phase: "Verify",
+        step: "Review {task}",
+        description: "Check UTF-8",
+      },
+    }),
+  );
+  const custom = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(4), checklist: true, skills: [verify.id] },
+    }),
+  );
+  const selected = {
+    agentId: custom.id,
+    version: 1,
+    revision: 2,
+    includeDescription: false,
+  };
+  const collision = await p.preview(selected);
+  assert.deepEqual(collision.result.checks[1].sources, [
+    "Requested criterion",
+    "Verify skill · Requested criterion",
+  ]);
+  const onlySkill = await p.preview({ ...selected, criterion: "" });
+  assert.deepEqual(onlySkill.result.checks[1].sources, [
+    "Verify skill · Requested criterion",
+  ]);
+  await p.patch(2, {
+    description: Array.from({ length: 21 }, (_, i) => "- [ ] " + i).join("\n"),
+  });
+  assert.equal(
+    (await p.send({ ...p.input({ revision: 3 }), op: "preview" })).status,
+    400,
+  );
+  await p.patch(2, { description: "- [ ] " + "界".repeat(3000) });
+  assert.equal(
+    (await p.send({ ...p.input({ revision: 4 }), op: "preview" })).status,
+    400,
+  );
+  assert.deepEqual((await p.history()).history, []);
+});
+test("Worker checklist · idempotent confirmation, competing decisions and no workspace or model side effects", async (t) => {
+  const p = await workerFixture(t);
+  const tasks = await p.tasks(),
+    notes = await memoryResult(p.call(memoryPath));
+  const { confirm, result } = await p.preview();
+  const [a, b] = await Promise.all([p.send(confirm), p.send(confirm)]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  const { id } = await a.json();
+  assert.deepEqual(await b.json(), { id });
+  assert.equal(
+    (await p.send({ ...confirm, criterion: "altered" })).status,
+    409,
+  );
+  const records = (await p.history()).history;
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0].checks, result.checks);
+  const decide = (accepted: boolean) =>
+    p.send({ op: "decide", id, revision: 1, taskId: 2, accepted });
+  const responses = await Promise.all([decide(true), decide(false)]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+  const row = (await p.history()).history[0];
+  assert.equal(row.decision?.accepted, responses[0].ok);
+  assert.equal(row.revision, 2);
+  assert.equal((await p.read()).ai.used, 0);
+  assert.deepEqual((await memoryResult(p.call(memoryPath))).notes, notes.notes);
+  assert.deepEqual(await p.tasks(), tasks);
+});
+test("Worker checklist · task, worker and policy changes block stale previews and decisions", async (t) => {
+  const p = await workerFixture(t);
+  const old = await p.preview();
+  await p.patch(2, { title: "Updated criteria" });
+  assert.equal((await p.send(old.confirm)).status, 409);
+  const pending = await p.preview({ revision: 2 });
+  const id = (await memoryResult<{ id: number }>(p.send(pending.confirm))).id;
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: "supervisor",
+      version: 1,
+      body: { ...fromTemplate(1), reportsTo: "", instructions: "New route" },
+    }),
+  );
+  const decide = (id: number) =>
+    p.send({ op: "decide", taskId: 2, id, revision: 1, accepted: true });
+  assert.equal((await decide(id)).status, 409);
+  assert.ok((await p.history()).history[0].stale);
+  const fresh = await p.preview({ revision: 2 });
+  const saved = await memoryResult<{ id: number }>(p.send(fresh.confirm));
+  await memoryResult(p.send({ op: "policy", enabled: false, revision: 1 }));
+  assert.equal((await decide(saved.id)).status, 409);
+  assert.equal(
+    (await p.send({ ...p.input({ revision: 2 }), op: "preview" })).status,
+    409,
+  );
+});
+
+test("Worker checklist · owner opts in, manager grants, member runs and explicit denial wins", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await memoryResult<{ id: number }>(
+    a.request("organizations", {
+      name: "Workers",
+      kind: "Standard",
+      discoverable: true,
+      confirm: true,
+    }),
+  );
+  const owner = client(a, a.cookie, id);
+  const cookie = await account(a, "workers@example.org"),
+    member = client(a, cookie, id);
+  const person = (await (await client(a, cookie)("me")).json()).user;
+  await memoryResult(client(a, cookie)("join", { id, request: true }));
+  const manage = (data: object) => memoryResult(owner("manage", data));
+  await manage({ op: "approve", id: person.id });
+  await manage({ op: "membership", id: person.id, role: "Manager" });
+  const project = await (await owner("projects", { name: "Demo" })).json();
+  const task = await (
+    await owner("tasks", { projectId: project.id, title: "CSV" })
+  ).json();
+  const path = "projects/" + project.id + "/agents",
+    work = path + "/work";
+  assert.equal((await member(work, enableWorkers)).status, 403);
+  await memoryResult(owner(work, enableWorkers));
+  await memoryResult(member(path, grantChecklist));
+  await manage({
+    op: "team",
+    team: {
+      name: "Design",
+      users: [],
+      managers: [],
+      department: "",
+      description: "",
+    },
+  });
+  const team = (await (await owner("management")).json()).teams[0].id;
+  const wrong = await memoryResult<{ id: string }>(
+    member(path, {
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(2), team, checklist: true },
+    }),
+  );
+  const run = await memoryResult<{ id: number }>(
+    owner(path, {
+      op: "run",
+      taskId: task.id,
+      revision: 1,
+      agentId: "planner",
+      version: 2,
+    }),
+  );
+  const { created } = await memoryResult<{ created: number[] }>(
+    owner(path, { op: "decide", runId: run.id, approve: true }),
+  );
+  await manage({ op: "membership", id: person.id, role: "Member" });
+  assert.equal(
+    (await member(path, { ...grantChecklist, version: 2 })).status,
+    403,
+  );
+  const input = {
+    taskId: created[0],
+    op: "preview",
+    version: 2,
+    revision: 1,
+    agentId: "planner",
+    criterion: "",
+    includeDescription: true,
+    requestId: randomUUID(),
+  };
+  assert.equal(
+    (await member(work, { ...input, agentId: wrong.id, version: 1 })).status,
+    409,
+  );
+  const { ticket } = await memoryResult<ChecklistPreview>(member(work, input));
+  const confirm = { ...input, ticket, op: "confirm" };
+  assert.equal((await owner(work, confirm)).status, 409);
+  const result = await memoryResult<{ id: number }>(member(work, confirm));
+  await manage({
+    op: "role",
+    role: { name: "No changes", rules: { editTasks: "Deny" } },
+  });
+  await manage({
+    op: "assign",
+    assignment: {
+      subject: person.id,
+      role: "No changes",
+      target: String(project.id),
+      level: "Project",
+    },
+  });
+  const view = await memoryResult<WorkerActivity>(
+    member(work + "?taskId=" + created[0]),
+  );
+  assert.equal(view.canAssign, false);
+  assert.equal(view.history.length, 1);
+  for (const command of [
+    input,
+    confirm,
+    {
+      op: "decide",
+      taskId: created[0],
+      id: result.id,
+      revision: 1,
+      accepted: true,
+    },
+  ])
+    assert.equal((await member(work, command)).status, 403);
+});
+
+test("Worker checklist · upgrade, restart, audit, archive and permanent deletion retire the original binding", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-workers-")),
+    path = join(dir, "db");
+  let a = await start(path);
+  t.after(() => {
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await a.request("projects", { name: "First" });
+  await a.request("tasks", { projectId: 1, title: "CSV" });
+  const agents = (body: object) => a.request("projects/1/agents", body);
+  const plan = await memoryResult<{ id: number }>(
+    agents({
+      op: "run",
+      taskId: 1,
+      revision: 1,
+      agentId: "planner",
+      version: 1,
+    }),
+  );
+  await memoryResult(agents({ op: "decide", runId: plan.id, approve: true }));
+  assert.equal(
+    (await a.request("tasks/2", { revision: 1, parentId: null }, "PATCH"))
+      .status,
+    200,
+  );
+  a.stop();
+  const legacy = new Database(path);
+  legacy.exec(
+    "DROP TABLE worker_steps; DROP TABLE worker_checklists; DROP TABLE worker_policy",
+  );
+  legacy.close();
+  a = await start(path);
+  const history = () =>
+    memoryResult<WorkerActivity>(a.request(workerPath + "?taskId=2"));
+  const detached = await history();
+  assert.equal(detached.enabled, false);
+  assert.equal(detached.source?.runId, plan.id);
+  assert.match(detached.blocker, /linked/);
+  assert.equal(
+    (await a.request("tasks/2", { revision: 2, parentId: 1 }, "PATCH")).status,
+    200,
+  );
+  await memoryResult(a.request(workerPath, enableWorkers));
+  await memoryResult(agents(grantChecklist));
+  const input = {
+    taskId: 2,
+    revision: 3,
+    agentId: "planner",
+    version: 2,
+    criterion: "private criterion",
+    includeDescription: true,
+    requestId: randomUUID(),
+  };
+  const { ticket } = await memoryResult<ChecklistPreview>(
+    a.request(workerPath, { ...input, op: "preview" }),
+  );
+  const { id } = await memoryResult<{ id: number }>(
+    a.request(workerPath, { ...input, op: "confirm", ticket }),
+  );
+  const decide = {
+    op: "decide",
+    taskId: 2,
+    id,
+    revision: 1,
+    accepted: false,
+    reason: "missing a check",
+  };
+  const decisions = await Promise.all([
+    a.request(workerPath, decide),
+    a.request(workerPath, { ...decide, accepted: true, reason: "" }),
+  ]);
+  assert.deepEqual(decisions.map((r) => r.status).sort(), [200, 409]);
+  const saved = (await history()).history;
+  assert.ok(saved[0].decision);
+  assert.equal(saved[0].inputs.task.revision, 3);
+  assert.deepEqual(
+    saved[0].inputs.agents.map((a) => [a.id, a.version]),
+    [
+      ["supervisor", 1],
+      ["planner", 2],
+    ],
+  );
+  a.stop();
+  a = await start(path);
+  assert.deepEqual((await history()).history, saved);
+  const batch = (id: number, action: string, revision: number) =>
+    a.request("tasks/batch", {
+      projectId: 1,
+      tasks: [{ id, revision }],
+      action,
+    });
+  for (const id of [1, 2]) {
+    const revision = id === 1 ? 1 : 3;
+    await memoryResult(batch(id, "archive", revision));
+    assert.equal((await a.request(workerPath + "?taskId=2")).status, 404);
+    await memoryResult(batch(id, "restore", revision + 1));
+    assert.equal((await history()).history.length, 1);
+  }
+  const db = new Database(path);
+  try {
+    const audit = db
+      .prepare("SELECT * FROM audit WHERE event='Worker checklist decided'")
+      .all();
+    assert.equal(audit.length, 1);
+    assert.doesNotMatch(
+      JSON.stringify(audit),
+      /private criterion|missing a check/,
+    );
+    db.exec("DELETE FROM activity; DELETE FROM tasks WHERE id>=2");
+    assert.equal(
+      db.prepare("SELECT count(*) FROM worker_checklists").pluck().get(),
+      0,
+    );
+    await a.request("tasks", { projectId: 1, title: "reused", parentId: 1 });
+    assert.equal((await history()).source, null);
+    db.exec("DELETE FROM activity; DELETE FROM tasks; DELETE FROM projects");
+    for (const table of ["worker_steps", "worker_checklists", "worker_policy"])
+      assert.equal(
+        db
+          .prepare("SELECT count(*) FROM " + table)
+          .pluck()
+          .get(),
+        0,
+      );
+  } finally {
+    db.close();
+  }
 });

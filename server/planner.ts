@@ -3,6 +3,13 @@ import type { Project, Task } from "../src/model";
 import { Invalid } from "./identity";
 
 // The local provider consumes structured skills. It has no tools, credentials or network.
+export function unchecked(description: string) {
+  return description
+    .split(/\r?\n/)
+    .map((line) => /^\s*[-*]\s+\[ \]\s+(.+)$/.exec(line)?.[1].trim())
+    .filter((line): line is string => !!line);
+}
+
 export function propose(
   agent: Agent,
   skills: Skill[],
@@ -34,10 +41,7 @@ export function propose(
       children.length +
         " active subtasks already exist. Check for overlapping work.",
     );
-  const checklist = task.description
-    .split(/\r?\n/)
-    .map((line) => /^\s*[-*]\s+\[ \]\s+(.+)$/.exec(line)?.[1].trim())
-    .filter((line): line is string => !!line);
+  const checklist = unchecked(task.description);
   const steps: Step[] = [];
   let needs: number[] = [];
   for (const phase of phases) {
