@@ -967,3 +967,102 @@ test("Agent library · reusable skills, agent versions and disabling on mobile",
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
 });
+
+test("Agent graph · historical routes, parallel steps and approved task links", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const view = page.getByRole("region", { name: "Communication graph" });
+  const detail = page.getByRole("region", { name: "Node details" });
+  await page.goto("/");
+  await btn("New project").click();
+  await field("Project name").fill("Graph sandbox");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Graph sandbox" }),
+  ).toBeVisible();
+  await btn("New task").click();
+  await field("Title").fill("Release");
+  await field("Description").fill("- [ ] Design screens\n- [ ] Build routes");
+  await btn("Create task").click();
+  await page.getByText("Release", { exact: true }).click();
+  await btn("Open in Agents").click();
+  await btn("Propose plan").click();
+  await btn("Approve 4 subtasks").click();
+  await expect(page.getByRole("status")).toContainText("4 subtasks added");
+  await btn("Edit agent").click();
+  await field("Agent name").fill("Release lead");
+  await btn("Save new version").click();
+  await expect(
+    page.getByRole("heading", { name: "Release lead" }),
+  ).toBeVisible();
+  await btn("Trace run").click();
+  await expect(
+    view.getByRole("button", { name: /Agent · v1 Planner/ }),
+  ).toBeVisible();
+  await expect(view.getByText("Release lead")).toHaveCount(0);
+  await field("Find graph node").selectOption("step-3");
+  await expect(
+    detail.getByRole("heading", { name: "Depends on" }),
+  ).toBeVisible();
+  await expect(
+    detail.getByRole("button", { name: "Design screens" }),
+  ).toBeVisible();
+  await detail.getByRole("button", { name: "Build routes" }).click();
+  await expect(
+    view.getByRole("button", { name: /Build routes/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(view.locator(".mapNode.upstream")).toHaveCount(6);
+  await detail.getByRole("button", { name: /^Open / }).click();
+  await expect(field("Title")).toHaveValue("Build routes");
+  await page.keyboard.press("Escape");
+  await detail.getByRole("button", { name: /View run/ }).click();
+  await expect(page.getByRole("status")).toContainText("4 subtasks added");
+  await btn("Graph").click();
+  await expect(view.getByText("Release lead")).toBeVisible();
+  await expect(detail).toContainText("Effective · Planner");
+  await field("Graph source").selectOption({ index: 1 });
+  await expect(view.getByText("Planner", { exact: true })).toBeVisible();
+});
+
+test("Agent graph · keyboard selection, zoom and return to library on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await btn("Graph").click();
+  const view = page.getByRole("region", { name: "Communication graph" });
+  // The starting zoom depends on how many agents share a row.
+  await btn("Actual size").click();
+  await expect(btn("Actual size")).toHaveText("100%");
+  await btn("Zoom in").click();
+  await expect(btn("Actual size")).toHaveText("115%");
+  await btn("Fit graph").click();
+  await expect
+    .poll(() =>
+      view.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth + 1 &&
+          el.scrollHeight <= el.clientHeight + 1,
+      ),
+    )
+    .toBe(true);
+  const root = view.getByRole("button", { name: /Project supervisor/ });
+  await root.focus();
+  await page.keyboard.press("Enter");
+  await expect(root).toHaveAttribute("aria-pressed", "true");
+  const detail = page.getByRole("region", { name: "Node details" });
+  await expect(
+    detail.getByRole("heading", { name: "Project supervisor" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await btn("Open in library").click();
+  await expect(
+    page.getByRole("heading", { name: "Project supervisor" }),
+  ).toBeVisible();
+});

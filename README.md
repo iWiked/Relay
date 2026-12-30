@@ -108,6 +108,8 @@ Organization task owners use member email addresses and team names. Personal pro
 
 Open an unfinished task and choose **Open in Agents → Propose plan**. Review the proposed steps and dependencies before approving them. Approval creates linked Backlog subtasks. Rejection leaves the task alone. Each unchecked Markdown item such as `- [ ] Check mobile` creates a separate work step with the default Planner.
 
+Choose **Agents → Graph** to explore the current supervisor hierarchy, or **Trace run** to follow a saved route from its trigger to the proposed tasks. Select a step to see its prerequisites and open an approved subtask.
+
 The [agent architecture guide](docs/phase-3.md) explains project supervisors, reusable skills, events and dependency graphs. Phase 3.1 runs entirely on local rules. It requires no AI key, sends no task data to a model and starts with automatic triggers off.
 
 ## Verify locally

@@ -1,0 +1,259 @@
+.mapShell {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  --view-height: clamp(420px, 57vh, 640px);
+}
+.mapToolbar {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.mapToolbar select {
+  width: auto;
+  max-width: 32%;
+  min-width: 0;
+}
+.mapToolbar select:last-child {
+  margin-left: auto;
+}
+.mapLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(248px, 26%);
+}
+.mapViewport {
+  position: relative;
+  min-width: 0;
+  background:
+    radial-gradient(#dcdfea 0.9px, transparent 1px) 0 0 / 17px 17px,
+    #f8f9fd;
+}
+.mapPane {
+  display: flex;
+  height: var(--view-height);
+  overflow: auto;
+  cursor: grab;
+  user-select: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.mapPane:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+.mapPane:active {
+  cursor: grabbing;
+}
+.mapBounds {
+  margin: auto;
+  flex: none;
+  position: relative;
+  overflow: clip;
+}
+.mapScene {
+  position: absolute;
+  transform-origin: top left;
+}
+.mapScene .mapEdges {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.mapEdges > path {
+  stroke: #adb5ca;
+  stroke-width: 1.65;
+  fill: none;
+}
+.mapEdges marker path {
+  fill: #adb5ca;
+}
+.mapEdges > path.active {
+  stroke: var(--brand);
+  stroke-width: 2;
+}
+.mapEdges marker path.active {
+  fill: var(--brand);
+}
+.mapNode {
+  position: absolute;
+  background: white;
+  border: 1px solid #d5d9e6;
+  box-shadow: 0 3px 6px #3842690d;
+  border-radius: 12px;
+  padding: 0 12px;
+  gap: 10px;
+}
+.mapNode.upstream {
+  border-color: #a89dfa;
+}
+.mapNode:hover,
+.mapNode[aria-pressed="true"] {
+  border-color: var(--brand);
+  box-shadow:
+    0 0 0 3px #604ce222,
+    0 4px 10px #443a9217;
+}
+.mapNode[aria-pressed="true"] {
+  border-width: 2px;
+  padding-inline: 11px;
+}
+.mapNode span:last-child {
+  min-width: 0;
+}
+.mapNode strong,
+.mapNode small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.mapNode strong {
+  font-size: 13px;
+  font-weight: 620;
+}
+.mapIcon {
+  width: 33px;
+  height: 33px;
+  border-radius: 9px;
+  background: var(--lav);
+  color: #5342c0;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+.mapNode.policy .mapIcon,
+.mapNode.supervisor .mapIcon {
+  color: #3462ac;
+  background: #e7f0ff;
+}
+.mapNode.output .mapIcon,
+.mapNode.step .mapIcon {
+  color: #16775a;
+  background: #dcf7ef;
+}
+.mapNode.trigger .mapIcon {
+  color: #965606;
+  background: #fff1d8;
+}
+.mapZoom {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 3px 8px #25255e0d;
+}
+.mapZoom button:nth-child(2) {
+  font-size: 12px;
+  justify-content: center;
+  width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+.mapZoom button:last-child {
+  border-left: 1px solid var(--line);
+  border-radius: 0 5px 5px 0;
+}
+.mapInspector {
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  max-height: var(--view-height);
+  overflow-y: auto;
+  min-width: 0;
+}
+.mapInspector button {
+  flex-shrink: 0;
+}
+.mapIdentity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.mapIdentity h2 {
+  font-size: 16px;
+}
+.mapInspector p {
+  white-space: pre-wrap;
+  color: #485268;
+  font-size: 13px;
+}
+.mapInspector .text,
+.mapLinks button {
+  color: #5342c0;
+  font-size: 13px;
+  gap: 6px;
+}
+.mapInspector svg {
+  flex: none;
+}
+.mapLinks {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 7px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.mapLinks h3 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.mapLinks button {
+  padding-block: 4px;
+}
+.mapLinks button:hover,
+.mapInspector .text:hover {
+  text-decoration: underline;
+}
+@media (max-width: 1080px) {
+  .mapToolbar small {
+    display: none;
+  }
+  .mapToolbar select {
+    max-width: 48%;
+  }
+}
+@media (max-width: 760px) {
+  .mapShell {
+    --view-height: 365px;
+  }
+  .mapLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mapInspector {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    max-height: none;
+    padding: 16px;
+  }
+  .mapToolbar {
+    padding: 10px;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mapToolbar select {
+    width: 100%;
+    max-width: none;
+  }
+  .mapZoom {
+    position: static;
+    margin: 0 auto;
+    width: fit-content;
+    box-shadow: none;
+  }
+  .mapZoom .icon {
+    width: 34px;
+    height: 34px;
+  }
+}

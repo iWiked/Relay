@@ -28,6 +28,16 @@ The two checks can run in parallel. Review depends on both. Relay skips the chec
 
 The [shared definitions](../src/agents.ts) describe levels, skills, templates and routes. [The service](../server/agents.ts) handles authority, scheduling, storage and approval. [The planner](../server/planner.ts) transforms task context into advice or steps. [The review screen](../src/agent-panel.tsx) displays the stored result.
 
+## Phase 3.2 · Explore the communication graph
+
+Choose **Agents → Graph** for the current project hierarchy. Select a supervisor or agent to highlight its route from the workspace policy. Compare configured and effective autonomy in the details panel. **Open in library** returns to that agent's settings and task picker.
+
+Choose **Trace run** in history or switch the graph source to a saved run. Follow the trigger, recorded supervisor route, agent version, output and proposed steps. The route uses the names recorded during that run, even if someone has since renamed an agent. The arrows after the output represent task dependencies. Parallel steps can share a prerequisite. Approval status and the reviewer appear on the output node. Open any available approved subtask directly from its step.
+
+Use the second selector to jump to a node. Click a predecessor or successor in the details panel to follow an edge. Drag the background or scroll to pan, use the zoom controls to fit large graphs, or navigate with Tab and Enter. Select **View run** to return to Relay's usual review and approval controls.
+
+The [graph builder](../src/agent-graph.ts) derives the layout from the library and stored runs. [The interactive view](../src/agent-map.tsx) uses the same authorized response as the library. The graph is read-only. Refresh to see changes from other sessions. The displayed route records routing decisions and dependencies. There is no live stream of messages between AI workers.
+
 ## Autonomy and access
 
 | Level | Behavior |

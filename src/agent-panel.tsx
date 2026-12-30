@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Copy,
   GitBranch,
   Layers,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   type Agent,
   type Run,
 } from "./agents";
+import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
 import type { Project, Task, Workspace } from "./model";
@@ -47,6 +49,7 @@ function Review({
   decide,
   busy,
   canApprove,
+  trace,
 }: {
   run: Run;
   open: Props["open"];
@@ -54,6 +57,7 @@ function Review({
   decide: (approve: boolean) => void;
   busy: boolean;
   canApprove: boolean;
+  trace: () => void;
 }) {
   const task = tasks.find((t) => t.id === run.taskId);
   const key = (id: number) => tasks.find((t) => t.id === id);
@@ -65,6 +69,10 @@ function Review({
           Run #{run.id} · {run.trigger} ·{" "}
           {new Date(run.created).toLocaleString()}
         </small>
+        <button className="outline" onClick={trace}>
+          <Network />
+          Trace run
+        </button>
       </div>
       <h2>
         <button disabled={!task} onClick={() => task && open(task)}>
@@ -199,31 +207,41 @@ export function Agents({
   const access = data.permissions[project.id] ?? [];
   const manage = access.includes("manageAgents"),
     canRun = access.includes("runAgents");
-  const [panel, setPanel] = useState<AgentPanel>();
+  const [loaded, setLoaded] = useState<{
+    panel: AgentPanel;
+    workspace: Workspace;
+  }>();
+  const panel = loaded?.panel;
   const [problem, setProblem] = useState("");
   const [reload, refresh] = useState(0);
-  const [loading, wait] = useState(true);
   const [agentId, pick] = useState("planner");
   const [selected, choose] = useState(taskId ?? 0);
   const [runId, select] = useState<number>();
+  // Undefined opens the library. Zero displays the current hierarchy.
+  const [graphId, graph] = useState<number>();
+  const header = useRef<HTMLDivElement>(null);
+  const history = useRef<HTMLDivElement>(null);
+  const reviewOnReturn = useRef(false);
+  useEffect(() => {
+    if (graphId === undefined && reviewOnReturn.current) {
+      reviewOnReturn.current = false;
+      history.current?.scrollIntoView({ block: "start" });
+    } else header.current?.scrollIntoView({ block: "nearest" });
+  }, [graphId]);
   const [dialog, show] = useState<AgentDialog>();
   useEffect(() => {
     if (!manage && !canRun) return;
     let active = true;
-    wait(true);
     setProblem("");
     request<AgentPanel>(path, undefined, space)
       .then((d) => {
-        if (active) setPanel(d);
+        if (active) setLoaded({ panel: d, workspace: data });
       })
       .catch((e) => {
         if (active) {
-          setPanel(undefined);
+          setLoaded(undefined);
           setProblem(message(e));
         }
-      })
-      .finally(() => {
-        if (active) wait(false);
       });
     return () => {
       active = false;
@@ -267,8 +285,11 @@ export function Agents({
   const task = options.find((t) => t.id === selected);
   const runs = panel.runs;
   const run = runs.find((r) => r.id === runId) ?? runs[0];
+  const displayedRun = runs.find((r) => r.id === graphId);
   const pending = runs.filter((r) => r.state === "Pending").length;
-  const locked = busy || loading;
+  // A workspace refresh can render before the effect starts the library request.
+  // Keep writes locked until this exact snapshot has matching agent data.
+  const locked = busy || loaded.workspace !== data;
   function edit(d?: AgentDialog) {
     clear();
     show(d);
@@ -289,8 +310,10 @@ export function Agents({
   }
   return (
     <div className="agentPage">
-      <div className="agentRow agentHeader">
-        <h2>Agent library</h2>
+      <div ref={header} className="agentRow agentHeader">
+        <h2>
+          {graphId === undefined ? "Agent library" : "Communication graph"}
+        </h2>
         <span className="agentLocal">Local rules · No API costs</span>
         <button
           className="icon"
@@ -304,7 +327,26 @@ export function Agents({
         >
           <RefreshCw />
         </button>
-        {manage && (
+        <button
+          className="outline"
+          onClick={() => {
+            clear();
+            graph(graphId === undefined ? 0 : undefined);
+          }}
+        >
+          {graphId === undefined ? (
+            <>
+              <Network />
+              Graph
+            </>
+          ) : (
+            <>
+              <Layers />
+              Agent library
+            </>
+          )}
+        </button>
+        {manage && graphId === undefined && (
           <>
             <button
               className="outline"
@@ -325,203 +367,228 @@ export function Agents({
           </>
         )}
       </div>
-      <div className="agentLayout">
-        <div className="agentSide">
-          <section className="agentBox agentList">
-            {agents.map((a) => (
-              <button
-                key={a.id}
-                aria-pressed={a.id === agent.id}
-                onClick={() => selectAgent(a)}
-              >
-                {a.supervisor ? <Workflow /> : <Bot />}
-                <span>
-                  <strong>{a.name}</strong>
-                  <small>
-                    {autonomy[effective(a, panel)]} · v{a.version}
-                  </small>
+      {graphId !== undefined ? (
+        <AgentMap
+          key={displayedRun?.id ?? 0}
+          panel={panel}
+          agentId={agent.id}
+          run={displayedRun}
+          tasks={tasks}
+          open={open}
+          showRun={graph}
+          library={(id) => {
+            if (id) pick(id);
+            if (displayedRun) {
+              select(displayedRun.id);
+              reviewOnReturn.current = true;
+            }
+            graph(undefined);
+          }}
+        />
+      ) : (
+        <div className="agentLayout">
+          <div className="agentSide">
+            <section className="agentBox agentList">
+              {agents.map((a) => (
+                <button
+                  key={a.id}
+                  aria-pressed={a.id === agent.id}
+                  onClick={() => selectAgent(a)}
+                >
+                  {a.supervisor ? <Workflow /> : <Bot />}
+                  <span>
+                    <strong>{a.name}</strong>
+                    <small>
+                      {autonomy[effective(a, panel)]} · v{a.version}
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </section>
+            <section className="agentBox agentPolicy">
+              <h3>
+                <ShieldCheck />
+                Autonomy limits
+              </h3>
+              {(["workspace", "project"] as const).map((scope) => (
+                <button
+                  key={scope}
+                  aria-label={
+                    (scope === "workspace" ? "Workspace" : "Project") +
+                    " policy"
+                  }
+                  disabled={
+                    locked ||
+                    !manage ||
+                    (scope === "workspace" && org.me.role !== "Owner")
+                  }
+                  onClick={() => edit({ kind: "policy", scope })}
+                >
+                  <span>{scope}</span>
+                  <b>{autonomy[panel[scope].limit]}</b>
+                  <Settings2 />
+                </button>
+              ))}
+              <small>The lowest limit in the supervisor chain applies.</small>
+            </section>
+          </div>
+          <div className="agentMain">
+            <section className="agentBox agentLaunch">
+              <div className="agentRow">
+                <span className="agentGlyph">
+                  <Bot />
                 </span>
-              </button>
-            ))}
-          </section>
-          <section className="agentBox agentPolicy">
-            <h3>
-              <ShieldCheck />
-              Autonomy limits
-            </h3>
-            {(["workspace", "project"] as const).map((scope) => (
-              <button
-                key={scope}
-                aria-label={
-                  (scope === "workspace" ? "Workspace" : "Project") + " policy"
-                }
-                disabled={
-                  locked ||
-                  !manage ||
-                  (scope === "workspace" && org.me.role !== "Owner")
-                }
-                onClick={() => edit({ kind: "policy", scope })}
-              >
-                <span>{scope}</span>
-                <b>{autonomy[panel[scope].limit]}</b>
-                <Settings2 />
-              </button>
-            ))}
-            <small>The lowest limit in the supervisor chain applies.</small>
-          </section>
-        </div>
-        <div className="agentMain">
-          <section className="agentBox agentLaunch">
-            <div className="agentRow">
-              <span className="agentGlyph">
-                <Bot />
-              </span>
-              <h2>{agent.name}</h2>
-              {manage && (
+                <h2>{agent.name}</h2>
+                {manage && (
+                  <>
+                    <button
+                      className="outline"
+                      disabled={locked}
+                      onClick={() => edit({ kind: "agent", agent })}
+                    >
+                      <Settings2 />
+                      Edit agent
+                    </button>
+                    <button
+                      className="icon"
+                      title="Duplicate agent"
+                      aria-label="Duplicate agent"
+                      disabled={locked}
+                      onClick={() => edit({ kind: "agent", agent, copy: true })}
+                    >
+                      <Copy />
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="agentPath">
+                <GitBranch />
+                {[panel.workspace.supervisor, ...chain.map((a) => a.name)]
+                  .filter(Boolean)
+                  .join(" → ")}
+              </div>
+              <div className="agentRow">
+                {agent.skills.map((id) => (
+                  <span className="agentBadge" key={id}>
+                    {panel.skills.find((s) => s.id === id)?.name}
+                  </span>
+                ))}
+              </div>
+              <p>
+                {autonomy[cap]} · Manual{agent.onCreate ? " · New tasks" : ""}
+                {agent.everyHours
+                  ? " · Every " + agent.everyHours + "h"
+                  : ""} ·{" "}
+                {agent.onCreate || agent.everyHours
+                  ? "Up to " + agent.dailyLimit + " automatic runs per day"
+                  : "Automatic triggers off"}
+              </p>
+              {panel.triggerErrors[agent.id] && (
+                <div role="alert">
+                  Last automatic run · {panel.triggerErrors[agent.id]}
+                </div>
+              )}
+              {canRun && (
                 <>
-                  <button
-                    className="outline"
-                    disabled={locked}
-                    onClick={() => edit({ kind: "agent", agent })}
-                  >
-                    <Settings2 />
-                    Edit agent
-                  </button>
-                  <button
-                    className="icon"
-                    title="Duplicate agent"
-                    aria-label="Duplicate agent"
-                    disabled={locked}
-                    onClick={() => edit({ kind: "agent", agent, copy: true })}
-                  >
-                    <Copy />
-                  </button>
+                  <div className="agentRow agentPicker">
+                    <select
+                      aria-label="Choose task for agent"
+                      disabled={locked || !cap}
+                      value={task?.id ?? ""}
+                      onChange={(e) => {
+                        choose(Number(e.target.value));
+                        clear();
+                      }}
+                    >
+                      <option value="">
+                        {options.length
+                          ? "Select an unfinished task"
+                          : "No eligible tasks"}
+                      </option>
+                      {options.map((t) => (
+                        <option value={t.id} key={t.id}>
+                          {t.key} · {t.title}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="primary"
+                      disabled={locked || !task || !cap}
+                      onClick={() =>
+                        task &&
+                        save({
+                          op: "run",
+                          agentId: agent.id,
+                          version: agent.version,
+                          taskId: task.id,
+                          revision: task.revision,
+                        })
+                      }
+                    >
+                      {cap === 2 ? <Sparkles /> : <Play />}
+                      {cap === 2
+                        ? "Propose plan"
+                        : cap === 1
+                          ? "Get suggestions"
+                          : "Disabled"}
+                    </button>
+                  </div>
+                  <small>
+                    {cap === 2
+                      ? "Tasks only change after approval. Use - [ ] lines in a task description for parallel implementation steps."
+                      : cap === 1
+                        ? "Read-only suggestions. No tasks will be created."
+                        : "Check this agent and its supervisor limits to enable runs."}
+                  </small>
                 </>
               )}
+            </section>
+            <div className="agentRow historyPicker" ref={history}>
+              <h2>Run history</h2>
+              <small>{pending} pending</small>
+              {!!runs.length && (
+                <select
+                  aria-label="Select run"
+                  value={run?.id}
+                  onChange={(e) => {
+                    clear();
+                    select(Number(e.target.value));
+                  }}
+                >
+                  {runs.map((r) => (
+                    <option value={r.id} key={r.id}>
+                      #{r.id} · {r.source} · {r.agent} · {r.state}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
-            <div className="agentPath">
-              <GitBranch />
-              {[panel.workspace.supervisor, ...chain.map((a) => a.name)]
-                .filter(Boolean)
-                .join(" → ")}
-            </div>
-            <div className="agentRow">
-              {agent.skills.map((id) => (
-                <span className="agentBadge" key={id}>
-                  {panel.skills.find((s) => s.id === id)?.name}
-                </span>
-              ))}
-            </div>
-            <p>
-              {autonomy[cap]} · Manual{agent.onCreate ? " · New tasks" : ""}
-              {agent.everyHours
-                ? " · Every " + agent.everyHours + "h"
-                : ""} ·{" "}
-              {agent.onCreate || agent.everyHours
-                ? "Up to " + agent.dailyLimit + " automatic runs per day"
-                : "Automatic triggers off"}
-            </p>
-            {panel.triggerErrors[agent.id] && (
-              <div role="alert">
-                Last automatic run · {panel.triggerErrors[agent.id]}
+            {run ? (
+              <Review
+                key={run.id}
+                trace={() => {
+                  clear();
+                  graph(run.id);
+                }}
+                run={run}
+                tasks={tasks}
+                open={open}
+                decide={(approve) =>
+                  save({ op: "decide", runId: run.id, approve })
+                }
+                busy={locked}
+                canApprove={canRun && access.includes("createTasks")}
+              />
+            ) : (
+              <div className="agentBox agentEmpty">
+                <GitBranch />
+                <strong>No runs yet</strong>
+                <p>Choose an agent and a task to see a proposal here.</p>
               </div>
             )}
-            {canRun && (
-              <>
-                <div className="agentRow agentPicker">
-                  <select
-                    aria-label="Choose task for agent"
-                    disabled={locked || !cap}
-                    value={task?.id ?? ""}
-                    onChange={(e) => {
-                      choose(Number(e.target.value));
-                      clear();
-                    }}
-                  >
-                    <option value="">
-                      {options.length
-                        ? "Select an unfinished task"
-                        : "No eligible tasks"}
-                    </option>
-                    {options.map((t) => (
-                      <option value={t.id} key={t.id}>
-                        {t.key} · {t.title}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    className="primary"
-                    disabled={locked || !task || !cap}
-                    onClick={() =>
-                      task &&
-                      save({
-                        op: "run",
-                        agentId: agent.id,
-                        version: agent.version,
-                        taskId: task.id,
-                        revision: task.revision,
-                      })
-                    }
-                  >
-                    {cap === 2 ? <Sparkles /> : <Play />}
-                    {cap === 2
-                      ? "Propose plan"
-                      : cap === 1
-                        ? "Get suggestions"
-                        : "Disabled"}
-                  </button>
-                </div>
-                <small>
-                  {cap === 2
-                    ? "Tasks only change after approval. Use - [ ] lines in a task description for parallel implementation steps."
-                    : cap === 1
-                      ? "Read-only suggestions. No tasks will be created."
-                      : "Check this agent and its supervisor limits to enable runs."}
-                </small>
-              </>
-            )}
-          </section>
-          <div className="agentRow historyPicker">
-            <h2>Run history</h2>
-            <small>{pending} pending</small>
-            {!!runs.length && (
-              <select
-                aria-label="Select run"
-                value={run?.id}
-                onChange={(e) => {
-                  clear();
-                  select(Number(e.target.value));
-                }}
-              >
-                {runs.map((r) => (
-                  <option value={r.id} key={r.id}>
-                    #{r.id} · {r.source} · {r.agent} · {r.state}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
-          {run ? (
-            <Review
-              key={run.id}
-              run={run}
-              tasks={tasks}
-              open={open}
-              decide={(approve) =>
-                save({ op: "decide", runId: run.id, approve })
-              }
-              busy={locked}
-              canApprove={canRun && access.includes("createTasks")}
-            />
-          ) : (
-            <div className="agentBox agentEmpty">
-              <GitBranch />
-              <strong>No runs yet</strong>
-              <p>Choose an agent and a task to see a proposal here.</p>
-            </div>
-          )}
         </div>
-      </div>
+      )}
       {dialog && (
         <AgentEditor
           {...{ dialog, panel, org, error, save }}
