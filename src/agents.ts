@@ -61,8 +61,9 @@ export type Step = {
   description: string;
   needs: number[];
 };
-export type Trigger = "Manual" | "Task created" | "Schedule";
-export type Activation = "run.requested" | "schedule.due" | "task.created";
+export type Trigger = "Peer review" | "Manual" | "Task created" | "Schedule";
+export type Activation =
+  "review.requested" | "run.requested" | "schedule.due" | "task.created";
 export type RunEvent =
   Activation | "supervisor.routed" | "plan.proposed" | "advice.ready";
 export type AISettings = {
@@ -86,6 +87,7 @@ export type ModelUsage = {
   outputTokens?: number;
 };
 export type Proposal = {
+  reviewOf?: number;
   notes?: NoteRef[];
   usage?: ModelUsage;
   agent: string;

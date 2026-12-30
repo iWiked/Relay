@@ -1,3 +1,5 @@
+import { reviewRoutes } from "./reviews";
+import type { ReviewRequest } from "../src/reviews";
 import { memoryRoutes } from "./memory";
 import { recallService, selection } from "./recall";
 import type { NoteRef } from "../src/memory";
@@ -129,6 +131,7 @@ type TriggerRow = {
   hours: number;
 };
 const triggersByEvent: Record<Activation, Trigger> = {
+  "review.requested": "Peer review",
   "run.requested": "Manual",
   "task.created": "Task created",
   "schedule.due": "Schedule",
@@ -368,6 +371,7 @@ export function agentService(
     peers: Task[],
     actor: Org["members"][number],
     notes?: NoteRef[],
+    reviewOf?: number,
   ) {
     const events: RunEvent[] = [event];
     const pid = t.projectId;
@@ -379,7 +383,7 @@ export function agentService(
       throw new Invalid("Choose an active, unfinished task.", 409);
     const project = service.project(pid);
     events.push("supervisor.routed");
-    const planning = cap === 2;
+    const planning = cap === 2 && !reviewOf;
     const path = [lib.workspace.supervisor, ...chain.map((a) => a.name)].filter(
       Boolean,
     );
@@ -406,6 +410,7 @@ export function agentService(
       );
     return {
       context,
+      reviewOf,
       notes,
       texts,
       events,
@@ -431,6 +436,7 @@ export function agentService(
     if (planning) validateGraph(steps);
     events.push(planning ? "plan.proposed" : "advice.ready");
     const body: SavedProposal = {
+      ...(prepared.reviewOf ? { reviewOf: prepared.reviewOf } : {}),
       ...(prepared.notes ? { notes: prepared.notes } : {}),
       ...("usage" in output ? { usage: output.usage } : {}),
       agent: agent.name,
@@ -472,7 +478,8 @@ export function agentService(
     const task = peers.find(
       (t) => t.id === row.taskId && t.state === "Active" && t.stage !== "Done",
     );
-    if (!task || !agent || effective(agent, lib) !== 2) return;
+    const reply = !!decode(row).reviewOf;
+    if (!task || !agent || effective(agent, lib) < (reply ? 1 : 2)) return;
     const chain = route(lib, agent, org, task);
     if (
       chain.length &&
@@ -492,9 +499,7 @@ export function agentService(
   ) {
     check(c, "runAgents", pid);
     check(c, "createTasks", pid);
-    const row = db
-      .prepare("SELECT * FROM agent_runs WHERE id=? AND projectId=?")
-      .get(runId, pid) as RunRow | undefined;
+    const row = runRow(pid, runId);
     if (!row) throw new Invalid("Plan not found", 404);
     if (row.state !== "Pending") conflict();
     const run = decode(row);
@@ -677,6 +682,20 @@ export function agentService(
     if (after.scope !== before.scope) conflict();
     return { prompt, scope: after.scope, fresh };
   }
+  // Both callers check the limit in this transaction before consuming a preview.
+  function reserveLocal(c: Context, pid: number, ai: AISettings) {
+    db.prepare(
+      "UPDATE agent_ai SET used=?,day=date('now') WHERE projectId=?",
+    ).run(ai.used + 1, pid);
+    service.audit(
+      c,
+      "Model attempt",
+      ai.model,
+      String(ai.used),
+      String(ai.used + 1),
+      pid,
+    );
+  }
   async function generate(
     req: Request,
     c: Context,
@@ -713,17 +732,7 @@ export function agentService(
           input.ticket,
         );
       }
-      db.prepare(
-        "UPDATE agent_ai SET used=?,day=date('now') WHERE projectId=?",
-      ).run(ai.used + 1, pid);
-      service.audit(
-        c,
-        "Model attempt",
-        ai.model,
-        String(ai.used),
-        String(ai.used + 1),
-        pid,
-      );
+      reserveLocal(c, pid, ai);
       return { ...request, reservation: undefined };
     })();
     function checkFresh(fresh: Context) {
@@ -780,24 +789,118 @@ export function agentService(
     }
   }
 
+  function loadReview(c: Context, pid: number, parentId: number) {
+    const row = runRow(pid, parentId);
+    if (!row) throw new Invalid("Proposal not found.", 404);
+    const parent = decode(row);
+    const parentBody = row.body;
+    if (!parent.steps.length || parent.reviewOf)
+      throw new Invalid("Only plans can receive reviews.", 409);
+    const lib = library(c.id, pid);
+    const peers = service.tasks(pid);
+    const task =
+      row.state === "Pending"
+        ? current(row, lib, c.org, service.project(pid), peers)
+        : undefined;
+    const reviewers = task
+      ? lib.agents.flatMap((a) => {
+          if (
+            a.id === row.agentId ||
+            !a.skills.includes("verify") ||
+            effective(a, lib) < 1
+          )
+            return [];
+          const chain = route(lib, a, c.org, task);
+          return chain.length
+            ? [
+                {
+                  id: a.id,
+                  version: a.version,
+                  route: [
+                    lib.workspace.supervisor,
+                    ...chain.map((r) => r.name),
+                  ].filter(Boolean),
+                },
+              ]
+            : [];
+        })
+      : [];
+    function prepareReply(input: ReviewRequest) {
+      const recipient = lib.agents.find((a) => a.id === input.recipientId);
+      if (!task || !recipient || !reviewers.some((a) => a.id === recipient.id))
+        conflict();
+      const ready = prepare(
+        "review.requested",
+        lib,
+        recipient,
+        c.org,
+        task,
+        peers,
+        c.me,
+        input.notes,
+        parentId,
+      );
+      const review = { question: input.question, steps: parent.steps };
+      return {
+        scope: JSON.stringify([parentId, parentBody, ready.context]),
+        payload: { ...payload(ready), review },
+        save: (draft: Draft | ReturnType<typeof propose>) =>
+          persist(ready, draft),
+      };
+    }
+    return { parent, reviewers, prepare: prepareReply };
+  }
+
+  function runRow(pid: number, runId: number) {
+    return db
+      .prepare("SELECT * FROM agent_runs WHERE id=? AND projectId=?")
+      .get(runId, pid) as RunRow | undefined;
+  }
+  function stale(
+    row: RunRow,
+    lib: Library,
+    org: Org,
+    project: Project,
+    peers: Task[],
+  ) {
+    const { reviewOf } = decode(row);
+    if (reviewOf) {
+      const parent = runRow(row.projectId, reviewOf);
+      return (
+        !parent ||
+        parent.state !== "Pending" ||
+        !current(parent, lib, org, project, peers) ||
+        !current(row, lib, org, project, peers)
+      );
+    }
+    return row.state === "Pending" && !current(row, lib, org, project, peers);
+  }
   app.get(path, (req, res) => {
+    const queryId = z
+      .string()
+      .regex(/^\d+$/)
+      .transform(Number)
+      .pipe(id)
+      .optional();
+    const { runId = 0, taskId = 0 } = z
+      .strictObject({ runId: queryId, taskId: queryId })
+      .parse(req.query);
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
     const manage = access(c, pid);
     const lib = library(c.id, pid);
     const rows = db
       .prepare(
-        "SELECT * FROM agent_runs WHERE projectId=? AND (state='Pending' OR id IN (SELECT id FROM agent_runs WHERE projectId=? ORDER BY id DESC LIMIT 30)) ORDER BY id DESC",
+        "SELECT * FROM agent_runs WHERE projectId=? AND (id=? OR state='Pending' OR (taskId=? AND id IN (SELECT parentId FROM agent_reviews WHERE projectId=?)) OR id IN (SELECT id FROM agent_runs WHERE projectId=? ORDER BY id DESC LIMIT 30)) ORDER BY id DESC",
       )
-      .all(pid, pid) as RunRow[];
-    const peers = rows.some((r) => r.state === "Pending")
+      .all(pid, runId, taskId, pid, pid) as RunRow[];
+    const peers = rows.some((r) => r.state === "Pending" || decode(r).reviewOf)
       ? service.tasks(pid)
       : [];
     const project = service.project(pid);
     const runs = rows.map((row) => ({
       ...decode(row),
-      stale:
-        row.state === "Pending" && !current(row, lib, c.org, project, peers),
+      stale: stale(row, lib, c.org, project, peers),
     }));
     const errors = db
       .prepare(
@@ -967,7 +1070,7 @@ export function agentService(
       if (!agent || !effective(agent, lib)) return;
       const recent = db
         .prepare(
-          "SELECT taskId,created FROM agent_runs WHERE projectId=? AND agentId=? AND created>? AND json_extract(body,'$.trigger')!='Manual' ORDER BY id DESC",
+          "SELECT taskId,created FROM agent_runs WHERE projectId=? AND agentId=? AND created>? AND json_extract(body,'$.trigger') IN ('Schedule','Task created') ORDER BY id DESC",
         )
         .all(pid, agentId, now - 24 * hour) as {
         taskId: number;
@@ -1063,6 +1166,20 @@ export function agentService(
         .sort((a, b) => a.name.localeCompare(b.name)),
   });
   const recall = recallService(db);
+  reviewRoutes(app, db, path, {
+    authorize: access,
+    load: loadReview,
+    settings,
+    refresh: service.refresh,
+    provider: service.provider,
+    tickets: recall,
+    checkIdle,
+    busy: (running) => {
+      generating = running;
+    },
+    reserve: reserveLocal,
+    audit: service.audit,
+  });
   const tick = () => {
     try {
       dispatch();

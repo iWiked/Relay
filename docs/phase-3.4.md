@@ -1,6 +1,6 @@
 # Phase 3.4 · Agent memory and collaboration
 
-[Saved memory and manual context selection](phase-3.md#phase-341--saved-memory) are implemented through Phase 3.4.2. Review, delegation and the remaining collaboration controls are proposed.
+[Memory, context selection and peer review](phase-3.md#phase-341--saved-memory) are implemented through Phase 3.4.3. Delegation remains proposed.
 
 ## Problem statement
 

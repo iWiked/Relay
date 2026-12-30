@@ -507,3 +507,73 @@
 .contextPicker .agentRow:last-child {
   justify-content: flex-end;
 }
+
+.peerReviews,
+.reviewRoutes {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  background: var(--soft);
+  padding: 14px 16px;
+  border-radius: 10px;
+}
+.agentPage > .peerReviews {
+  margin: 0 0 14px;
+}
+.peerReviews > .agentRow > button {
+  margin-left: auto;
+}
+.peerReviews > .agentRow svg,
+.reviewRoutes strong {
+  color: var(--brand);
+}
+.peerReviews ol {
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.peerReviews li {
+  display: grid;
+  gap: 6px;
+  border-left: 2px solid var(--brand);
+  padding: 4px 12px;
+  overflow-wrap: anywhere;
+}
+.peerReviews li button {
+  justify-self: start;
+}
+.peerReviews p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.reviewPicker .reviewWarning {
+  background: #fff6df;
+  color: #755117;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+.reviewPicker summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 550;
+}
+.reviewPicker details[open] summary,
+.reviewPicker details p {
+  margin-bottom: 10px;
+}
+.reviewPicker .contextNotes {
+  max-height: 26dvh;
+}
+.reviewRoutes {
+  overflow-wrap: anywhere;
+  gap: 4px;
+}
+.reviewRoutes strong {
+  font-size: 14px;
+}
+.reviewPicker pre {
+  max-height: 40dvh;
+  flex-shrink: 0;
+}

@@ -23,7 +23,7 @@ type Props = Location & {
 };
 
 // Only fetch bodies for the picker or a displayed run that references notes.
-function useNotes(
+export function useNotes(
   { path, space }: Location,
   agentId: string,
   revision: Run | number | undefined,
@@ -182,12 +182,6 @@ export function ContextPicker({
         !notes?.some((n) => n.id === ref.id && n.revision === ref.revision),
     );
   const disabled = busy || !notes || !picked.length || stale;
-  const matching = notes?.filter((n) =>
-    [n.text, attribution(n)]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  );
   function reload() {
     report("");
     review(undefined);
@@ -293,54 +287,9 @@ export function ContextPicker({
               attach them as review criteria. Only an explicitly confirmed
               Ollama request sends note text to a model.
             </p>
-            <div className="agentRow">
-              <input
-                type="search"
-                aria-label="Search context"
-                placeholder="Search notes or authors"
-                value={query}
-                disabled={busy}
-                onChange={(e) => search(e.target.value)}
-              />
-              <span className="agentBadge" role="status">
-                {picked.length} of {selectionLimit} selected
-              </span>
-            </div>
-            {!notes && !problem && <small>Loading notes…</small>}
-            {matching?.length === 0 && (
-              <p>
-                {notes?.length
-                  ? "No matching notes."
-                  : "No eligible notes. You can add project or agent notes in Memory."}
-              </p>
-            )}
-            <div className="contextNotes">
-              {matching?.map((n) => {
-                const checked = picked.some((ref) => ref.id === n.id);
-                return (
-                  <label className="tick" key={n.id}>
-                    <input
-                      type="checkbox"
-                      disabled={
-                        busy || (!checked && picked.length === selectionLimit)
-                      }
-                      checked={checked}
-                      onChange={() =>
-                        select(
-                          checked
-                            ? picked.filter((ref) => ref.id !== n.id)
-                            : [...picked, { id: n.id, revision: n.revision }],
-                        )
-                      }
-                    />
-                    <span className="memoryText">
-                      {n.text}
-                      <small>{attribution(n)}</small>
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
+            <NoteChoices
+              {...{ notes, problem, picked, select, query, search, busy }}
+            />
             <div className="agentRow">
               <button className="outline" disabled={busy} onClick={close}>
                 Cancel
@@ -367,5 +316,83 @@ export function ContextPicker({
         )}
       </div>
     </Modal>
+  );
+}
+
+export function NoteChoices({
+  notes,
+  problem,
+  picked,
+  select,
+  query,
+  search,
+  busy,
+}: {
+  notes?: MemoryNote[];
+  problem: string;
+  picked: NoteRef[];
+  select: (next: NoteRef[]) => void;
+  query: string;
+  search: (value: string) => void;
+  busy: boolean;
+}) {
+  const matching = notes?.filter((n) =>
+    [n.text, attribution(n)]
+      .join(" ")
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
+  return (
+    <>
+      {" "}
+      <div className="agentRow">
+        <input
+          type="search"
+          aria-label="Search context"
+          placeholder="Search notes or authors"
+          value={query}
+          disabled={busy}
+          onChange={(e) => search(e.target.value)}
+        />
+        <span className="agentBadge" role="status">
+          {picked.length} of {selectionLimit} selected
+        </span>
+      </div>
+      {!notes && !problem && <small>Loading notes…</small>}
+      {matching?.length === 0 && (
+        <p>
+          {notes?.length
+            ? "No matching notes."
+            : "No eligible notes. You can add project or agent notes in Memory."}
+        </p>
+      )}
+      <div className="contextNotes">
+        {matching?.map((n) => {
+          const checked = picked.some((ref) => ref.id === n.id);
+          return (
+            <label className="tick" key={n.id}>
+              <input
+                type="checkbox"
+                disabled={
+                  busy || (!checked && picked.length === selectionLimit)
+                }
+                checked={checked}
+                onChange={() =>
+                  select(
+                    checked
+                      ? picked.filter((ref) => ref.id !== n.id)
+                      : [...picked, { id: n.id, revision: n.revision }],
+                  )
+                }
+              />
+              <span className="memoryText">
+                {n.text}
+                <small>{attribution(n)}</small>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+    </>
   );
 }

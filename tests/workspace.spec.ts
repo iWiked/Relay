@@ -1152,6 +1152,8 @@ test("OpenAI · preview, cancel and explicit consent use separate requests", asy
   await btn("Send to OpenAI").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(actions).toEqual(["preview", "preview", "openai"]);
+  // Allow the final library refresh to release its response before browser teardown.
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("Agent memory · keyboard and mobile controls manage scoped notes and confirmed retention", async ({
@@ -1302,9 +1304,11 @@ async function recallPage(page: import("@playwright/test").Page, name: string) {
   await page.getByLabel("Title", { exact: true }).fill("Add CSV export");
   await btn("Create task").click();
   await page.getByText("Add CSV export", { exact: true }).click();
-  const library = page.waitForResponse((r) => r.url().endsWith("/agents"));
+  const library = page.waitForResponse((r) =>
+    new URL(r.url()).pathname.endsWith("/agents"),
+  );
   await btn("Open in Agents").click();
-  const url = (await library).url() + "/memory";
+  const url = (await library).url().split("?")[0] + "/memory";
   const { projectId } = await (await page.request.get(url)).json();
   const notes = [
     "Quote CSV fields",
@@ -1431,4 +1435,195 @@ test("Agent recall · local preview can be canceled and only confirmation dispat
   );
   await expect(page.getByText("Confirm the release checklist.")).toBeVisible();
   expect(ops).toEqual(["localPreview", "localPreview", "generate"]);
+});
+
+test("Agent review · mobile keyboard preview, cancel, request, trace and decision", async ({
+  page,
+}) => {
+  const { btn, dialog, url } = await recallPage(page, "Review workflow");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const agents = url.slice(0, -"/memory".length);
+  const configure = async (data: object) =>
+    expect((await page.request.post(agents, { data })).status()).toBe(200);
+  await configure({ op: "agent", version: 0, body: fromTemplate(4) });
+  await configure({
+    op: "agent",
+    id: "planner",
+    version: 1,
+    body: {
+      ...fromTemplate(0),
+      skills: ["deliver"],
+      instructions: "Define CSV dialect.",
+    },
+  });
+  await btn("Refresh agents").click();
+  await expect(
+    page.getByRole("button", { name: /Reviewer/ }).first(),
+  ).toBeVisible();
+  const enter = async (button: ReturnType<typeof btn>) => {
+    await expect(button).toBeEnabled();
+    await button.focus();
+    await page.keyboard.press("Enter");
+  };
+  await enter(btn("Propose plan"));
+  const ask = async () => {
+    await enter(btn("Ask for review"));
+    await dialog
+      .getByRole("combobox", { name: "Reviewer", exact: true })
+      .selectOption({ label: "Reviewer" });
+    await expect(
+      dialog.getByText(/Step descriptions can repeat/),
+    ).toBeVisible();
+    await dialog
+      .getByLabel("Review question")
+      .fill("Are there checks for encoding?");
+    await enter(btn("Preview rules review"));
+    const prompt = dialog.getByLabel("Outgoing review");
+    await expect(prompt).toBeFocused();
+    await expect(prompt).toContainText("Define CSV dialect.");
+    await expect(prompt).not.toContainText("Hidden supervisor detail");
+    expect(
+      await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+    ).toBeTruthy();
+  };
+  await ask();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByText("2 of 2 slots available", { exact: true }),
+  ).toBeVisible();
+  await ask();
+  await enter(btn("Confirm review"));
+  const reply = page.getByRole("button", { name: /View reply #/ });
+  await expect(reply).toBeVisible();
+  await enter(btn("Trace run"));
+  await expect(
+    page.getByRole("list", { name: "Review exchanges" }),
+  ).toContainText("Are there checks for encoding?");
+  await enter(reply);
+  await expect(page.getByText(/Missing Verify step/)).toBeVisible();
+  await expect(btn("Ask for review")).toHaveCount(0);
+  await enter(page.getByRole("button", { name: /View proposal #/ }));
+  await expect(btn("Approve 1 subtask")).toBeEnabled();
+  await enter(btn("Approve 1 subtask"));
+  await expect(page.getByText(/1 subtask added to Backlog/)).toBeVisible();
+});
+
+test("Agent review · only selected reviewer context goes to the local provider", async ({
+  page,
+}) => {
+  const { btn, dialog } = await recallPage(page, "Advice on CSV");
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  await btn("Propose plan").click();
+  await btn("Ask for review").click();
+  await dialog.getByText(/Optional context/).click();
+  await expect(
+    dialog.getByRole("checkbox", { name: /Check empty files/ }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("checkbox", { name: /Hidden supervisor detail/ })
+    .check();
+  await btn("Preview Ollama review").click();
+  const prompt = dialog.getByLabel("Outgoing review");
+  await expect(prompt).toContainText("Hidden supervisor detail");
+  await expect(prompt).not.toContainText("Quote CSV fields");
+  await expect(dialog.getByText(/1 local attempt/)).toBeVisible();
+  await btn("Confirm review").click();
+  await page.getByRole("button", { name: /View reply #/ }).click();
+  await expect(page.getByText("Confirm the release checklist.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Run context" })).toContainText(
+    "Hidden supervisor detail",
+  );
+  await page.getByRole("button", { name: /View proposal #/ }).click();
+  await btn("Reject").click();
+  await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+});
+
+test("Agent review · opening an older reply never offers decisions on a different plan", async ({
+  page,
+}) => {
+  const { btn, url, projectId } = await recallPage(page, "Past reviews");
+  const path = url.slice(0, -"/memory".length);
+  await btn("Propose plan").click();
+  await btn("Ask for review").click();
+  await btn("Preview rules review").click();
+  await btn("Confirm review").click();
+  const link = page.getByRole("button", { name: /View reply #/ });
+  await expect(link).toBeVisible();
+  const first = await (await page.request.get(path)).json();
+  const parent = first.runs.find(
+    (r: { state: string }) => r.state === "Pending",
+  );
+  const post = async (data: object) => {
+    const result = await page.request.post(path, { data });
+    expect(result.status()).toBe(200);
+    return result.json();
+  };
+  const extra = await post({
+    op: "agent",
+    version: 0,
+    body: { ...fromTemplate(2), level: 1 },
+  });
+  for (let i = 0; i < 31; i++)
+    await post({
+      op: "run",
+      agentId: extra.id,
+      version: 1,
+      taskId: parent.taskId,
+      revision: 1,
+    });
+  const unrelated = await (
+    await page.request.post("/api/tasks", {
+      data: { projectId, title: "Unrelated proposal" },
+    })
+  ).json();
+  await post({
+    op: "run",
+    agentId: "planner",
+    version: 1,
+    taskId: unrelated.id,
+    revision: 1,
+  });
+  await btn("Refresh agents").click();
+  const recent = page.getByLabel("Select run", { exact: true });
+  await expect(recent.locator("option")).toHaveCount(31);
+  await recent.selectOption(String(parent.id));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/agents?runId=*", async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await link.click();
+  try {
+    await expect(page.getByText(/Loading linked run/)).toBeVisible();
+    await expect(btn("Reject")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /Approve .*subtask/ }),
+    ).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(
+    page.getByRole("button", { name: /View proposal #/ }),
+  ).toBeVisible();
+  await expect(page.getByText("Suggested", { exact: true })).toBeVisible();
+  await page.unrouteAll({ behavior: "wait" });
+  await page.getByRole("button", { name: /View proposal #/ }).click();
+  await btn("Reject").click();
+  await expect(page.getByText("Rejected", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "List", exact: true }).click();
+  await page.getByRole("button", { name: /Add CSV export/ }).click();
+  await btn("Open in Agents").click();
+  await expect(recent).toHaveValue(String(parent.id));
+  await expect(link).toBeVisible();
+  await expect(btn("Reject")).toHaveCount(0);
+  await link.click();
+  await expect(page.getByText("Suggested", { exact: true })).toBeVisible();
 });

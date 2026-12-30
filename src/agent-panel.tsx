@@ -27,6 +27,7 @@ import { CloudReview, dollars, ModelSettings } from "./ai-settings";
 import type { NoteSource } from "./memory";
 import { ContextPicker, RunContext, useRunSources } from "./agent-context";
 import { AgentMemory } from "./agent-memory";
+import { PeerReviews } from "./agent-reviews";
 import { AgentMap } from "./agent-map";
 import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
@@ -56,8 +57,10 @@ function Review({
   canApprove,
   trace,
   remember,
+  reviews,
   sources,
 }: {
+  reviews: React.ReactNode;
   sources: NoteSource[];
   run: Run;
   open: Props["open"];
@@ -167,6 +170,7 @@ function Review({
           </div>
         </>
       )}
+      {reviews}
       <details className="runLog">
         <summary>Event history</summary>
         <ol>
@@ -216,7 +220,9 @@ function Review({
         ))}
       {run.state === "Approved" && (
         <p role="status">
-          {run.decision?.created.length} subtasks added to Backlog.
+          {run.decision?.created.length}{" "}
+          {run.decision?.created.length === 1 ? "subtask" : "subtasks"} added to
+          Backlog.
         </p>
       )}
     </section>
@@ -243,6 +249,7 @@ export function Agents({
   const [loaded, setLoaded] = useState<{
     panel: AgentPanel;
     workspace: Workspace;
+    linkedId?: number;
   }>();
   const panel = loaded?.panel;
   const [problem, setProblem] = useState("");
@@ -250,6 +257,7 @@ export function Agents({
   const [agentId, pick] = useState("planner");
   const [selected, choose] = useState(taskId ?? 0);
   const [runId, select] = useState<number>();
+  const [linkedId, link] = useState<number>();
   // Undefined opens the library. Zero displays the current hierarchy.
   const [graphId, graph] = useState<number>();
   const header = useRef<HTMLDivElement>(null);
@@ -258,6 +266,7 @@ export function Agents({
   useEffect(() => {
     if (graphId === undefined && reviewOnReturn.current) {
       reviewOnReturn.current = false;
+      history.current?.focus();
       history.current?.scrollIntoView({ block: "start" });
     } else header.current?.scrollIntoView({ block: "nearest" });
   }, [graphId]);
@@ -270,7 +279,20 @@ export function Agents({
   const [memory, openMemory] = useState<{ source?: Run }>();
   const [contextOpen, pickContext] = useState(false);
   const runs = panel?.runs ?? [];
-  const run = runs.find((r) => r.id === runId) ?? runs[0];
+  // An explicit link must never fall back to a different plan's decisions.
+  const taskRuns = taskId ? runs.filter((r) => r.taskId === taskId) : [];
+  const run =
+    runId !== undefined
+      ? runs.find((r) => r.id === runId)
+      : taskId
+        ? (taskRuns.find((r) => r.state === "Pending") ??
+          taskRuns.find((r) => r.steps.length) ??
+          taskRuns[0])
+        : runs[0];
+  const loadingLink =
+    linkedId !== undefined &&
+    linkedId === runId &&
+    loaded?.linkedId !== linkedId;
   const displayedRun = runs.find((r) => r.id === graphId);
   const inspecting = graphId === undefined ? run : displayedRun;
   const sources = useRunSources(
@@ -285,9 +307,16 @@ export function Agents({
     if (!manage && !canRun) return;
     let active = true;
     setProblem("");
-    request<AgentPanel>(path, undefined, space)
+    const search = new URLSearchParams();
+    if (linkedId) search.set("runId", String(linkedId));
+    if (taskId) search.set("taskId", String(taskId));
+    request<AgentPanel>(
+      path + (search.size ? "?" + search : ""),
+      undefined,
+      space,
+    )
       .then((d) => {
-        if (active) setLoaded({ panel: d, workspace: data });
+        if (active) setLoaded({ panel: d, workspace: data, linkedId });
       })
       .catch((e) => {
         if (active) {
@@ -298,7 +327,7 @@ export function Agents({
     return () => {
       active = false;
     };
-  }, [path, space, reload, data, manage, canRun]);
+  }, [path, space, reload, data, manage, canRun, linkedId, taskId]);
   if (!manage && !canRun)
     return (
       <div className="empty">
@@ -379,6 +408,27 @@ export function Agents({
     } finally {
       generate(false);
     }
+  }
+  function reviewsFor(item: Run | undefined, trace: boolean) {
+    if (!canRun || !item || (!item.steps.length && !item.reviewOf)) return null;
+    return (
+      <PeerReviews
+        key={item.id}
+        run={item}
+        {...{ path, space, ai, trace }}
+        busy={locked}
+        refresh={() => refresh((n) => n + 1)}
+        pin={() => select(item.id)}
+        open={(id) => {
+          clear();
+          select(id);
+          link(id);
+          if (graphId !== undefined) reviewOnReturn.current = true;
+          else history.current?.focus();
+          graph(undefined);
+        }}
+      />
+    );
   }
   function selectAgent(a: Agent) {
     pick(a.id);
@@ -461,24 +511,27 @@ export function Agents({
         )}
       </div>
       {graphId !== undefined ? (
-        <AgentMap
-          key={displayedRun?.id ?? 0}
-          panel={panel}
-          agentId={agent.id}
-          run={displayedRun}
-          sources={sources}
-          tasks={tasks}
-          open={open}
-          showRun={graph}
-          library={(id) => {
-            if (id) pick(id);
-            if (displayedRun) {
-              select(displayedRun.id);
-              reviewOnReturn.current = true;
-            }
-            graph(undefined);
-          }}
-        />
+        <>
+          {reviewsFor(displayedRun, true)}
+          <AgentMap
+            key={displayedRun?.id ?? 0}
+            panel={panel}
+            agentId={agent.id}
+            run={displayedRun}
+            sources={sources}
+            tasks={tasks}
+            open={open}
+            showRun={graph}
+            library={(id) => {
+              if (id) pick(id);
+              if (displayedRun) {
+                select(displayedRun.id);
+                reviewOnReturn.current = true;
+              }
+              graph(undefined);
+            }}
+          />
+        </>
       ) : (
         <div className="agentLayout">
           <div className="agentSide">
@@ -726,18 +779,23 @@ export function Agents({
                 </>
               )}
             </section>
-            <div className="agentRow historyPicker" ref={history}>
+            <div className="agentRow historyPicker" ref={history} tabIndex={-1}>
               <h2>Run history</h2>
               <small>{pending} pending</small>
               {!!runs.length && (
                 <select
                   aria-label="Select run"
-                  value={run?.id}
+                  value={run?.id ?? ""}
                   onChange={(e) => {
                     clear();
                     select(Number(e.target.value));
                   }}
                 >
+                  {!run && (
+                    <option value="" disabled>
+                      Choose a project run
+                    </option>
+                  )}
                   {runs.map((r) => (
                     <option value={r.id} key={r.id}>
                       #{r.id} · {r.source} · {r.agent} · {r.state}
@@ -749,6 +807,7 @@ export function Agents({
             {run ? (
               <Review
                 key={run.id}
+                reviews={reviewsFor(run, false)}
                 sources={sources}
                 remember={
                   manage ? () => openMemory({ source: run }) : undefined
@@ -769,8 +828,22 @@ export function Agents({
             ) : (
               <div className="agentBox agentEmpty">
                 <GitBranch />
-                <strong>No runs yet</strong>
-                <p>Choose an agent and a task to see a proposal here.</p>
+                <strong>
+                  {loadingLink
+                    ? "Loading linked run…"
+                    : runId
+                      ? "Run unavailable"
+                      : taskId && runs.length
+                        ? "No runs for this task"
+                        : "No runs yet"}
+                </strong>
+                {!loadingLink && (
+                  <p>
+                    {runId
+                      ? "Refresh Agents or choose another run."
+                      : "Choose an agent and a task to see a proposal here."}
+                  </p>
+                )}
               </div>
             )}
           </div>

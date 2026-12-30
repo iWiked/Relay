@@ -3,7 +3,12 @@ import { URI, TOTP } from "otpauth";
 import Database from "better-sqlite3";
 import express from "express";
 import test, { type TestContext } from "node:test";
-import { generateKeyPairSync, sign } from "node:crypto";
+import type {
+  ReviewHistory,
+  ReviewPreview,
+  ReviewRequest,
+} from "../src/reviews";
+import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3049,6 +3054,7 @@ function recallModel(
     arch?: string;
     warm?: () => Promise<void>;
     respond?: (prompt: string) => Promise<void>;
+    response?: () => unknown;
     digest?: () => string;
   } = {},
 ) {
@@ -3090,12 +3096,14 @@ function recallModel(
     return Response.json({
       done: true,
       done_reason: "stop",
-      response: JSON.stringify({
-        summary: ["Draft"],
-        steps: [
-          { phase: "Verify", title: "Check", description: "Verify output" },
-        ],
-      }),
+      response: JSON.stringify(
+        control.response?.() ?? {
+          summary: ["Draft"],
+          steps: [
+            { phase: "Verify", title: "Check", description: "Verify output" },
+          ],
+        },
+      ),
     });
   });
 }
@@ -3349,4 +3357,609 @@ test("Agent recall · a pending plan still blocks automatic drafts after forgett
   assert.equal(runs.length, 1);
   assert.equal(runs[0].state, "Pending");
   assert.equal(runs[0].stale, true);
+});
+
+const reviewPath = "projects/1/agents/reviews";
+async function reviewFixture(
+  t: TestContext,
+  control: Parameters<typeof recallModel>[0] = {},
+  long = false,
+) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-review-"));
+  const path = join(dir, "test.sqlite");
+  const model = recallModel({
+    response: () => ({ summary: ["Add an encoding test."] }),
+    ...control,
+  });
+  let api = await start(path, false, {}, model);
+  t.after(() => {
+    api.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const restart = async () => {
+    api.stop();
+    api = await start(path, false, {}, model);
+  };
+  const call = (route: string, body?: object) => api.request(route, body);
+  const agents = (body?: object) => call("projects/1/agents", body);
+  const read = () => memoryResult<AgentPanel>(agents());
+  const write = (body: object) => memoryResult(call(memoryPath, body));
+  await call("projects", { name: "Review CSV" });
+  await call("tasks", {
+    projectId: 1,
+    title: "Add CSV export",
+    description: long
+      ? Array.from({ length: 20 }, (_, i) => "- [ ] Task " + i).join("\n")
+      : "- [ ] Quote fields\n- [ ] Quote fields",
+  });
+  const planner = {
+    ...fromTemplate(0),
+    skills: ["deliver"],
+    instructions: long ? "a".repeat(600) : "Sender instruction in each step",
+  };
+  assert.equal(
+    (await agents({ op: "agent", id: "planner", version: 1, body: planner }))
+      .status,
+    200,
+  );
+  const create = async (body: ReturnType<typeof fromTemplate>) =>
+    (
+      await memoryResult<{ id: string }>(
+        agents({ op: "agent", version: 0, body }),
+      )
+    ).id;
+  const recipientId = await create(fromTemplate(4));
+  await memoryResult(agents(aiSettings));
+  const add = async (
+    revision: number,
+    text: string,
+    agentId: string | null,
+  ) => {
+    const note = (await write(saveNote(revision, text, { agentId }))).notes[0];
+    return { id: note.id, revision: note.revision };
+  };
+  const shared = await add(0, "CSV exports need UTF-8 and quoted fields", null);
+  const source = await add(1, "Private planner criterion", "planner");
+  const target = await add(2, "Check empty results", recipientId);
+  const run = {
+    op: "run",
+    agentId: "planner",
+    taskId: 1,
+    version: 2,
+    revision: 1,
+    notes: [source],
+  };
+  const parentId = (await memoryResult<{ id: number }>(agents(run))).id;
+  const input: ReviewRequest = {
+    requestId: randomUUID(),
+    mode: "rules",
+    parentId,
+    recipientId,
+    question: "What might be missing?",
+    notes: [shared, target],
+  };
+  const send = (body: object) => call(reviewPath, body);
+  const preview = (changes: Partial<ReviewRequest> = {}) =>
+    send({ ...input, ...changes, op: "preview" });
+  const confirm = async (changes: Partial<ReviewRequest> = {}) => {
+    const shown = await memoryResult<ReviewPreview>(preview(changes));
+    return { ...input, ...changes, op: "confirm", ticket: shown.ticket };
+  };
+  const history = () =>
+    memoryResult<ReviewHistory>(call(reviewPath + "/" + parentId));
+  const tasks = async () =>
+    snapshot.parse(await (await call("workspace")).json()).tasks;
+  return {
+    api,
+    call,
+    agents,
+    read,
+    write,
+    create,
+    source,
+    target,
+    shared,
+    run,
+    parentId,
+    input,
+    send,
+    preview,
+    confirm,
+    history,
+    tasks,
+    path,
+    restart,
+  };
+}
+
+test("Agent review · exact preview, separate criteria, rules, consent and human decision", async (t) => {
+  const p = await reviewFixture(t);
+  const h = await p.history();
+  assert.equal(h.slots, 2);
+  assert.deepEqual(
+    h.reviewers.map((x) => x.id).sort(),
+    [p.input.recipientId, "supervisor"].sort(),
+  );
+  const shown = await memoryResult<ReviewPreview>(p.preview());
+  assert.deepEqual(shown.source, ["Project supervisor", "Planner"]);
+  assert.deepEqual(shown.route, ["Project supervisor", "Reviewer"]);
+  assert.equal(shown.requester, "You");
+  assert.equal(shown.version, 1);
+  const data = JSON.parse(shown.content);
+  assert.deepEqual(data.review.steps, (await p.read()).runs[0].steps);
+  assert.deepEqual(data.memory, [
+    "CSV exports need UTF-8 and quoted fields",
+    "Check empty results",
+  ]);
+  assert.match(shown.content, /Sender instruction in each step/);
+  assert.doesNotMatch(
+    shown.content,
+    /Private planner criterion|"instructions"/,
+  );
+  assert.equal((await p.history()).attempts.length, 0);
+  const body = await p.confirm();
+  const receipt = await memoryResult<{ replyId: number }>(p.send(body));
+  assert.deepEqual(await memoryResult(p.send(body)), receipt);
+  assert.equal((await p.send({ ...body, question: "changed" })).status, 409);
+  const { runs, ai } = await p.read();
+  assert.equal(ai.used, 0);
+  assert.equal(runs[0].state, "Suggested");
+  assert.equal(runs[0].reviewOf, p.parentId);
+  assert.match(runs[0].summary.join(" "), /Missing Verify/);
+  assert.match(runs[0].summary.join(" "), /repeated step title/);
+  assert.deepEqual(runs[0].steps, []);
+  assert.equal(runs[1].state, "Pending");
+  assert.equal((await p.tasks()).length, 1);
+  assert.equal((await p.preview({ parentId: receipt.replyId })).status, 409);
+  assert.equal(
+    (await p.agents({ op: "decide", runId: receipt.replyId, approve: true }))
+      .status,
+    409,
+  );
+  await p.write({ op: "forget", projectId: 1, revision: 3, id: p.target.id });
+  const stale = (await p.read()).runs;
+  assert.ok(stale[0].stale && !stale[1].stale);
+  const decision = { op: "decide", runId: p.parentId, approve: true };
+  assert.equal((await p.agents(decision)).status, 200);
+  assert.equal((await p.agents(decision)).status, 409);
+  assert.equal((await p.tasks()).length, 3);
+});
+test("Agent review · reject invalid recipients, other projects, forged notes and stale previews", async (t) => {
+  const p = await reviewFixture(t);
+  const disabled = await p.create({
+    ...fromTemplate(4),
+    name: "Disabled",
+    level: 0,
+  });
+  const unskilled = await p.create(fromTemplate(2));
+  await p.call("projects", { name: "Other" });
+  const foreign = await memoryResult<{ id: string }>(
+    p.call("projects/2/agents", {
+      op: "agent",
+      version: 0,
+      body: fromTemplate(4),
+    }),
+  );
+  for (const recipientId of ["planner", foreign.id, disabled, unskilled])
+    assert.equal(
+      (await p.preview({ recipientId, notes: undefined })).status,
+      409,
+    );
+  assert.equal(
+    (await p.call("projects/2/agents/reviews", { ...p.input, op: "preview" }))
+      .status,
+    404,
+  );
+  assert.equal((await p.preview({ notes: [p.source] })).status, 409);
+  assert.equal((await p.preview({ question: "x".repeat(401) })).status, 400);
+  assert.equal(
+    (await p.send({ ...p.input, op: "preview", mode: "openai" })).status,
+    400,
+  );
+  const confirm = await p.confirm();
+  const other = client(
+    p.api,
+    sessionCookie(await p.api.auth("sign-in/email", p.api.credentials)),
+  );
+  assert.equal((await other(reviewPath, confirm)).status, 409);
+  assert.equal((await p.send({ ...confirm, notes: undefined })).status, 409);
+  await p.agents({
+    op: "agent",
+    id: p.input.recipientId,
+    version: 1,
+    body: { ...fromTemplate(4), instructions: "changed" },
+  });
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal((await p.history()).attempts.length, 0);
+});
+test("Agent review · exactly one Ollama reply, only approved context, two recipient slots", async (t) => {
+  let prompt = "",
+    calls = 0;
+  const p = await reviewFixture(t, {
+    respond: async (text) => {
+      prompt = text;
+      calls++;
+    },
+  });
+  const input = { ...p.input, mode: "ollama" as const };
+  const shown = await memoryResult<ReviewPreview>(p.preview(input));
+  assert.doesNotMatch(shown.content, /Private planner criterion/);
+  assert.match(shown.content, /Check empty results/);
+  assert.equal(calls, 0);
+  const confirm = { ...input, op: "confirm", ticket: shown.ticket };
+  const responses = await Promise.all([p.send(confirm), p.send(confirm)]);
+  for (const res of responses) assert.equal(res.status, 200);
+  assert.equal(prompt, shown.content);
+  assert.equal(calls, 1);
+  const { runs, ai } = await p.read();
+  assert.equal(ai.used, 1);
+  assert.equal(runs.length, 2);
+  assert.equal(runs[1].state, "Pending");
+  assert.deepEqual(runs[0].summary, ["Add an encoding test."]);
+  assert.equal((await p.tasks()).length, 1);
+  assert.equal((await p.preview({ requestId: randomUUID() })).status, 409);
+  const second = await p.confirm({
+    requestId: randomUUID(),
+    recipientId: "supervisor",
+    notes: undefined,
+  });
+  await memoryResult(p.send(second));
+  const third = await p.create({ ...fromTemplate(4), name: "Third" });
+  assert.equal(
+    (
+      await p.preview({
+        recipientId: third,
+        requestId: randomUUID(),
+        notes: undefined,
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.history()).slots, 0);
+});
+test("Agent review · 20 steps remain intact for rules, unknown and oversized model requests spend nothing", async (t) => {
+  for (const long of [true, false]) {
+    const p = await reviewFixture(
+      t,
+      { arch: long ? "qwen35" : "unknown", respond: async () => assert.fail() },
+      long,
+    );
+    assert.equal(
+      (await p.preview({ mode: "ollama" })).status,
+      long ? 400 : 409,
+    );
+    assert.equal((await p.read()).ai.used, 0);
+    assert.equal((await p.history()).attempts.length, 0);
+    const shown = await memoryResult<ReviewPreview>(p.preview());
+    assert.equal(JSON.parse(shown.content).review.steps.length, long ? 20 : 2);
+    await memoryResult(p.send(await p.confirm()));
+  }
+});
+
+test("Agent review · a wrong-team reviewer cannot see or receive the request", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await memoryResult<{ id: number }>(
+    a.request("organizations", { name: "Launch", kind: "Standard" }),
+  );
+  const owner = client(a, a.cookie, id);
+  const project = await (await owner("projects", { name: "Feature" })).json();
+  await owner("manage", {
+    op: "team",
+    team: {
+      name: "Design",
+      users: [],
+      managers: [],
+      department: "",
+      description: "",
+    },
+  });
+  const team = (await (await owner("management")).json()).teams[0].id;
+  const task = await (
+    await owner("tasks", { projectId: project.id, title: "CSV" })
+  ).json();
+  const path = "projects/" + project.id + "/agents";
+  const reviewer = await memoryResult<{ id: string }>(
+    owner(path, {
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(4), team },
+    }),
+  );
+  const parent = await memoryResult<{ id: number }>(
+    owner(path, {
+      op: "run",
+      taskId: task.id,
+      agentId: "planner",
+      version: 1,
+      revision: 1,
+    }),
+  );
+  const h = await memoryResult<ReviewHistory>(
+    owner(path + "/reviews/" + parent.id),
+  );
+  assert.ok(!h.reviewers.some((r) => r.id === reviewer.id));
+  assert.equal(
+    (
+      await owner(path + "/reviews", {
+        op: "preview",
+        requestId: randomUUID(),
+        parentId: parent.id,
+        recipientId: reviewer.id,
+        question: "Check",
+        mode: "rules",
+      })
+    ).status,
+    409,
+  );
+});
+test("Agent review · parent versus reviewer notes expiring during warm-up stop dispatch", async (t) => {
+  for (const parent of [true, false]) {
+    let expire = () => {},
+      sent = 0;
+    const p = await reviewFixture(t, {
+      warm: async () => expire(),
+      respond: async () => {
+        sent++;
+      },
+    });
+    const now = Date.now();
+    const db = new Database(p.path);
+    const deadline = (parent ? p.source : p.target).revision;
+    // Keep the other notes valid after the controlled clock advances.
+    const selected = parent ? p.source : p.target;
+    const end = now + 60000;
+    db.prepare("UPDATE agent_notes SET expires=? WHERE id=?").run(
+      end,
+      selected.id,
+    );
+    selected.revision = end;
+    if (parent) {
+      const row = db
+        .prepare("SELECT body FROM agent_runs WHERE id=?")
+        .get(p.parentId) as { body: string };
+      const body = JSON.parse(row.body);
+      assert.equal(body.notes[0].revision, deadline);
+      body.notes[0].revision = end;
+      db.prepare("UPDATE agent_runs SET body=? WHERE id=?").run(
+        JSON.stringify(body),
+        p.parentId,
+      );
+    }
+    db.close();
+    let time = now;
+    const clock = t.mock.method(Date, "now", () => time);
+    expire = () => {
+      time = end;
+    };
+    try {
+      const request = await p.confirm({ mode: "ollama" });
+      assert.equal((await p.send(request)).status, 409);
+      assert.equal(sent, 0);
+      const panel = await p.read();
+      assert.equal(panel.ai.used, 1);
+      assert.equal(panel.runs.length, 1);
+      assert.equal(panel.runs[0].stale, parent);
+      assert.equal((await p.history()).attempts[0].status, "Discarded");
+      assert.equal(
+        (await p.agents({ op: "decide", runId: p.parentId, approve: true }))
+          .status,
+        parent ? 409 : 200,
+      );
+    } finally {
+      clock.mock.restore();
+    }
+  }
+});
+test("Agent review · race a human decision against in-flight advice, preserving one reservation", async (t) => {
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const p = await reviewFixture(t, {
+    respond: async () => {
+      entered();
+      await gate;
+    },
+  });
+  const body = await p.confirm({ mode: "ollama" });
+  const waiting = p.send(body);
+  await started;
+  try {
+    assert.equal(
+      (await memoryResult<{ status: string }>(p.send(body))).status,
+      "Running",
+    );
+    assert.equal(
+      (
+        await p.preview({
+          requestId: randomUUID(),
+          recipientId: "supervisor",
+          notes: undefined,
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await p.agents({ op: "decide", runId: p.parentId, approve: true }))
+        .status,
+      200,
+    );
+  } finally {
+    release();
+  }
+  assert.equal((await waiting).status, 409);
+  const receipt = await memoryResult<{ status: string }>(p.send(body));
+  assert.equal(receipt.status, "Discarded");
+  const panel = await p.read();
+  assert.equal(panel.ai.used, 1);
+  assert.equal(panel.runs.length, 1);
+  assert.equal(panel.runs[0].state, "Approved");
+  assert.equal((await p.tasks()).length, 3);
+  assert.doesNotMatch(JSON.stringify(await p.history()), /encoding test/);
+});
+test("Agent review · invalid reply and timeout fail safely, explicit retries reuse the slot", async (t) => {
+  let calls = 0;
+  const p = await reviewFixture(t, {
+    respond: async () => {
+      if (++calls === 1) throw new Error("timeout");
+    },
+    response: () => ({
+      summary: ["discard me"],
+      steps: [],
+      tool: "unexpected",
+    }),
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const body = await p.confirm({ mode: "ollama", requestId: randomUUID() });
+    assert.equal((await p.send(body)).status, 502);
+    assert.equal(
+      (await memoryResult<{ status: string }>(p.send(body))).status,
+      "Failed",
+    );
+    assert.equal((await p.read()).runs.length, 1);
+  }
+  const over = await p.confirm({ mode: "ollama", requestId: randomUUID() });
+  assert.equal((await p.send(over)).status, 429);
+  assert.equal((await p.history()).attempts.length, 2);
+  await memoryResult(p.send(await p.confirm({ requestId: randomUUID() })));
+  const history = await p.history();
+  assert.deepEqual(
+    history.attempts.map((a) => a.status),
+    ["Failed", "Failed", "Answered"],
+  );
+  assert.equal(history.slots, 1);
+  assert.equal(calls, 2);
+  assert.doesNotMatch(JSON.stringify([history, await p.read()]), /discard me/);
+});
+test("Agent review · session revoked during inference cannot save a reply", async (t) => {
+  let revoke!: () => Promise<void>;
+  const p = await reviewFixture(t, { respond: async () => revoke() });
+  const inspect = client(
+    p.api,
+    sessionCookie(await p.api.auth("sign-in/email", p.api.credentials)),
+  );
+  revoke = async () => {
+    assert.equal(
+      (await client(p.api, p.api.cookie)("auth/sign-out", {})).status,
+      200,
+    );
+  };
+  const response = await p.send(await p.confirm({ mode: "ollama" }));
+  assert.ok([401, 403, 409].includes(response.status), String(response.status));
+  const history = await memoryResult<ReviewHistory>(
+    inspect(reviewPath + "/" + p.parentId),
+  );
+  assert.equal(history.attempts[0].status, "Discarded");
+  assert.equal(history.attempts[0].replyId, null);
+  const panel = await memoryResult<AgentPanel>(inspect("projects/1/agents"));
+  assert.equal(panel.runs.length, 1);
+  assert.doesNotMatch(JSON.stringify([panel, history]), /encoding test/);
+});
+test("Agent review · interrupted answer rolls back, restart fails running requests without resending", async (t) => {
+  const p = await reviewFixture(t);
+  const db = new Database(p.path);
+  db.exec(
+    "CREATE TRIGGER interrupt_reply BEFORE UPDATE OF status ON agent_reviews WHEN NEW.status='Answered' BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+  );
+  const first = await p.confirm({ mode: "ollama" });
+  assert.equal((await p.send(first)).status, 502);
+  assert.equal((await p.read()).runs.length, 1);
+  assert.equal((await p.history()).attempts[0].status, "Failed");
+  db.exec(
+    "DROP TRIGGER interrupt_reply; UPDATE agent_reviews SET status='Running',reason=NULL,completed=NULL",
+  );
+  db.close();
+  await p.restart();
+  const replay = await memoryResult<{ status: string; reason: string }>(
+    p.send(first),
+  );
+  assert.equal(replay.status, "Failed");
+  assert.match(replay.reason, /restart/);
+  assert.equal((await p.read()).ai.used, 1);
+  const retry = await p.confirm({ requestId: randomUUID(), mode: "ollama" });
+  const receipt = await memoryResult<{ replyId: number }>(p.send(retry));
+  assert.ok(receipt.replyId);
+  assert.equal((await p.read()).ai.used, 2);
+  assert.equal((await p.history()).slots, 1);
+});
+test("Agent review · linked records remain reachable after leaving recent history", async (t) => {
+  const p = await reviewFixture(t);
+  const { replyId } = await memoryResult<{ replyId: number }>(
+    p.send(await p.confirm()),
+  );
+  await p.agents({ op: "decide", runId: p.parentId, approve: false });
+  await p.agents({
+    op: "agent",
+    id: "planner",
+    version: 2,
+    body: { ...fromTemplate(0), level: 1 },
+  });
+  for (let i = 0; i < 31; i++)
+    await memoryResult(p.agents({ ...p.run, version: 3, notes: undefined }));
+  assert.equal((await p.read()).runs.length, 30);
+  for (const id of [replyId, p.parentId]) {
+    const panel = await memoryResult<AgentPanel>(
+      p.call("projects/1/agents?runId=" + id),
+    );
+    assert.ok(panel.runs.some((run) => run.id === id));
+  }
+  assert.equal((await p.history()).attempts[0].replyId, replyId);
+});
+
+test("Agent review · previews in other sessions expire when the same reviewer fails", async (t) => {
+  const p = await reviewFixture(t, { response: () => ({ summary: [] }) });
+  const other = client(
+    p.api,
+    sessionCookie(await p.api.auth("sign-in/email", p.api.credentials)),
+  );
+  const input = { ...p.input, requestId: randomUUID() };
+  const preview = await memoryResult<ReviewPreview>(
+    other(reviewPath, { ...input, op: "preview" }),
+  );
+  const confirm = await p.confirm({ mode: "ollama" });
+  assert.equal((await p.send(confirm)).status, 502);
+  assert.equal(
+    (
+      await other(reviewPath, {
+        ...input,
+        op: "confirm",
+        ticket: preview.ticket,
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.history()).attempts.length, 1);
+  const fresh = await memoryResult<ReviewPreview>(
+    other(reviewPath, { ...input, op: "preview" }),
+  );
+  assert.equal(
+    (await other(reviewPath, { ...input, op: "confirm", ticket: fresh.ticket }))
+      .status,
+    200,
+  );
+  assert.equal((await p.history()).slots, 1);
+});
+
+test("Agent review · a requested reply leaves the recipient's automatic trigger allowance intact", async (t) => {
+  const p = await reviewFixture(t);
+  const body = { ...fromTemplate(4), level: 1, onCreate: true, dailyLimit: 1 };
+  await memoryResult(
+    p.agents({ op: "agent", id: p.input.recipientId, version: 1, body }),
+  );
+  await memoryResult(p.send(await p.confirm()));
+  const task = await p.call("tasks", { projectId: 1, title: "Next export" });
+  assert.equal(task.status, 201);
+  const { runs } = await p.read();
+  assert.equal(
+    runs[0].trigger,
+    "Task created",
+    "Peer advice must not consume the automatic trigger budget",
+  );
+  assert.equal(runs[0].agentId, p.input.recipientId);
+  assert.equal(runs[0].notes, undefined);
+  assert.equal(runs[1].trigger, "Peer review");
 });
