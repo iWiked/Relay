@@ -136,6 +136,7 @@ export async function identity(
           async before(user) {
             if (!("username" in user) || !user.username)
               return { data: { ...user, username: generatedName() } };
+            return undefined;
           },
         },
       },
@@ -190,6 +191,7 @@ export async function identity(
           user.emailVerified !== true
         )
           return { error: "email_not_verified" };
+        return undefined;
       },
     },
     account: {

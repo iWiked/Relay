@@ -194,7 +194,7 @@ test("comments and downloads belong to an existing task", async (t) => {
   assert.equal(await download.text(), "test");
 });
 test("renaming a project preserves the goal unless explicitly cleared", async (t) => {
-  const { request, stop, cookie } = await start(":memory:");
+  const { request, stop } = await start(":memory:");
   t.after(stop);
   await request("projects", { name: "Initial", goal: "Send invitations" });
   const saved = await request(
@@ -215,6 +215,194 @@ test("renaming a project preserves the goal unless explicitly cleared", async (t
     (await (await request("workspace")).json()).projects[0].goal,
     "",
   );
+});
+test("Relay applies browser privacy defaults to successful and failed responses", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const ok = await a.request("workspace");
+  const denied = await fetch(a.base + "workspace");
+  assert.equal(ok.status, 200);
+  assert.equal(denied.status, 401);
+  for (const { headers } of [ok, denied]) {
+    assert.equal(headers.get("cache-control"), "no-store");
+    assert.equal(headers.get("referrer-policy"), "strict-origin");
+    assert.equal(headers.get("x-content-type-options"), "nosniff");
+    assert.match(
+      headers.get("content-security-policy") ?? "",
+      /frame-ancestors 'none'/,
+    );
+    assert.equal(headers.has("x-powered-by"), false);
+  }
+});
+test("a failed activity write rolls back the comment and keeps storage details private", async (t) => {
+  const { default: Database } = await import("better-sqlite3");
+  const dir = mkdtempSync(join(tmpdir(), "relay-comment-"));
+  const path = join(dir, "db");
+  const a = await start(path);
+  const db = new Database(path);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const project = await (await a.request("projects", { name: "Notes" })).json();
+  const task = await (
+    await a.request("tasks", { projectId: project.id, title: "Check notes" })
+  ).json();
+  const post = () =>
+    a.request("tasks/" + task.id + "/comments", { body: "A single note" });
+  const count = () => db.prepare("SELECT COUNT(*) FROM comments").pluck().get();
+  const events = () =>
+    db
+      .prepare("SELECT COUNT(*) FROM activity WHERE taskId=?")
+      .pluck()
+      .get(task.id);
+  assert.equal(events(), 1);
+  db.exec(
+    "CREATE TRIGGER pause_activity BEFORE INSERT ON activity BEGIN SELECT RAISE(ABORT, 'synthetic storage detail'); END",
+  );
+  const log = t.mock.method(console, "error", () => {});
+  const failed = await post();
+  assert.equal(failed.status, 500);
+  assert.deepEqual(await failed.json(), {
+    error: "Could not complete request",
+  });
+  assert.equal(count(), 0);
+  assert.equal(events(), 1);
+  assert.equal(log.mock.calls.length, 1);
+  assert.doesNotMatch(
+    log.mock.calls[0].arguments.join(" "),
+    /synthetic storage detail|A single note/,
+  );
+  db.exec("DROP TRIGGER pause_activity");
+  assert.equal((await post()).status, 201);
+  assert.equal(count(), 1);
+  assert.equal(events(), 2);
+});
+test("workspace creation rolls back when its audit record cannot be saved", async (t) => {
+  const { default: Database } = await import("better-sqlite3");
+  const dir = mkdtempSync(join(tmpdir(), "relay-audit-"));
+  const path = join(dir, "db");
+  const a = await start(path);
+  const db = new Database(path);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const create = () =>
+    a.request("organizations", { name: "Reviews", kind: "Standard" });
+  const count = () =>
+    db
+      .prepare("SELECT COUNT(*) FROM workspaces WHERE personal IS NULL")
+      .pluck()
+      .get();
+  assert.equal((await a.request("me")).status, 200);
+  db.exec(
+    "CREATE TRIGGER pause_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+  );
+  t.mock.method(console, "error", () => {});
+  assert.equal((await create()).status, 500);
+  assert.equal(count(), 0);
+  db.exec("DROP TRIGGER pause_audit");
+  assert.equal((await create()).status, 200);
+  assert.equal(count(), 1);
+});
+test("invitations distinguish direct roles from links and report stale revocation", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Planning", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const read = async () => (await owner("management")).json();
+  const settings = (await read()).settings;
+  const manage = (body: object) => owner("manage", body);
+  assert.equal(
+    (await manage({ op: "settings", settings: { ...settings, links: true } }))
+      .status,
+    200,
+  );
+  assert.equal(
+    (await manage({ op: "invite", role: "Manager", email: "" })).status,
+    403,
+  );
+  assert.equal(
+    (await manage({ op: "invite", role: "Manager", email: "lead@example.org" }))
+      .status,
+    200,
+  );
+  const invitation = (await read()).invites[0];
+  assert.equal(invitation.hash, "");
+  const revoke = () => manage({ op: "revoke", id: invitation.id });
+  assert.equal((await revoke()).status, 200);
+  assert.equal((await revoke()).status, 404);
+  assert.deepEqual((await read()).invites, []);
+  const created = await manage({ op: "invite", role: "Member", email: "" });
+  assert.equal(created.status, 200);
+  const token = new URL((await created.json()).link).hash.split(".")[1];
+  const first = client(a, await account(a, "first@example.org"));
+  const second = client(a, await account(a, "next@example.org"));
+  assert.equal((await first("join", { id, token })).status, 200);
+  assert.deepEqual((await read()).invites, []);
+  assert.equal((await second("join", { id, token })).status, 403);
+  const expiring = await manage({
+    op: "invite",
+    role: "Member",
+    email: "",
+    days: 1,
+  });
+  const last = new URL((await expiring.json()).link).hash.split(".")[1];
+  const { expires } = (await read()).invites[0];
+  const clock = t.mock.method(Date, "now", () => expires - 1);
+  assert.equal((await read()).invites.length, 1);
+  clock.mock.mockImplementation(() => expires);
+  assert.deepEqual((await read()).invites, []);
+  assert.equal((await second("join", { id, token: last })).status, 403);
+});
+test("a comment-only member can post while the task and its revision stay unchanged", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Review", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const email = "reviewer@example.org";
+  const reviewer = client(a, await account(a, email), id);
+  const role = {
+    name: "Commenter",
+    rules: { view: "Allow", comment: "Allow" },
+  };
+  assert.equal((await owner("manage", { op: "role", role })).status, 200);
+  assert.equal(
+    (await owner("manage", { op: "invite", role: role.name, email })).status,
+    200,
+  );
+  const { invite } = (await (await reviewer("me")).json()).invitations[0];
+  assert.equal((await reviewer("join", { id, invite })).status, 200);
+  const project = await (await owner("projects", { name: "Draft" })).json();
+  const task = await (
+    await owner("tasks", { projectId: project.id, title: "Read draft" })
+  ).json();
+  const path = "tasks/" + task.id;
+  assert.equal(
+    (await reviewer(path + "/comments", { body: "Looks good" })).status,
+    201,
+  );
+  assert.equal(
+    (
+      await reviewer(
+        path,
+        { revision: task.revision, title: "Rename" },
+        "PATCH",
+      )
+    ).status,
+    403,
+  );
+  const state = await (await reviewer("workspace")).json();
+  assert.deepEqual(state.permissions[project.id], ["view", "comment"]);
+  assert.deepEqual(state.tasks, [task]);
+  assert.equal(state.comments[0].body, "Looks good");
 });
 test("signed-out requests and cross-workspace identifiers cannot return protected records", async (t) => {
   const api = await start(":memory:");

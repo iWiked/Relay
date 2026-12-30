@@ -52,13 +52,19 @@ export function Gate({ children }: { children: (s: Session) => ReactNode }) {
   const [session, ready] = useState<Session>();
   const [setup, configure] = useState<Setup>();
   const [step, setStep] = useState("");
+  const [resetToken, setResetToken] = useState("");
   const [error, report] = useState("");
   useEffect(() => {
     async function load() {
+      const params = new URLSearchParams(location.search);
+      const token = params.get("token");
+      if (token) {
+        history.replaceState(null, "", location.pathname);
+        setResetToken(token);
+      }
       const setup = await request<Setup>("setup");
       configure(setup);
-      const params = new URLSearchParams(location.search);
-      if (params.get("token")) {
+      if (token) {
         setStep("Reset password");
         return;
       }
@@ -111,7 +117,9 @@ export function Gate({ children }: { children: (s: Session) => ReactNode }) {
     <Login
       setup={setup}
       step={step}
+      resetToken={resetToken}
       change={(s) => {
+        setResetToken("");
         report("");
         setStep(s);
       }}
@@ -123,12 +131,14 @@ export function Gate({ children }: { children: (s: Session) => ReactNode }) {
 function Login({
   setup,
   step,
+  resetToken,
   change,
   error,
   report,
 }: {
   setup: Setup;
   step: string;
+  resetToken: string;
   change: (v: string) => void;
   error: string;
   report: (s: string) => void;
@@ -209,10 +219,9 @@ function Login({
         );
       } else if (reset) {
         await request("auth/reset-password", {
-          token: new URLSearchParams(location.search).get("token"),
+          token: resetToken,
           newPassword: password,
         });
-        history.replaceState(null, "", "/");
         change("Sign in");
         setNotice("Password updated. Sign in again.");
         return;
@@ -401,6 +410,7 @@ function Login({
                   setNotice("");
                   change(login ? "Create account" : "Sign in");
                 }}
+                disabled={busy}
               >
                 {login ? "Create account" : "Back to sign in"}
               </button>

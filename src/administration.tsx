@@ -5,6 +5,7 @@ import {
   roles,
   isAdmin,
   isOwner,
+  invitationRoleAllowed,
   type Action,
   type Decision,
 } from "./access";
@@ -148,14 +149,20 @@ export function Administration({ s, data, close }: Props) {
   const [inspectWho, who] = useState(me.id),
     [inspectProject, where] = useState("");
   const [decisions, show] = useState<(Decision & { action: string })[]>([]);
-  const [audit, setAudit] = useState<Audit[]>([]);
+  const [audit, setAudit] = useState<Audit[]>();
   const [search, find] = useState("");
-  const [invitation, setInvite] = useState("Email");
+  const [invitation, setInvite] = useState(
+    o.settings.invites ? "Email" : "Link",
+  );
   const [teamId, selectTeam] = useState(o.teams[0]?.id ?? "");
   const selected = o.teams.find((t) => t.id === teamId);
   useEffect(() => {
     let active = true;
+    function failed(e: unknown) {
+      if (active) report(message(e));
+    }
     if (tab === "Inspector") {
+      report("");
       show([]);
       request<(Decision & { action: string })[]>(
         "inspect?member=" +
@@ -168,17 +175,19 @@ export function Administration({ s, data, close }: Props) {
         .then((rows) => {
           if (active) show(rows);
         })
-        .catch((e) => report(message(e)));
+        .catch(failed);
     }
     if (tab === "Audit")
       request<Audit[]>("audit", undefined, space)
-        .then(setAudit)
-        .catch((e) => report(message(e)));
+        .then((rows) => {
+          if (active) setAudit(rows);
+        })
+        .catch(failed);
     return () => {
       active = false;
     };
   }, [tab, inspectWho, inspectProject, space]);
-  const results = audit.filter((r) =>
+  const results = (audit ?? []).filter((r) =>
     JSON.stringify(r).toLowerCase().includes(search.toLowerCase()),
   );
   const assigned = selected
@@ -203,6 +212,9 @@ export function Administration({ s, data, close }: Props) {
               className={tab === t ? "chosen" : ""}
               key={t}
               onClick={() => {
+                if (t === tab) return;
+                setAudit(undefined);
+                show([]);
                 choose(t);
                 report("");
               }}
@@ -375,82 +387,91 @@ export function Administration({ s, data, close }: Props) {
                     </button>
                   </div>
                 )}
-                <form
-                  onSubmit={submit((f) =>
-                    save({
-                      op: "invite",
-                      email: value(f, "email"),
-                      role: value(f, "role"),
-                      team: value(f, "team"),
-                      uses: Number(f.get("uses") || 1),
-                      days: Number(f.get("days")),
-                    }),
-                  )}
-                >
-                  <label>
-                    Method
-                    <select
-                      value={invitation}
-                      onChange={(e) => setInvite(e.target.value)}
-                    >
-                      <option>Email</option>
-                      <option disabled={!settings.links}>Link</option>
-                    </select>
-                  </label>
-                  {invitation === "Email" ? (
+                {!settings.invites && !settings.links ? (
+                  <p>Invitations are disabled by workspace policy.</p>
+                ) : (
+                  <form
+                    onSubmit={submit((f) =>
+                      save({
+                        op: "invite",
+                        email: value(f, "email"),
+                        role: value(f, "role"),
+                        team: value(f, "team"),
+                        uses: Number(f.get("uses") || 1),
+                        days: Number(f.get("days")),
+                      }),
+                    )}
+                  >
                     <label>
-                      Email address
-                      <input name="email" type="email" required />
-                    </label>
-                  ) : (
-                    <label>
-                      Usage limit
-                      <input
-                        name="uses"
-                        type="number"
-                        min={1}
-                        max={100}
-                        defaultValue={1}
-                      />
-                    </label>
-                  )}
-                  <label>
-                    Initial role
-                    <select name="role" defaultValue="Member">
-                      {allRoles
-                        .filter(
-                          (r) =>
-                            r !== "Owner" &&
-                            (owner ||
-                              ["Member", "Viewer", "Guest"].includes(r)) &&
-                            (r !== "Guest" || settings.guests),
-                        )
-                        .map((r) => (
-                          <option key={r}>{r}</option>
-                        ))}
-                    </select>
-                  </label>
-                  {owner && (
-                    <label>
-                      Team
-                      <select name="team">
-                        <option value="">None</option>
-                        {options(teams)}
+                      Method
+                      <select
+                        value={invitation}
+                        onChange={(e) => setInvite(e.target.value)}
+                      >
+                        <option disabled={!settings.invites}>Email</option>
+                        <option disabled={!settings.links}>Link</option>
                       </select>
                     </label>
-                  )}
-                  <label>
-                    Expires in days
-                    <input
-                      name="days"
-                      type="number"
-                      min={1}
-                      max={30}
-                      defaultValue={7}
-                    />
-                  </label>
-                  <button className="primary">Create invitation</button>
-                </form>
+                    {invitation === "Email" ? (
+                      <label>
+                        Email address
+                        <input name="email" type="email" required />
+                      </label>
+                    ) : (
+                      <label>
+                        Usage limit
+                        <input
+                          name="uses"
+                          type="number"
+                          min={1}
+                          max={100}
+                          defaultValue={1}
+                        />
+                      </label>
+                    )}
+                    <label>
+                      Initial role
+                      <select
+                        key={invitation}
+                        name="role"
+                        defaultValue="Member"
+                      >
+                        {allRoles
+                          .filter((r) =>
+                            invitationRoleAllowed(
+                              me,
+                              r,
+                              invitation === "Email",
+                              settings.guests,
+                            ),
+                          )
+                          .map((r) => (
+                            <option key={r}>{r}</option>
+                          ))}
+                      </select>
+                    </label>
+                    {owner && (
+                      <label>
+                        Team
+                        <select name="team">
+                          <option value="">None</option>
+                          {options(teams)}
+                        </select>
+                      </label>
+                    )}
+                    <label>
+                      Expires in days
+                      <input
+                        name="days"
+                        type="number"
+                        min={1}
+                        max={30}
+                        defaultValue={7}
+                      />
+                    </label>
+                    <button className="primary">Create invitation</button>
+                  </form>
+                )}
                 {o.invites.map((i) => (
                   <div key={i.id} className="between">
                     <span>
@@ -972,12 +993,17 @@ export function Administration({ s, data, close }: Props) {
                   />
                   <button
                     className="outline"
+                    disabled={!audit}
                     onClick={() => exportCSV(results)}
                   >
                     Export CSV
                   </button>
                 </div>
-                <small>One year of history · {results.length} events</small>
+                {audit ? (
+                  <small>One year of history · {results.length} events</small>
+                ) : (
+                  !error && <small>Loading history…</small>
+                )}
                 {results.map((r) => (
                   <details key={r.id}>
                     <summary>

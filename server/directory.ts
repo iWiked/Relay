@@ -8,6 +8,7 @@ import {
   roles,
   inspect,
   domainAllowed,
+  invitationRoleAllowed,
   requiresMfa,
   isOwner,
   isAdmin,
@@ -158,10 +159,16 @@ export function directory(
   };
   const ids = () =>
     db.prepare("SELECT id FROM workspaces").pluck().all().map(Number);
-  const save = (c: Context) =>
-    db
-      .prepare("UPDATE workspaces SET body=? WHERE id=?")
-      .run(JSON.stringify(org.parse(c.org)), c.id);
+  const save = (c: Context) => {
+    const now = Date.now();
+    c.org.invites = c.org.invites.filter(
+      (i) => i.remaining > 0 && i.expires > now,
+    );
+    db.prepare("UPDATE workspaces SET body=? WHERE id=?").run(
+      JSON.stringify(org.parse(c.org)),
+      c.id,
+    );
+  };
   const audit = (
     c: Context,
     event: string,
@@ -197,7 +204,7 @@ export function directory(
   prune();
   const timer = setInterval(prune, 3600000);
   timer.unref();
-  function create(actor: Actor, body: Org) {
+  const create = db.transaction((actor: Actor, body: Org) => {
     const id = Number(
       db
         .prepare("INSERT INTO workspaces(personal,body) VALUES(?,?)")
@@ -207,7 +214,7 @@ export function directory(
     const c = { actor, id, org: body, me: body.members[0] };
     audit(c, "Workspace created", body.name, "", body.kind);
     return c;
-  }
+  });
   function personal(a: Actor) {
     const id = db
       .prepare("SELECT id FROM workspaces WHERE personal=?")
@@ -541,7 +548,7 @@ export function directory(
       })),
     );
   });
-  app.get("/api/audit", (req, res) => {
+  app.get("/api/audit", (_req, res) => {
     const c = context(res);
     prune();
     const permitted = (pid?: number) =>
@@ -643,22 +650,14 @@ export function directory(
             "Enable this invitation method in settings.",
           );
           requireAccess(
-            input.email || !["Administrator", "Manager"].includes(input.role),
-            "Use a direct invitation for privileged roles.",
-          );
-          requireAccess(
-            input.role !== "Owner" &&
-              editableRole(input.role) &&
-              (!["Administrator"].includes(input.role) || isOwner(m)),
-            "Invalid invitation role",
-          );
-          requireAccess(
-            isOwner(m) || ["Member", "Viewer", "Guest"].includes(input.role),
-            "Owner approval required.",
-          );
-          requireAccess(
-            input.role !== "Guest" || o.settings.guests,
-            "Guests are disabled.",
+            editableRole(input.role) &&
+              invitationRoleAllowed(
+                m,
+                input.role,
+                !!input.email,
+                o.settings.guests,
+              ),
+            "This role is unavailable for your invitation method or permissions.",
           );
           requireAccess(
             !input.email || domainAllowed(o, input.email),
@@ -693,6 +692,14 @@ export function directory(
         case "revoke":
           admin();
           target = ref.parse(body.id);
+          requireAccess(
+            o.invites.some(
+              (i) =>
+                i.id === target && i.remaining > 0 && i.expires > Date.now(),
+            ),
+            "Invitation unavailable or expired.",
+            404,
+          );
           o.invites = o.invites.filter((i) => i.id !== target);
           break;
         case "approve":
@@ -752,6 +759,7 @@ export function directory(
                 " WHERE projectId IN (SELECT id FROM projects WHERE space=?)",
             ).run(c.id);
           db.prepare("DELETE FROM projects WHERE space=?").run(c.id);
+          db.prepare("DELETE FROM usage WHERE space=?").run(c.id);
           db.prepare("DELETE FROM workspaces WHERE id=?").run(c.id);
           audit(c, op, o.name);
           return { exit: true };

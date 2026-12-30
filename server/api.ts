@@ -295,6 +295,15 @@ export async function workspace(path: string, config: Config) {
   );
   const app = express();
   app.use((req, res, next) => {
+    // Apply to the HTML shell, account callbacks and errors as well as JSON.
+    res.removeHeader("X-Powered-By");
+    res.set({
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "strict-origin",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy":
+        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+    });
     const host = req.headers.host ?? "";
     if (
       !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
@@ -302,7 +311,6 @@ export async function workspace(path: string, config: Config) {
     ) {
       throw new Invalid("Local access only", 403);
     }
-    res.setHeader("Cache-Control", "no-store");
     next();
   });
   const { auth, actor } = await identity(app, db, config);
@@ -413,16 +421,17 @@ export async function workspace(path: string, config: Config) {
     const { name, content } = z
       .object({ name: z.string(), content: z.instanceof(Buffer) })
       .parse(file);
-    res
-      .attachment(name)
-      .type("application/octet-stream")
-      .set("X-Content-Type-Options", "nosniff")
-      .send(content);
+    res.attachment(name).type("application/octet-stream").send(content);
   });
   app.use("/api", () => {
     throw new Invalid("Unknown endpoint", 404);
   });
-  const errors: ErrorRequestHandler = (err, req, res, next) => {
+  const errors: ErrorRequestHandler = (err, req, res, _next) => {
+    if (res.headersSent) {
+      console.error("Relay response interrupted after headers were sent.");
+      res.destroy();
+      return;
+    }
     if (err instanceof z.ZodError) {
       const issue = err.issues[0];
       res.status(400).json({
@@ -445,7 +454,12 @@ export async function workspace(path: string, config: Config) {
       });
       return;
     }
-    console.error(err);
+    // Route templates are static. Never log the URL, request body or raw error.
+    console.error(
+      "Relay request failed",
+      req.method,
+      req.route?.path ?? "middleware",
+    );
     res.status(500).json({ error: "Could not complete request" });
   };
   app.use(errors);

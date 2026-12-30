@@ -33,7 +33,7 @@ export function Avatar({ name }: { name: string }) {
     .map((n) => n.charAt(0))
     .join("")
     .toUpperCase();
-  const tone = name === "You" ? 0 : 1 + (name.charCodeAt(0) % 5);
+  const tone = !name || name === "You" ? 0 : 1 + (name.charCodeAt(0) % 5);
   return (
     <span className={"avatar a" + tone} title={name || "Unassigned"}>
       {initials || <UserRound />}

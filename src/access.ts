@@ -124,6 +124,17 @@ export function isOwner(m: Member) {
 export function isAdmin(m: Member) {
   return isOwner(m) || m.role === "Administrator";
 }
+// Caller checks invitation permission, method, and existence of custom roles.
+export function invitationRoleAllowed(
+  member: Member,
+  role: string,
+  direct: boolean,
+  guests: boolean,
+) {
+  if (role === "Owner" || (role === "Guest" && !guests)) return false;
+  if (!direct && ["Administrator", "Manager"].includes(role)) return false;
+  return isOwner(member) || ["Member", "Viewer", "Guest"].includes(role);
+}
 export function requiresMfa(o: Org, m: Member) {
   return o.settings.requireMfa || (o.kind === "Company" && isAdmin(m));
 }

@@ -50,20 +50,23 @@ function QuickEntry({
   value,
   setValue,
   disabled,
+  busy,
   submit,
 }: {
   kind: "subtask" | "comment";
   value: string;
   setValue: (text: string) => void;
   disabled: boolean;
+  busy: boolean;
   submit: () => Promise<void>;
 }) {
   const isTask = kind === "subtask";
-  const unavailable = disabled || !value.trim();
+  const unavailable = disabled || busy || !value.trim();
   return (
     <div className="pair">
       <input
         aria-label={isTask ? "Subtask title" : "Comment"}
+        disabled={disabled}
         value={value}
         maxLength={isTask ? 180 : 5000}
         placeholder={isTask ? "New subtask" : "Write a comment"}
@@ -249,6 +252,7 @@ export function Editor({
   const can = (action: string) =>
     data.permissions[project.id]?.includes(action);
   const editable = can(t ? "editTasks" : "createTasks");
+  const assignable = editable && can("assignTasks");
   const [initial] = useState(() =>
     t ? taskFields.strip().parse(t) : { ...defaults, ...edit.initial },
   );
@@ -301,6 +305,7 @@ export function Editor({
   ) {
     return {
       value: draft[key],
+      disabled: key === "owner" || key === "team" ? !assignable : !editable,
       onChange: (e: FormEvent<HTMLInputElement | HTMLTextAreaElement>) =>
         set({ ...draft, [key]: e.currentTarget.value }),
     };
@@ -407,7 +412,8 @@ export function Editor({
                     kind="subtask"
                     value={subtask}
                     setValue={setSubtask}
-                    disabled={busy || !can("createTasks")}
+                    disabled={!can("createTasks")}
+                    busy={busy}
                     submit={async () => {
                       notify("");
                       if (
@@ -478,7 +484,8 @@ export function Editor({
                     kind="comment"
                     value={comment}
                     setValue={setComment}
-                    disabled={busy || !can("comment")}
+                    disabled={!can("comment")}
+                    busy={busy}
                     submit={async () => {
                       notify("");
                       if (
@@ -529,6 +536,7 @@ export function Editor({
               Status
               <select
                 value={draft.stage}
+                disabled={!editable}
                 onChange={(e) =>
                   set({ ...draft, stage: stages[e.target.selectedIndex] })
                 }
@@ -543,7 +551,6 @@ export function Editor({
               <input
                 placeholder="Unassigned"
                 list="owners"
-                disabled={!can("assignTasks")}
                 maxLength={254}
                 {...field("owner")}
               />
@@ -559,6 +566,7 @@ export function Editor({
               Priority
               <select
                 value={draft.priority}
+                disabled={!editable}
                 onChange={(e) =>
                   set({
                     ...draft,
@@ -575,6 +583,7 @@ export function Editor({
               Parent
               <select
                 value={draft.parentId ?? ""}
+                disabled={!editable}
                 onChange={(e) =>
                   set({ ...draft, parentId: Number(e.target.value) || null })
                 }
@@ -601,6 +610,7 @@ export function Editor({
               Labels
               <input
                 value={labels}
+                disabled={!editable}
                 onChange={(e) => setLabels(e.target.value)}
                 placeholder="Separate with commas"
               />
@@ -611,7 +621,7 @@ export function Editor({
                 <input maxLength={80} {...field("team")} />
               ) : (
                 <select
-                  disabled={!can("assignTasks")}
+                  disabled={!assignable}
                   value={draft.team}
                   onChange={(e) => set({ ...draft, team: e.target.value })}
                 >
@@ -641,6 +651,7 @@ export function Editor({
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={!editable}
                         onChange={() =>
                           set({
                             ...draft,

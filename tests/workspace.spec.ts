@@ -296,11 +296,121 @@ test("organization dashboards and permission inspector reflect project changes",
   const download = page.waitForEvent("download");
   await btn("Export CSV").click();
   expect((await download).suggestedFilename()).toEqual("relay-audit.csv");
+  await btn("People").click();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let first = true;
+  await page.route("**/api/audit", async (route) => {
+    if (first) {
+      first = false;
+      await held;
+      await route.continue();
+    } else {
+      await route.fulfill({
+        status: 403,
+        json: { error: "History unavailable" },
+      });
+    }
+  });
+  const pending = page.waitForRequest("**/api/audit");
+  const late = page.waitForResponse(
+    (r) => r.url().endsWith("/api/audit") && r.ok(),
+  );
+  try {
+    await btn("Audit").click();
+    await pending;
+    await expect(btn("Export CSV")).toBeDisabled();
+    await btn("People").click();
+    await btn("Audit").click();
+    await expect(page.getByRole("alert")).toContainText("History unavailable");
+  } finally {
+    release();
+  }
+  await (await late).finished();
+  await expect(page.getByText("team · Success")).toHaveCount(0);
+  await expect(btn("Export CSV")).toBeDisabled();
   await page.keyboard.press("Escape");
   await btn("Workspaces").click();
   await page.getByRole("button", { name: /Personal.*Personal/ }).click();
   await expect(page.getByText("Design the onboarding flow")).toBeVisible();
   await expect(page.getByText("Outline", { exact: true })).toHaveCount(0);
+});
+test("a password reset link is cleared from the address bar and can retry in the same form", async ({
+  page,
+  context,
+}) => {
+  await context.clearCookies();
+  const submitted: string[] = [];
+  await page.route("**/api/auth/reset-password", (route) => {
+    submitted.push(route.request().postDataJSON().token);
+    return submitted.length === 1
+      ? route.fulfill({ status: 400, json: { error: "Please retry" } })
+      : route.fulfill({ json: { status: true } });
+  });
+  const response = await page.goto("/?token=sample-reset");
+  expect(response?.headers()["referrer-policy"]).toBe("strict-origin");
+  expect(response?.headers()["cache-control"]).toBe("no-store");
+  await expect(
+    page.getByRole("heading", { name: "Reset password" }),
+  ).toBeVisible();
+  expect(new URL(page.url()).search).toBe("");
+  await page
+    .getByLabel("Password", { exact: true })
+    .fill("Example-only-452382");
+  const reset = page.getByRole("button", { name: "Reset password" });
+  await reset.click();
+  await expect(page.getByRole("alert")).toContainText("Please retry");
+  await reset.click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  expect(submitted).toEqual(["sample-reset", "sample-reset"]);
+});
+test("a commenter can post without editing task fields or creating subtasks", async ({
+  page,
+}) => {
+  let permissions = ["view", "comment"];
+  await page.route("**/api/workspace", async (route) => {
+    const json = await (await route.fetch()).json();
+    for (const id of Object.keys(json.permissions))
+      json.permissions[id] = permissions;
+    await route.fulfill({ json });
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: /Design the onboarding flow/ })
+    .click();
+  const dialog = page.getByRole("dialog");
+  for (const label of [
+    "Title",
+    "Description",
+    "Owner",
+    "Team",
+    "Labels",
+    "Status",
+    "Priority",
+    "Parent",
+    "Start date",
+    "Due date",
+    "Subtask title",
+    "Attach file",
+  ]) {
+    await expect(dialog.getByLabel(new RegExp("^" + label))).toBeDisabled();
+  }
+  await expect(
+    dialog.getByRole("button", { name: "Save changes" }),
+  ).toBeDisabled();
+  const comment = dialog.getByLabel("Comment", { exact: true });
+  await comment.fill("Reviewer note");
+  await comment.press("Enter");
+  await expect(dialog.getByText("Reviewer note")).toBeVisible();
+  permissions = ["view"];
+  await page.reload();
+  await page
+    .getByRole("button", { name: /Design the onboarding flow/ })
+    .click();
+  await expect(comment).toBeDisabled();
+  await expect(dialog.getByLabel("Title", { exact: true })).toBeDisabled();
 });
 test("email sign-in screen opens a verified account and exposes account security", async ({
   page,

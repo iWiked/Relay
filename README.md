@@ -98,6 +98,14 @@ npm run check
 
 This runs the TypeScript build, HTTP tests and browser tests. Windows uses Edge when installed. Set `RELAY_BROWSER=chromium` to select Playwright Chromium. The browser suite starts its own server on port 4389 with an in-memory database and a test-only verified identity. HTTP tests use isolated databases, including a legacy migration fixture. No external email or OAuth accounts are needed.
 
+### Offline review
+
+Use a disposable copy with matching dependencies and an installed browser. Exclude local data, environment files and saved credentials. Run only one browser suite at a time on port 4389. The [local review criteria](docs/phase-2.md#local-review-criteria) explain the expected behavior under storage failures, role changes and interrupted requests.
+
+- From the project root, run `npm run check` with `CI=true` and npm offline. Check both test counts, failures and skips. The build also checks for unused declarations, missing return paths and switch fallthrough.
+- On Windows, run `powershell.exe -NoProfile -NonInteractive -STA -File .\scripts\Setup-Relay.ps1 -SelfTest` to verify encrypted settings with synthetic values in a temporary directory.
+- The local review used Node 20.19.5, npm 10.8.2, TypeScript 5.9.3, Playwright 1.66.1 and Prettier 3.10.3. Compare installed package versions and integrity metadata with `package-lock.json` after a dependency change. This comparison does not check advisory feeds or validate installed file contents.
+
 ## Current limits
 
 Workspace policy and membership are stored as a validated SQLite JSON document, updated transactionally by a single server. The client loads all visible tasks together. Both choices favor a small local project. Audit history expires after one calendar year with hourly cleanup. Restricted reads are recorded when the server delivers a workspace snapshot, which can include several projects. There is no claim of tamper resistance against someone with direct database access. Companies are self-declared. Public discovery is available to signed-in Relay users.

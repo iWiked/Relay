@@ -175,7 +175,18 @@ function App({ s }: { s: Session }) {
   function create(stage: Task["stage"]) {
     setDialog({
       type: "task",
-      edit: { initial: { stage, owner: page === "My tasks" ? "You" : "" } },
+      edit: {
+        initial: {
+          stage,
+          owner:
+            page === "My tasks" &&
+            data?.permissions[project.id]?.includes("assignTasks")
+              ? personal
+                ? "You"
+                : profile.user.email
+              : "",
+        },
+      },
     });
     report("");
   }

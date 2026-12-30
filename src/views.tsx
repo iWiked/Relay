@@ -9,7 +9,6 @@ import {
   Search,
   SlidersHorizontal,
   ArrowUpDown,
-  Check,
   Inbox,
   CornerDownRight,
   ChevronDown,

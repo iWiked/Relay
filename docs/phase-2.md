@@ -20,3 +20,19 @@ Email verification is required. Company owners and administrators require two fa
 
 ## Test strategy
 Exercise public HTTP and browser interfaces against temporary databases. Reuse the existing regression suite with real signed sessions. Compare separate users, role changes and access to guessed identifiers. Keep third-party sign-in, email delivery and production deployment separate from the local test environment. Later AI actors must retain the authorizing user's identity in the audit trail. Agent execution, verified companies, enterprise SSO and passkeys are outside this phase.
+
+## Local review criteria
+
+These project requirements apply to the Phase 2 loopback app. The local review used `f288073` as its baseline.
+
+| Asset and condition | Enforcing component and expected behavior | Regression check |
+| --- | --- | --- |
+| Password recovery in a browser tab | The login screen keeps the reset value in memory for this form only. HTTP responses restrict framing, caching and referrer detail. | Use a synthetic link, check the address before submission, retry a failed save and check the submitted value. |
+| Comments during a storage failure | SQLite commits a comment and its activity together. The HTTP error handler reports a generic failure without logging request data or exception contents. | Force an activity write to fail in a disposable database, check both tables, then retry successfully. |
+| Workspace creation during a storage failure | The directory commits the workspace and its initial audit record together. | Simulate an unavailable audit table and confirm a retry creates exactly one workspace. |
+| Workspace invitations and task changes | Server policy decides who can grant a role and edit or assign tasks. Expired and exhausted invitations leave the active list. | Compare direct invitations and links, check the last use and expiry boundary, and verify that a comment-only member can post without changing a task. |
+| Audit history after switching views | The organization panel only exports a successful, current read. Delayed or failed reads must not restore older rows. | Load the audit tab, leave, then return with a failed read and verify no old data can be exported. |
+
+The built app and API send `Cache-Control: no-store`. The Vite development server can override caching on development assets. The framing policy does not restrict script sources. Google One Tap still needs the Google script when enabled. Reloading or leaving a password reset form discards its in-memory value. Reopen the email link to resume.
+
+The server enforces invitation settings and checks the caller's permission before applying the role rules shared with the form. Administrator and Manager invitations require a direct address. The existing custom role policy remains in effect. The directory removes expired and exhausted invitations on its next save. The audit log retains the events under its separate retention policy.
