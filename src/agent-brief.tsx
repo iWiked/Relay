@@ -102,12 +102,22 @@ export function AttemptHistory({
       {attempts.map((a) => (
         <details key={a.id}>
           <summary>
-            #{a.id} · {a.agent} · {a.fixtureVersion ? "Code draft · " : ""}
+            #{a.id} · {a.agent} ·{" "}
+            {a.correction
+              ? "Correction · "
+              : a.fixtureVersion
+                ? "Code draft · "
+                : ""}
             {a.status} · {a.attempt} of 3
           </summary>
           <small>
             {a.by} · {a.model} · {new Date(a.created).toLocaleString()}
           </small>
+          {a.correction && (
+            <small>
+              Draft #{a.correction.sourceId} · Test #{a.correction.testId}
+            </small>
+          )}
           {a.handoffSource && (
             <small>Handoff from result #{a.handoffSource}</small>
           )}

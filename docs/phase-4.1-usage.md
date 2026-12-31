@@ -88,3 +88,5 @@ Use the worker endpoint with `op: policy` and `drafts: true` and grant the agent
 ### Test API
 
 On the worker endpoint set `tests` in the owner's revisioned `policy` operation. Use `previewTest` with `taskId`, result `id`, result `revision`, `fixture` (`csv-v1`), `harness` (`csv-checks-v1`) and a fresh `requestId` UUID. Use `confirmTest` with the same inputs and returned `ticket`. The server resolves the stored file. Poll worker activity for `history[].tests` and use the test ID with `cancelTest` and `taskId`. Duplicate confirmations return the same receipt. No endpoint accepts a custom command, harness, image path, file or test input.
+
+For **Failed** or **Invalid output**, you can [request a correction](phase-4.2.md) before deciding. A new draft requires a new test confirmation.

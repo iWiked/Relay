@@ -25,10 +25,16 @@ export function ExercisePreview({ fixture }: { fixture: Exercise }) {
 }
 
 const views = ["Changes", "Starter", "Proposed file"] as const;
-export function DraftResult({ item }: { item: WorkerRecord }) {
+export function DraftResult({
+  item,
+  follow,
+}: {
+  item: WorkerRecord;
+  follow: (id: number) => void;
+}) {
   const [view, setView] = useState<(typeof views)[number]>("Changes");
   if (!item.draft || !item.changes) return null;
-  const { fixture, body, usage } = item.draft;
+  const { fixture, body, usage, correction } = item.draft;
   const count = (kind: string) =>
     item.changes!.filter((line) => line.kind === kind).length;
   return (
@@ -50,6 +56,21 @@ export function DraftResult({ item }: { item: WorkerRecord }) {
         Accepting records your decision and leaves the file unapplied. A test
         covers only the named CSV cases.
       </p>
+      {correction && (
+        <div className="workerSource">
+          <strong>
+            Correction {correction.attempt} of 3 · Test #{correction.testId}
+          </strong>
+          <small>Changes compare this proposal with the previous draft.</small>
+          <button
+            type="button"
+            className="text"
+            onClick={() => follow(correction.sourceId)}
+          >
+            View draft #{correction.sourceId} and report
+          </button>
+        </div>
+      )}
       <Reports item={item} />
       <div className="draftViews" role="group" aria-label="File view">
         {views.map((label) => (

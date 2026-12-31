@@ -37,6 +37,11 @@ export type Transfer = {
   sourceAgent: string;
   resultId: number | null;
 };
+export type Correction = {
+  sourceId: number;
+  revision: number;
+  testId: number;
+};
 export type WorkerTrace = {
   step: number;
   taskId: number;
@@ -53,6 +58,7 @@ export type WorkerTrace = {
     | "status"
     | "reason"
     | "retryOf"
+    | "correction"
     | "created"
   >;
   stale: string;
@@ -61,6 +67,7 @@ export type WorkerTrace = {
   attempts: string[];
 };
 export type BriefAttempt = {
+  correction?: Correction;
   fixtureVersion?: string;
   handoffSource?: number;
   id: number;
@@ -81,6 +88,7 @@ export type BriefAttempt = {
   reason: string;
 };
 export type BriefInput = ChecklistInput & {
+  correction?: Correction;
   retryOf?: number;
   fixtureVersion?: string;
 };
@@ -134,6 +142,7 @@ export type Checklist = {
   noteSourceRevisions?: (number | null)[];
   notes?: NoteRef[];
   draft?: {
+    correction?: Correction & { attempt: number };
     fixture: Exercise;
     body: string;
     usage: ModelUsage;
@@ -160,6 +169,7 @@ export type ChecklistPreview = {
 export type WorkerRecord = Checklist & {
   tests?: TestReport[];
   changes?: ChangeLine[];
+  correctionAttempts?: number;
   handoff?: Transfer;
   outgoing?: Transfer;
   id: number;

@@ -6600,6 +6600,13 @@ test("Worker fixture · visible managers can stop a running test even with task 
   const { ticket } = await memoryResult<TestPreview>(
     owner(work, { op: "previewTest", ...input }),
   );
+  const deniedCorrection = await manager(work, {
+    ...data,
+    requestId: randomUUID(),
+    op: "previewDraft",
+    correction: { sourceId: input.id, revision: 1, testId: 1 },
+  });
+  assert.equal(deniedCorrection.status, 403);
   const waiting = owner(work, { op: "confirmTest", ...input, ticket });
   await held.started;
   try {
@@ -6664,4 +6671,367 @@ test("Worker fixture · an audit failure rolls back cancellation but cannot undo
   assert.match((await p.history()).testing.reason!, /disabled/);
   db.prepare("DELETE FROM fixture_lock").run();
   assert.match((await p.history()).testing.reason!, /disabled/);
+});
+
+const correctedFile = {
+  body: [
+    "export function serializeCsv(headers, rows) {",
+    "  const q = String.fromCharCode(34);",
+    '  const field = s => /[,\\r\\n"]/.test(s) ? q + s.replaceAll(q, q + q) + q : s;',
+    "  return [headers, ...rows].map(row => row.map(field).join(',')).join('\\r\\n');",
+    "}",
+  ].join("\n"),
+};
+async function correctionProject(
+  t: TestContext,
+  options: {
+    outcomes?: Outcome[];
+    control?: Parameters<typeof recallModel>[0];
+    file?: string;
+    research?: boolean;
+  } = {},
+) {
+  const bodies: string[] = [],
+    prompts: string[] = [];
+  const runner = testMachine(async (_, release) => {
+    const job = await release();
+    bodies.push(job.body);
+    return (
+      options.outcomes?.shift() ?? {
+        outputs: [correctCsv[0], "private guest output", "x", "y"],
+      }
+    );
+  });
+  const p = await draftFixture(
+    t,
+    {
+      respond: async (prompt) => {
+        prompts.push(prompt);
+      },
+      response: () =>
+        options.research && prompts.length === 1
+          ? briefExample
+          : prompts.length === (options.research ? 2 : 1)
+            ? codeFile
+            : correctedFile,
+      ...options.control,
+    },
+    options.file,
+    undefined,
+    runner,
+  );
+  let handoff;
+  if (options.research) {
+    await memoryResult(
+      p.send((await p.preview({ notes: [p.scoped] })).confirm),
+    );
+    const source = (await p.history()).history[0];
+    await memoryResult(p.decide(source.id));
+    const text = briefExample.findings,
+      start = evidence(source).indexOf(text);
+    handoff = {
+      sourceId: source.id,
+      revision: 2,
+      start,
+      end: start + text.length,
+      text,
+    };
+  }
+  await memoryResult(
+    p.send((await p.previewDraft({ notes: [p.shared], handoff })).confirm),
+  );
+  const latest = async () => (await p.history()).history[0];
+  const result = await latest();
+  const testData = (id: number) => ({
+    taskId: 2,
+    id,
+    revision: 1,
+    harness,
+    fixture: "csv-v1",
+    requestId: randomUUID(),
+  });
+  async function launch() {
+    const data = testData((await latest()).id);
+    const shown = await memoryResult<TestPreview>(
+      p.send({ ...data, op: "previewTest" }),
+    );
+    await memoryResult(
+      p.send({ ...data, op: "confirmTest", ticket: shown.ticket }),
+    );
+    const current = await latest();
+    return {
+      sourceId: current.id,
+      revision: current.revision,
+      testId: current.tests![0].id,
+    };
+  }
+  const correction = await launch();
+  return {
+    ...p,
+    latest,
+    launch,
+    correction,
+    result,
+    bodies,
+    prompts,
+    testData,
+    runner,
+    fix: (extra: Partial<BriefInput> = {}) =>
+      p.previewDraft({ correction, ...extra }),
+    tryFix: (extra: Partial<BriefInput> = {}) =>
+      p.send({ op: "previewDraft", ...p.draftInput({ correction, ...extra }) }),
+  };
+}
+test("Worker correction · preview binds the exact previous file and named results, retest and decision are independent", async (t) => {
+  const p = await correctionProject(t, {
+    outcomes: [
+      { outputs: [correctCsv[0], "private guest output", "x", "y"] },
+      { outputs: correctCsv },
+    ],
+  });
+  const tasks = await p.tasks(),
+    notes = (await memoryResult(p.call(memoryPath))).notes;
+  const { shown, confirm } = await p.fix({ criterion: "Fix commas" });
+  const context = JSON.parse(
+    shown.content.split("<|im_start|>user\n")[1].split("<|im_end|>")[0],
+  );
+  assert.deepEqual(context.exercise.correction, {
+    previousBody: codeFile.body,
+    status: "Failed",
+    cases: (await p.latest()).tests![0].cases,
+  });
+  assert.equal(context.exercise.request, "Fix commas");
+  assert.doesNotMatch(
+    shown.content,
+    /private guest output|UTF-8 CSV|Sensitive parent|example.org|synthetic-v1/,
+  );
+  assert.equal(p.prompts.length, 1);
+  assert.equal(
+    (await p.send({ ...confirm, criterion: "Different" })).status,
+    409,
+  );
+  const receipt = await memoryResult(p.send(confirm));
+  assert.deepEqual(await memoryResult(p.send(confirm)), receipt);
+  assert.equal(p.prompts.length, 2);
+  assert.equal(p.prompts[1], shown.content);
+  assert.deepEqual(p.bodies, [codeFile.body]);
+  const [child, source] = (await p.history()).history;
+  assert.equal(child.decision, null);
+  assert.deepEqual(child.tests, []);
+  assert.equal(child.draft?.body, correctedFile.body);
+  assert.deepEqual(child.draft?.correction, { ...p.correction, attempt: 1 });
+  assert.equal(
+    child.changes
+      ?.filter((l) => l.kind !== "added")
+      .map((l) => l.text)
+      .join(""),
+    codeFile.body,
+  );
+  assert.equal(source.decision, null);
+  assert.match(source.stale, /superseded/);
+  assert.equal(source.tests![0].status, "Failed");
+  assert.equal((await p.decide(source.id)).status, 409);
+  assert.equal((await p.tryFix()).status, 409);
+  const next = await p.launch();
+  assert.deepEqual(p.bodies, [codeFile.body, correctedFile.body]);
+  assert.equal((await p.latest()).tests![0].status, "Passed");
+  assert.equal((await p.tryFix({ correction: next })).status, 409);
+  assert.equal((await p.latest()).decision, null);
+  await memoryResult(p.decide(child.id));
+  assert.deepEqual(await p.tasks(), tasks);
+  assert.deepEqual((await memoryResult(p.call(memoryPath))).notes, notes);
+  assert.equal((await p.read()).ai.used, 2);
+  assert.ok(!("__relayFixtureRan" in globalThis));
+});
+test("Worker correction · rejects forged references, mixed inputs, replayed evidence and infrastructure errors", async (t) => {
+  const p = await correctionProject(t, {
+    outcomes: [
+      { error: "Invalid output" },
+      { error: "Invalid output" },
+      { error: "Timeout" },
+    ],
+  });
+  for (const extra of [
+    { includeDescription: true },
+    { retryOf: 1 },
+    { notes: [p.shared] },
+    { handoff: { sourceId: 1, start: 0, end: 2, text: "hi", revision: 2 } },
+    { agentId: p.input().agentId },
+    { version: 2 },
+    { revision: 2 },
+    ...[{ sourceId: 99 }, { revision: 2 }, { testId: 99 }].map((change) => ({
+      correction: { ...p.correction, ...change },
+    })),
+  ])
+    assert.equal((await p.tryFix(extra)).status, 409);
+  assert.equal(
+    (
+      await p.tryFix({
+        correction: {
+          ...p.correction,
+          status: "Failed",
+        } as typeof p.correction,
+      })
+    ).status,
+    400,
+  );
+  const { shown, confirm } = await p.fix();
+  assert.match(shown.content, /"status":"Invalid output"/);
+  assert.doesNotMatch(shown.content, /"cases":/);
+  const second = await p.launch();
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal((await p.tryFix()).status, 409);
+  const fresh = await p.fix({ correction: second });
+  const timeout = await p.launch();
+  assert.equal((await p.send(fresh.confirm)).status, 409);
+  assert.equal((await p.tryFix({ correction: timeout })).status, 409);
+  assert.equal(p.prompts.length, 1);
+});
+test("Worker correction · unchanged output and cancellation count across retests and descendant drafts", async (t) => {
+  let calls = 0;
+  let resume!: () => void, entered!: () => void;
+  const started = new Promise<void>((r) => (entered = r)),
+    gate = new Promise<void>((r) => (resume = r));
+  const p = await correctionProject(t, {
+    control: {
+      respond: async () => {
+        if (++calls === 3) {
+          entered();
+          await gate;
+        }
+      },
+      response: () => (calls < 3 ? codeFile : correctedFile),
+    },
+  });
+  assert.equal((await p.send((await p.fix()).confirm)).status, 502);
+  const failed = (await p.history()).attempts[0];
+  assert.equal(failed.canRetry, false);
+  assert.equal((await p.tryFix({ retryOf: failed.id })).status, 409);
+  const second = await p.fix();
+  assert.equal(second.shown.attempt, 2);
+  const sending = p.send(second.confirm);
+  await started;
+  try {
+    const running = (await p.history()).attempts[0];
+    assert.equal((await p.decide(p.result.id)).status, 409);
+    assert.equal(
+      (await p.send({ ...p.testData(p.result.id), op: "previewTest" })).status,
+      409,
+    );
+    await memoryResult(p.send({ op: "cancel", id: running.id, taskId: 2 }));
+  } finally {
+    resume();
+  }
+  assert.equal(
+    (await memoryResult<{ status: string }>(sending)).status,
+    "Cancelled",
+  );
+  assert.equal((await p.latest()).id, p.result.id);
+  const third = await p.fix({ correction: await p.launch() });
+  assert.equal(third.shown.attempt, 3);
+  await memoryResult(p.send(third.confirm));
+  const correction = await p.launch();
+  assert.equal((await p.tryFix({ correction })).status, 409);
+  assert.equal((await p.latest()).correctionAttempts, 3);
+  assert.equal(calls, 4);
+  const history = await p.history();
+  const links = await (
+    await p.call(workerPath + "/trace?runId=" + history.source!.runId)
+  ).json();
+  const graph = workerGraph(
+    (await p.read()).runs.find((r) => r.id === history.source!.runId)!,
+    [],
+    links,
+  );
+  assert.equal(links.length, 4);
+  for (const link of links.slice(1)) {
+    const node = graph.nodes.find(
+      (n) =>
+        n.id ===
+        (link.kind === "Draft attempt" ? "draft-attempt-" : "result-") +
+          link.id,
+    );
+    assert.deepEqual(node?.parents, ["result-" + p.result.id]);
+    assert.ok(node!.detail.some((line) => line.includes("Test #")));
+  }
+});
+test("Worker correction · correction inherits handoff freshness without re-sending notes or research", async (t) => {
+  const p = await correctionProject(t, {
+    research: true,
+    outcomes: [{ error: "Invalid output" }],
+  });
+  const { shown, confirm } = await p.fix();
+  assert.ok(!shown.content.includes(briefExample.findings));
+  assert.doesNotMatch(shown.content, /Quote embedded commas|UTF-8 CSV/);
+  await memoryResult(p.send(confirm));
+  const [child, source, research] = (await p.history()).history;
+  assert.equal(child.stale, "");
+  assert.equal(research.outgoing?.resultId, source.id);
+  assert.equal(child.handoff, undefined);
+  await p.write({ op: "forget", projectId: 1, revision: 4, id: p.scoped.id });
+  assert.match((await p.latest()).stale, /inputs changed/);
+  assert.equal((await p.decide(child.id)).status, 409);
+  assert.equal(
+    (await p.send({ ...p.testData(child.id), op: "previewTest" })).status,
+    409,
+  );
+});
+test("Worker correction · disabling tests during model warmup prevents file disclosure", async (t) => {
+  let warm = 0,
+    sent = 0;
+  const p = await correctionProject(t, {
+    control: {
+      warm: async () => {
+        if (++warm === 2)
+          await memoryResult(
+            p.send({
+              ...enableWorkers,
+              revision: 2,
+              drafts: true,
+              tests: false,
+            }),
+          );
+      },
+      respond: async () => {
+        sent++;
+      },
+    },
+  });
+  const { confirm } = await p.fix();
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal(sent, 1);
+  assert.equal((await p.history()).attempts[0].status, "Discarded");
+  assert.equal((await p.history()).history.length, 1);
+});
+
+test("Worker correction · restart preserves file, evidence and budget, deleting source removes descendants", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-correction-")),
+    file = join(dir, "db");
+  const p = await correctionProject(t, { file });
+  await memoryResult(p.send((await p.fix()).confirm));
+  const before = await p.history();
+  p.a.stop();
+  const a = await start(file, false, {}, recallModel(), undefined, p.runner);
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  assert.deepEqual(
+    (await memoryResult<WorkerActivity>(a.request(workerPath + "?taskId=2")))
+      .history,
+    before.history,
+  );
+  db.pragma("foreign_keys = ON");
+  db.prepare("DELETE FROM worker_checklists WHERE id=?").run(p.result.id);
+  for (const table of ["worker_checklists", "worker_briefs", "fixture_tests"])
+    assert.equal(
+      db
+        .prepare("SELECT count(*) FROM " + table)
+        .pluck()
+        .get(),
+      0,
+    );
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
 });

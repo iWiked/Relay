@@ -77,12 +77,17 @@ export function replacement(value: unknown) {
   return body;
 }
 
-// Preserve line endings, including a missing last newline. The starter is fixed
-// and short, so work is linear in the bounded proposal length.
+// Preserve line endings, including a missing last newline. On corrections
+// both files can contain thousands of short lines. Bound the LCS matrix.
 export function changes(starter: string, body: string): ChangeLine[] {
   const lines = (s: string) => s.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const a = lines(starter),
     b = lines(body);
+  if ((a.length + 1) * (b.length + 1) > 250_000)
+    return [
+      ...a.map((text) => ({ kind: "removed" as const, text })),
+      ...b.map((text) => ({ kind: "added" as const, text })),
+    ];
   const common = Array.from(
     { length: a.length + 1 },
     () => new Uint16Array(b.length + 1),

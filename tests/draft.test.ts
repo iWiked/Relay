@@ -88,3 +88,23 @@ test("Worker draft · diff retains unchanged lines, repeated lines and final new
   );
   assert.ok(changes(csv.starter, csv.starter).every((l) => l.kind === "same"));
 });
+
+test("Worker correction · bounded comparison preserves both large multiline files", () => {
+  const previous = "a\n".repeat(2800),
+    next = "b\n".repeat(2800);
+  const diff = changes(previous, next);
+  assert.equal(
+    diff
+      .filter((c) => c.kind !== "added")
+      .map((c) => c.text)
+      .join(""),
+    previous,
+  );
+  assert.equal(
+    diff
+      .filter((c) => c.kind !== "removed")
+      .map((c) => c.text)
+      .join(""),
+    next,
+  );
+});

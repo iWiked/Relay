@@ -196,6 +196,7 @@ export function trace(
   for (const row of work) {
     if (run.decision?.created[row.step] !== row.taskId) continue;
     const attempt = row.draftAttempt;
+    const correction = attempt?.correction;
     const draftDetails = attempt
       ? [
           "Attempt #" +
@@ -205,6 +206,14 @@ export function trace(
             " · " +
             attempt.fixtureVersion,
           attempt.model + " · " + new Date(attempt.created).toLocaleString(),
+          ...(correction
+            ? [
+                "Correction of draft #" +
+                  correction.sourceId +
+                  " · Test #" +
+                  correction.testId,
+              ]
+            : []),
           ...(attempt.retryOf ? ["Retry of #" + attempt.retryOf] : []),
           ...(attempt.reason ? [attempt.reason] : []),
         ]
@@ -217,9 +226,11 @@ export function trace(
         title: row.agent + " · Draft attempt #" + attempt.id,
         label: attempt.status,
         parents: [
-          attempt.retryOf
-            ? "draft-attempt-" + attempt.retryOf
-            : stepId(row.step),
+          correction
+            ? "result-" + correction.sourceId
+            : attempt.retryOf
+              ? "draft-attempt-" + attempt.retryOf
+              : stepId(row.step),
         ],
         detail: ["Requested by " + row.by, ...draftDetails],
       });
@@ -241,10 +252,12 @@ export function trace(
         (row.stale ? "Historical" : state) +
         (row.kind === "Code draft" ? " · " + testLabel(row.tests) : ""),
       parents: [
-        incoming.get(row.id) ??
-          (attempt?.retryOf
-            ? "draft-attempt-" + attempt.retryOf
-            : stepId(row.step)),
+        correction
+          ? "result-" + correction.sourceId
+          : (incoming.get(row.id) ??
+            (attempt?.retryOf
+              ? "draft-attempt-" + attempt.retryOf
+              : stepId(row.step))),
       ],
       detail: [
         "Requested by " + row.by,

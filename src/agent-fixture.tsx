@@ -50,7 +50,15 @@ export function FixtureActions({
   refresh,
   waiting,
   setWaiting,
+  correction,
+  blocked,
 }: {
+  correction?: {
+    guidance: string;
+    edit: (value: string) => void;
+    preview: () => void;
+  };
+  blocked?: boolean;
   item: WorkerRecord;
   data: WorkerActivity;
   path: string;
@@ -60,6 +68,9 @@ export function FixtureActions({
   setWaiting: (v: boolean) => void;
 }) {
   const [preview, show] = useState<TestPreview & { requestId: string }>();
+
+  const latest = item.tests?.[0];
+  const used = item.correctionAttempts ?? 0;
   const [error, report] = useState("");
   const [busy, lock] = useState(false);
   const active = item.tests?.find(
@@ -164,13 +175,66 @@ export function FixtureActions({
           </div>
         </>
       ) : (
-        <button
-          className="outline"
-          disabled={busy}
-          onClick={() => send("previewTest")}
-        >
-          Run fixture tests
-        </button>
+        <>
+          <button
+            className="outline"
+            disabled={busy || blocked}
+            onClick={() => send("previewTest")}
+          >
+            Run fixture tests
+          </button>
+          {correction &&
+            latest &&
+            (latest.status === "Failed" ||
+              latest.status === "Invalid output") && (
+              <section className="stack" aria-label="Correct draft">
+                <strong>Ask {item.agent} to correct this draft</strong>
+                {latest.image !== testing.image ||
+                latest.harness !== harness ? (
+                  <p>
+                    The VM image or test suite changed. Run fixture tests again
+                    first.
+                  </p>
+                ) : used >= 3 ? (
+                  <p>
+                    Correction limit reached. Decide this draft before starting
+                    new work.
+                  </p>
+                ) : (
+                  <>
+                    <small>
+                      Attempt {used + 1} of 3 · Test #{latest.id} ·{" "}
+                      {latest.status}
+                    </small>
+                    <p>
+                      Preview the previous file and{" "}
+                      {latest.status === "Failed"
+                        ? "case results"
+                        : "invalid output status"}{" "}
+                      before sending to local Ollama. Failed and cancelled
+                      requests count toward the limit.
+                    </p>
+                    <label>
+                      Correction guidance (optional)
+                      <input
+                        maxLength={400}
+                        value={correction.guidance}
+                        onChange={(e) => correction.edit(e.target.value)}
+                        placeholder="Keep the header as one row"
+                      />
+                    </label>
+                    <button
+                      className="outline"
+                      disabled={busy || blocked}
+                      onClick={correction.preview}
+                    >
+                      Preview correction
+                    </button>
+                  </>
+                )}
+              </section>
+            )}
+        </>
       )}
     </section>
   );

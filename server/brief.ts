@@ -13,6 +13,7 @@ type Source = {
   base: Checklist;
   payload: ModelInput;
   latest?: number;
+  correctionAttempt?: number;
 };
 type Command = BriefInput &
   (
@@ -23,6 +24,9 @@ type Command = BriefInput &
 type State = BriefAttempt["status"];
 type Row = Omit<BriefAttempt, "canCancel" | "canRetry" | "notes"> & {
   notes: string;
+  correctionTest: number | null;
+  correctionSource?: number;
+  correctionRevision?: number;
   actor: string;
   receipt: string;
   snapshot: string;
@@ -100,7 +104,7 @@ export function briefService(
   ): BriefAttempt[] {
     const rows = db
       .prepare(
-        "SELECT * FROM worker_briefs WHERE projectId=? AND taskId=? ORDER BY id DESC",
+        `SELECT a.*,t.resultId AS correctionSource,t.revision AS correctionRevision FROM worker_briefs a LEFT JOIN fixture_tests t ON t.id=a.correctionTest WHERE a.projectId=? AND a.taskId=? ORDER BY a.id DESC`,
       )
       .all(pid, taskId) as Row[];
     const retried = new Set(rows.map((r) => r.retryOf));
@@ -109,6 +113,13 @@ export function briefService(
       id: r.id,
       fixtureVersion: r.fixtureVersion ?? undefined,
       handoffSource: r.handoffSource ?? undefined,
+      correction: r.correctionTest
+        ? {
+            sourceId: r.correctionSource!,
+            revision: r.correctionRevision!,
+            testId: r.correctionTest,
+          }
+        : undefined,
       requestId: r.actor === c.actor.id ? r.requestId : undefined,
       by: r.by,
       agentId: r.agentId,
@@ -126,6 +137,7 @@ export function briefService(
         r.status === "Running" &&
         (manage || (canAssign && r.actor === c.actor.id)),
       canRetry:
+        !r.correctionTest &&
         canAssign &&
         eligible(r.agentId, r.snapshot, r.fixtureVersion) &&
         r.attempt < 3 &&
@@ -147,11 +159,14 @@ export function briefService(
       )
       .run(status, reason, Date.now(), resultId, pid, id);
     if (!write.changes) stale();
+    const row = lookup(pid, id);
     s.audit(
       c,
-      (lookup(pid, id)?.fixtureVersion
-        ? "Worker code draft "
-        : "Worker brief ") + status.toLowerCase(),
+      (row?.correctionTest
+        ? "Worker correction "
+        : row?.fixtureVersion
+          ? "Worker code draft "
+          : "Worker brief ") + status.toLowerCase(),
       String(id),
       "Running",
       status,
@@ -186,6 +201,7 @@ export function briefService(
       )
         stale();
       s.access(fresh, pid);
+      if (input.correction) check(fresh, "manageAgents", pid);
       check(fresh, "runAgents", pid);
       check(fresh, "editTasks", pid);
     }
@@ -207,6 +223,7 @@ export function briefService(
       if (
         input.retryOf &&
         (!attempt ||
+          attempt.correctionTest ||
           (attempt.fixtureVersion ?? undefined) !== input.fixtureVersion ||
           (attempt.handoffSource ?? undefined) !== input.handoff?.sourceId ||
           attempt.taskId !== input.taskId ||
@@ -242,6 +259,8 @@ export function briefService(
         input.requestId,
         data.snapshot,
         input.handoff,
+        input.correction,
+        data.correctionAttempt,
         data.latest,
         data.base.noteSourceRevisions,
         last,
@@ -252,7 +271,12 @@ export function briefService(
         ai.model,
         data.payload,
       ]);
-      return { ...data, scope, ai, attempt: (attempt?.attempt ?? 0) + 1 };
+      return {
+        ...data,
+        scope,
+        ai,
+        attempt: data.correctionAttempt ?? (attempt?.attempt ?? 0) + 1,
+      };
     }
     authorize(c);
     const duplicate = replay();
@@ -302,8 +326,8 @@ export function briefService(
         const id = Number(
           db
             .prepare(
-              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?)`,
+              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion,correctionTest)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?,?)`,
             )
             .run(
               pid,
@@ -323,15 +347,23 @@ export function briefService(
               next.attempt,
               input.handoff?.sourceId ?? null,
               input.fixtureVersion ?? null,
+              input.correction?.testId ?? null,
             ).lastInsertRowid,
         );
         s.audit(
           fresh,
-          input.fixtureVersion
-            ? "Worker code draft requested"
-            : "Worker brief requested",
+          input.correction
+            ? "Worker correction requested"
+            : input.fixtureVersion
+              ? "Worker code draft requested"
+              : "Worker brief requested",
           String(id),
-          String(input.taskId),
+          input.correction
+            ? "Draft #" +
+                input.correction.sourceId +
+                " · Test #" +
+                input.correction.testId
+            : String(input.taskId),
           input.agentId,
           pid,
         );
@@ -378,10 +410,25 @@ export function briefService(
         settingsRevision: ready.ai.revision,
         attemptId: id,
       };
+      const body = fixture ? replacement(draft.file) : undefined;
+      if (
+        input.correction &&
+        body?.trim() === ready.payload.exercise?.correction?.previousBody.trim()
+      )
+        throw Error("Unchanged correction");
       const result = JSON.stringify({
         ...ready.base,
         ...(fixture
-          ? { draft: { ...meta, fixture, body: replacement(draft.file) } }
+          ? {
+              draft: {
+                ...meta,
+                fixture,
+                body,
+                correction: input.correction
+                  ? { ...input.correction, attempt: ready.attempt }
+                  : undefined,
+              },
+            }
           : { brief: { ...meta, text: briefText.parse(draft.brief) } }),
       });
       if (Buffer.byteLength(result) > 8192)
@@ -394,8 +441,8 @@ export function briefService(
           const resultId = Number(
             db
               .prepare(
-                `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result,handoffSource)
- VALUES(?,?,?,?,?,?,?,?,?,?)`,
+                `INSERT INTO worker_checklists(projectId,taskId,runId,requestId,receipt,snapshot,requester,created,result,handoffSource,correctionTest)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
               )
               .run(
                 pid,
@@ -408,6 +455,7 @@ export function briefService(
                 Date.now(),
                 result,
                 input.handoff?.sourceId ?? null,
+                input.correction?.testId ?? null,
               ).lastInsertRowid,
           );
           finish(final, pid, id, "Completed", "", resultId);
@@ -419,9 +467,11 @@ export function briefService(
       if (live?.status === "Cancelled") return { id, status: "Cancelled" };
       const reason = validating
         ? "Access or context changed, or the preview expired. No result saved."
-        : input.fixtureVersion
-          ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
-          : "Ollama did not return a valid brief. Check the model or shorten the request.";
+        : input.correction
+          ? "Ollama did not return a changed, valid CSV file. Review the request and preview again."
+          : input.fixtureVersion
+            ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
+            : "Ollama did not return a valid brief. Check the model or shorten the request.";
       if (live?.status === "Running")
         db.transaction(() =>
           finish(c, pid, id, validating ? "Discarded" : "Failed", reason),

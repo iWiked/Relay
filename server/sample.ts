@@ -193,14 +193,22 @@ export const fixtureModel: ModelProvider = {
           ...(input.exercise
             ? {
                 file: {
-                  body: [
-                    "export function serializeCsv(headers, rows) {",
-                    '  const example = "<strong>CSV</strong>";',
-                    "  const escape = value => value.replaceAll('\"', '\"\"');",
-                    '  return [headers, ...rows].map(row => row.map(escape).join(",")).join("\\r\\n");',
-                    "}",
-                    "",
-                  ].join("\n"),
+                  body: input.exercise.correction
+                    ? [
+                        "export function serializeCsv(headers, rows) {",
+                        "  const q = String.fromCharCode(34);",
+                        '  const field = s => /[,\\r\\n"]/.test(s) ? q + s.replaceAll(q, q + q) + q : s;',
+                        "  return [headers, ...rows].map(row => row.map(field).join(',')).join('\\r\\n');",
+                        "}",
+                      ].join("\n")
+                    : [
+                        "export function serializeCsv(headers, rows) {",
+                        '  const example = "<strong>CSV</strong>";',
+                        "  const escape = value => value.replaceAll('\"', '\"\"');",
+                        '  return [headers, ...rows].map(row => row.map(escape).join(",")).join("\\r\\n");',
+                        "}",
+                        "",
+                      ].join("\n"),
                 },
               }
             : {}),

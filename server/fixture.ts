@@ -92,6 +92,37 @@ type RecordRow = Omit<TestReport, "canCancel" | "cases"> & {
   taskId: number;
   checks: string | null;
 };
+// Feedback comes only from Relay's graded report on this exact file and image.
+export function correctionFeedback(
+  report: TestReport,
+  body: string,
+  image?: string,
+) {
+  if (
+    !report.finished ||
+    report.image !== image ||
+    report.harness !== harness ||
+    report.fixture !== csv.version ||
+    report.digest !== hash(body)
+  )
+    return stale();
+  if (report.status === "Invalid output")
+    return { previousBody: body, status: "Invalid output" as const };
+  if (
+    report.status !== "Failed" ||
+    report.cases?.length !== cases.length ||
+    !report.cases.some((t) => t.passed === false)
+  )
+    return stale();
+  const checks = cases.map(({ name }, i) => {
+    const check = report.cases![i];
+    if (check.name !== name || typeof check.passed !== "boolean")
+      return stale();
+    return { name, passed: check.passed };
+  });
+  return { previousBody: body, status: "Failed" as const, cases: checks };
+}
+
 export function fixtureService(
   db: Database.Database,
   s: WorkerServices,
@@ -255,6 +286,7 @@ export function fixtureService(
       const data = activity(actor, pid, taskId);
       const item = data.history.find((h) => h.id === input.id);
       if (
+        data.attempts.some((a) => a.correction && a.status === "Running") ||
         !data.testing.enabled ||
         data.testing.reason ||
         data.testing.image !== image ||

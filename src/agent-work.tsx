@@ -159,7 +159,7 @@ function RecordDetails({
         />
       )}
       {item.draft ? (
-        <DraftResult item={item} />
+        <DraftResult item={item} follow={follow} />
       ) : item.brief ? (
         <BriefResult item={item} />
       ) : (
@@ -290,7 +290,7 @@ export function WorkerDialog({
   const [deliverable, mode] = useState<Mode>("checklist");
   const drafting = deliverable === "draft";
   const localMode = deliverable !== "checklist";
-  const modelLabel = drafting ? "code draft" : "brief";
+
   const [picked, pick] = useState<NoteRef[]>([]);
   const [retry, setRetry] = useState<BriefAttempt>();
   const [sourceId, setSource] = useState<number>();
@@ -321,11 +321,17 @@ export function WorkerDialog({
   const [sending, send] = useState(false);
   const submission = useRef<string | null>(null);
   const [criterion, edit] = useState("");
+  const [guidance, setGuidance] = useState("");
   const [include, toggle] = useState(true);
   const [preview, show] = useState<{
     input: BriefInput;
     value: ChecklistPreview | BriefPreview;
   }>();
+  const modelLabel = preview?.input.correction
+    ? "correction"
+    : drafting
+      ? "code draft"
+      : "brief";
   const [reason, explain] = useState("");
   const [status, announce] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
@@ -429,6 +435,7 @@ export function WorkerDialog({
       changeMode("checklist");
   }, [deliverable, drafting, data]);
   function reset() {
+    setGuidance("");
     clearSource();
     report("");
     show(undefined);
@@ -455,7 +462,10 @@ export function WorkerDialog({
       wait(false);
     }
   }
-  async function submit(action: "preview" | "confirm" | "accept" | "reject") {
+  async function submit(
+    action: "preview" | "confirm" | "accept" | "reject",
+    correctionRequest?: string,
+  ) {
     if (!data || busy) return;
     const sendingBrief =
       action === "confirm" && preview && "content" in preview.value;
@@ -463,7 +473,39 @@ export function WorkerDialog({
     report("");
     announce("");
     try {
-      if (action === "preview" && worker) {
+      if (
+        action === "preview" &&
+        correctionRequest !== undefined &&
+        pending?.draft &&
+        pending.tests?.[0]
+      ) {
+        const input: BriefInput = {
+          correction: {
+            sourceId: pending.id,
+            revision: pending.revision,
+            testId: pending.tests[0].id,
+          },
+          fixtureVersion: pending.draft.fixture.version,
+          agentId: pending.agentId,
+          version: pending.version,
+          taskId,
+          revision: data.revision,
+          criterion: correctionRequest,
+          includeDescription: false,
+          requestId: crypto.randomUUID(),
+        };
+        const value = await request<BriefPreview>(
+          path,
+          { ...input, op: "previewDraft" },
+          space,
+        );
+        changeMode("draft");
+        show({ input, value });
+      } else if (
+        action === "preview" &&
+        correctionRequest === undefined &&
+        worker
+      ) {
         if (sourceId && !excerpt)
           throw Error("Select an excerpt before previewing.");
         const input: BriefInput = {
@@ -519,7 +561,10 @@ export function WorkerDialog({
           announce(
             local
               ? response.status === "Completed"
-                ? (drafting ? "Code draft" : "Brief") + " ready for a decision."
+                ? preview.input.correction
+                  ? "Correction ready. Review the changes and confirm a new fixture test."
+                  : (drafting ? "Code draft" : "Brief") +
+                    " ready for a decision."
                 : (drafting ? "Code draft" : "Brief") + " · " + response.status
               : "Checklist ready for a decision.",
           );
@@ -569,10 +614,10 @@ export function WorkerDialog({
     ? "content" in preview.value
       ? "Preview " + modelLabel
       : "Preview checklist"
-    : pending
-      ? "Review " + label
-      : running || sending
-        ? "Generating " + activeLabel
+    : running || sending
+      ? "Generating " + activeLabel
+      : pending
+        ? "Review " + label
         : "Worker activity";
   return (
     <Modal
@@ -657,6 +702,19 @@ export function WorkerDialog({
               </div>
             ) : preview ? (
               <>
+                {preview.input.correction && (
+                  <div className="workerSource">
+                    <strong>
+                      Correct draft #{preview.input.correction.sourceId} using
+                      test #{preview.input.correction.testId}
+                    </strong>
+                    <p>
+                      A changed file replaces the pending proposal. The previous
+                      draft and report stay in history. Review the new file
+                      before confirming a separate VM run.
+                    </p>
+                  </div>
+                )}
                 {preview.input.handoff && (
                   <div className="workerSource handoffBox">
                     <strong>
@@ -741,12 +799,22 @@ export function WorkerDialog({
               </>
             ) : pending ? (
               <>
-                <div tabIndex={-1} data-result={pending.id}>
+                <div
+                  key={"result-" + pending.id}
+                  tabIndex={-1}
+                  data-result={pending.id}
+                >
                   <RecordDetails item={pending} follow={follow} />
                 </div>
                 {pending.draft && (
                   <FixtureActions
                     key={pending.id}
+                    correction={{
+                      guidance,
+                      edit: setGuidance,
+                      preview: () => submit("preview", guidance),
+                    }}
+                    blocked={busy}
                     item={pending}
                     data={data}
                     path={path}

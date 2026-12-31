@@ -1,4 +1,4 @@
-import { fixtureService, operations } from "./fixture";
+import { correctionFeedback, fixtureService, operations } from "./fixture";
 import { csv, changes } from "./draft";
 import { handoffService, handoff } from "./handoff";
 import type { WorkerTrace } from "../src/work";
@@ -29,6 +29,7 @@ import { unchecked } from "./planner";
 import type { recallService } from "./recall";
 
 const id = z.number().int().positive();
+const correction = z.strictObject({ sourceId: id, revision: id, testId: id });
 const assignment = {
   handoff: handoff.optional(),
   notes: selection.optional(),
@@ -63,12 +64,14 @@ const commands = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal("previewDraft"),
+    correction: correction.optional(),
     ...assignment,
     fixtureVersion: z.literal(csv.version),
     retryOf: id.optional(),
   }),
   z.strictObject({
     op: z.literal("confirmDraft"),
+    correction: correction.optional(),
     ...assignment,
     fixtureVersion: z.literal(csv.version),
     retryOf: id.optional(),
@@ -381,7 +384,7 @@ export function workerRoutes(
     const canAssign = (["runAgents", "editTasks"] as const).every(
       (key) => inspect(c.org, c.me, key, String(pid)).allow,
     );
-    const history = rows.map((row, index): WorkerRecord => {
+    const history = rows.map((row): WorkerRecord => {
       const result: Checklist = JSON.parse(row.result);
       const match = choices.find((x) => x.agent.id === result.agentId);
       const currentNotes =
@@ -391,7 +394,9 @@ export function workerRoutes(
         ...result,
         ...(result.draft
           ? {
-              changes: changes(result.draft.fixture.starter, result.draft.body),
+              changes: result.draft.correction
+                ? undefined
+                : changes(result.draft.fixture.starter, result.draft.body),
               tests: fixtures.history(row.id, c.actor.id, manage, canAssign),
             }
           : {}),
@@ -421,9 +426,6 @@ export function workerRoutes(
             ))
             ? "A selected note or its source changed."
             : "") ||
-          (!row.decision && index > 0
-            ? "A later worker result superseded this one."
-            : "") ||
           (match?.snapshot !== row.snapshot
             ? "The task, worker route or policy changed."
             : ""),
@@ -431,6 +433,28 @@ export function workerRoutes(
       };
     });
     handoffs.attach(pid, taskId, history);
+    // Check the whole lineage before marking older pending results historical.
+    // A changed note or revoked research handoff also invalidates its corrections.
+    const records = new Map(history.map((row) => [row.id, row]));
+    for (const row of history.slice().reverse()) {
+      const ref = row.draft?.correction;
+      if (!ref || !row.draft) continue;
+      const parent = records.get(ref.sourceId);
+      if (
+        !parent?.draft ||
+        parent.stale ||
+        parent.decision ||
+        parent.revision !== ref.revision ||
+        parent.tests?.[0]?.id !== ref.testId
+      )
+        row.stale = "The original draft or its inputs changed.";
+      if (parent?.draft)
+        row.changes = changes(parent.draft.body, row.draft.body);
+    }
+    for (const row of history.slice(1)) {
+      if (!row.decision && !row.stale)
+        row.stale = "A later worker result superseded this one.";
+    }
     const activity: WorkerActivity = {
       enabled: config.enabled,
       canAssign,
@@ -481,7 +505,19 @@ export function workerRoutes(
       })),
       history,
     };
+    for (const row of history) {
+      if (row.draft)
+        row.correctionAttempts = row.draft.correction?.attempt ?? 0;
+    }
     for (const attempt of activity.attempts) {
+      if (attempt.correction) {
+        const prior = records.get(attempt.correction.sourceId);
+        if (prior)
+          prior.correctionAttempts = Math.max(
+            prior.correctionAttempts ?? 0,
+            attempt.attempt,
+          );
+      }
       if (attempt.handoffSource && attempt.canRetry) {
         const source = history.find((h) => h.id === attempt.handoffSource);
         attempt.canRetry =
@@ -514,7 +550,44 @@ export function workerRoutes(
       !activity.source
     )
       changed();
-    if (activity.history.some((h) => !h.stale && !h.decision))
+    const pending = activity.history.find((h) => !h.stale && !h.decision);
+    const ref = input.correction;
+    let feedback: ReturnType<typeof correctionFeedback> | undefined;
+    let correctionAttempt: number | undefined;
+    if (ref) {
+      const test = pending?.tests?.[0];
+      if (
+        !input.fixtureVersion ||
+        input.handoff ||
+        input.notes ||
+        input.includeDescription ||
+        input.retryOf ||
+        !activity.testing.canTest ||
+        !activity.testing.enabled ||
+        activity.testing.reason ||
+        !pending?.draft ||
+        pending.id !== ref.sourceId ||
+        pending.revision !== ref.revision ||
+        pending.agentId !== input.agentId ||
+        !test ||
+        test.id !== ref.testId ||
+        test.revision !== ref.revision
+      )
+        changed();
+      feedback = correctionFeedback(
+        test,
+        pending.draft.body,
+        activity.testing.image,
+      );
+      const active = activity.attempts.find((a) => a.id === running);
+      correctionAttempt =
+        active?.attempt ?? (pending.correctionAttempts ?? 0) + 1;
+      if (correctionAttempt > 3)
+        throw new Invalid(
+          "Three correction attempts used. Decide this draft before starting new work.",
+          409,
+        );
+    } else if (pending)
       throw new Invalid("Decide the current worker result first.", 409);
     const excerpt = handoffs.resolve(activity, input, running);
     const { agent, chain, snapshot, inputs } = choice;
@@ -553,10 +626,22 @@ export function workerRoutes(
         notes?.texts,
       ),
       ...(input.fixtureVersion
-        ? { exercise: { fixture: csv, ...request } }
+        ? {
+            exercise: {
+              ...(feedback ? { correction: feedback } : {}),
+              fixture: csv,
+              ...request,
+            },
+          }
         : { brief: request }),
     };
-    return { snapshot, base, payload, latest: activity.history[0]?.id };
+    return {
+      snapshot,
+      base,
+      payload,
+      correctionAttempt,
+      latest: activity.history[0]?.id,
+    };
   }
   function reserveHandoff(
     c: Context,
@@ -582,6 +667,30 @@ export function workerRoutes(
     (c, pid, taskId) => load(c, pid, taskId).activity,
   );
   const handoffs = handoffService(db);
+  // Removing a source/test must also remove any dependent attempts and files.
+  db.transaction(() => {
+    for (const table of ["worker_briefs", "worker_checklists"]) {
+      if (
+        !db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name='correctionTest'",
+          )
+          .get(table)
+      )
+        db.exec(
+          "ALTER TABLE " +
+            table +
+            " ADD COLUMN correctionTest INTEGER REFERENCES fixture_tests(id) ON DELETE CASCADE",
+        );
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS " +
+          table +
+          "_corrections ON " +
+          table +
+          "(correctionTest)",
+      );
+    }
+  }).immediate();
   const taskQuery = z.strictObject({
     taskId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
   });
@@ -624,11 +733,13 @@ export function workerRoutes(
       // Keep standalone attempts visible even when no result was produced.
       // Handoff attempts already belong to the source's transfer edge.
       const drafts = new Map<number, WorkerTrace["draftAttempt"]>();
+      const corrections = new Map<number, WorkerTrace[]>();
       for (const a of activity.attempts.slice().reverse()) {
         if (!a.fixtureVersion) continue;
         const { id, model, fixtureVersion, status, reason, retryOf, created } =
           a;
         const draftAttempt = {
+          correction: a.correction,
           id,
           model,
           fixtureVersion,
@@ -639,7 +750,11 @@ export function workerRoutes(
         };
         drafts.set(id, draftAttempt);
         if (!a.resultId && !a.handoffSource) {
-          trace.push({
+          // Graph parents must precede their correction attempts.
+          const parent = a.correction?.sourceId;
+          const group = parent ? (corrections.get(parent) ?? []) : trace;
+          if (parent) corrections.set(parent, group);
+          group.push({
             taskId,
             step,
             id,
@@ -690,6 +805,7 @@ export function workerRoutes(
                 )
             : [],
         });
+        trace.push(...(corrections.get(result.id) ?? []));
       }
     }
     res.json(trace);
@@ -779,6 +895,7 @@ export function workerRoutes(
       if (
         !item ||
         item.revision !== input.revision ||
+        activity.attempts.some((a) => a.correction && a.status === "Running") ||
         item.decision ||
         item.tests?.some(
           (r) => r.status === "Running" || r.status === "Stopping",

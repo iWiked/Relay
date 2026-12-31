@@ -2326,3 +2326,65 @@ test("Worker fixture · explicit mobile preview and named results stay separate 
     dialog.getByText(/Developer · Code draft · Tests failed · Rejected/),
   ).toBeVisible();
 });
+
+test("Worker correction · mobile review, prompt confirmation, history and explicit retest", async ({
+  page,
+}) => {
+  const { btn, dialog } = await draftPage(page, "Correct CSV", true, true);
+  await expect(btn("Preview correction")).toHaveCount(0);
+  await btn("Run fixture tests").click();
+  await btn("Confirm fixture test").click();
+  await expect(btn("Preview correction")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await btn("Assign worker").click();
+  await dialog
+    .getByLabel("Correction guidance (optional)")
+    .fill("Preserve line breaks.");
+  await btn("Preview correction").press("Enter");
+  const prompt = dialog.getByLabel("Outgoing correction prompt");
+  await expect(prompt).toContainText("previousBody");
+  await expect(prompt).toContainText("Doubled quotes");
+  await expect(prompt).toContainText("Preserve line breaks.");
+  await expect(dialog.locator("pre strong")).toHaveCount(0);
+  await btn("Back").click();
+  await expect(btn("Preview correction")).toBeEnabled();
+  await expect(dialog.getByLabel("Correction guidance (optional)")).toHaveValue(
+    "Preserve line breaks.",
+  );
+  await btn("Preview correction").click();
+  await btn("Send correction to Ollama").press("Enter");
+  const current = dialog.getByRole("region", { name: "Code draft" }).first();
+  await expect(current).toContainText("Correction 1 of 3");
+  await expect(current).toContainText("Untested");
+  await expect(current.getByLabel("Line changes")).toContainText(
+    "−   const example",
+  );
+  await expect(
+    dialog.getByText(/Developer · Code draft · Tests failed · Historical/),
+  ).toBeVisible();
+  await expect(btn("Preview correction")).toHaveCount(0);
+  await current.getByRole("button", { name: /View draft #/ }).click();
+  await expect(dialog.getByText("Commas", { exact: true })).toBeVisible();
+  await btn("Run fixture tests").click();
+  await expect(dialog.getByLabel("Exact file to test")).toContainText(
+    "String.fromCharCode",
+  );
+  await expect(dialog.getByLabel("Exact file to test")).not.toContainText(
+    "<strong>",
+  );
+  await btn("Confirm fixture test").click();
+  await expect(current).toContainText("Tests failed");
+  await expect(
+    dialog.getByRole("region", { name: "Correct draft" }),
+  ).toContainText("Attempt 2 of 3");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Reject code draft").click();
+  await expect(
+    dialog.getByText(/Developer · Code draft · Tests failed · Rejected/),
+  ).toBeVisible();
+  await expect(dialog.getByLabel("Deliverable")).toHaveValue("draft");
+  await expect(dialog.getByLabel("Include task description")).not.toBeChecked();
+});
