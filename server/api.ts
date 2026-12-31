@@ -41,6 +41,7 @@ export async function workspace(
   config: Config,
   modelProvider = ollama(),
   cloud?: OpenAIConfig,
+  runner?: import("./runner").Runner,
 ) {
   const local = new URL(config.baseURL);
   if (
@@ -606,6 +607,7 @@ export async function workspace(
   }
   const agents = agentService(app, db, {
     provider: modelProvider,
+    runner,
     cloud,
     refresh: async (req, space) => spaces.current(await actor(req), space),
     project: getProject,

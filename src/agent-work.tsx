@@ -1,3 +1,5 @@
+import { FixtureActions } from "./agent-fixture";
+import { testLabel } from "./fixture";
 import { ExercisePreview, DraftResult } from "./agent-draft";
 import { useEffect, useRef, useState } from "react";
 import { ExcerptPicker, TransferCard } from "./agent-handoff";
@@ -24,7 +26,12 @@ export function WorkerSettings({
   error,
 }: {
   policy: WorkerPolicy;
-  save: (enabled: boolean, briefs: boolean, drafts: boolean) => void;
+  save: (
+    enabled: boolean,
+    briefs: boolean,
+    drafts: boolean,
+    tests?: boolean,
+  ) => void;
   busy: boolean;
   close: () => void;
   error: string;
@@ -72,6 +79,27 @@ export function WorkerSettings({
             >
               {policy.drafts ? "Disable code drafts" : "Enable code drafts"}
             </button>
+            {policy.drafts && (
+              <>
+                <p>
+                  Managers can preview and confirm a test of a pending file in a
+                  disposable offline VM. Changing this policy makes earlier
+                  drafts historical.
+                </p>
+                {policy.runner?.reason && <small>{policy.runner.reason}</small>}
+                <button
+                  className="outline"
+                  disabled={busy || (!policy.tests && !!policy.runner?.reason)}
+                  onClick={() =>
+                    save(true, !!policy.briefs, true, !policy.tests)
+                  }
+                >
+                  {policy.tests
+                    ? "Disable fixture tests"
+                    : "Enable fixture tests"}
+                </button>
+              </>
+            )}
           </>
         )}
         {error && <div role="alert">{error}</div>}
@@ -302,6 +330,11 @@ export function WorkerDialog({
   const [status, announce] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
   const pending = data?.history.find((h) => !h.stale && !h.decision);
+  const [testing, setTesting] = useState(false);
+  const activeTest = data?.history.find((h) =>
+    h.tests?.some((t) => t.status === "Running" || t.status === "Stopping"),
+  );
+  const testingNow = testing || !!activeTest;
   const running = data?.attempts.find((a) => a.status === "Running");
   const workers =
     data?.workers.map((a) => ({
@@ -366,10 +399,10 @@ export function WorkerDialog({
   useEffect(() => {
     // Each completed read supplies fresh data and starts the next timer.
     // Starting a read must not invalidate a slower pending response.
-    if (!data || (!running && !sending) || error) return;
+    if (!data || (!running && !sending && !testingNow) || error) return;
     const timer = setTimeout(() => reload((n) => n + 1), 1000);
     return () => clearTimeout(timer);
-  }, [running, sending, data, error]);
+  }, [running, sending, testingNow, data, error]);
   useEffect(() => {
     title.current?.focus();
   }, [preview, !!data, pending?.id, running?.id, error, retry]);
@@ -711,7 +744,19 @@ export function WorkerDialog({
                 <div tabIndex={-1} data-result={pending.id}>
                   <RecordDetails item={pending} follow={follow} />
                 </div>
-                {data.canAssign && (
+                {pending.draft && (
+                  <FixtureActions
+                    key={pending.id}
+                    item={pending}
+                    data={data}
+                    path={path}
+                    space={space}
+                    refresh={() => reload((n) => n + 1)}
+                    waiting={testing}
+                    setWaiting={setTesting}
+                  />
+                )}
+                {data.canAssign && !testingNow && (
                   <>
                     <p>
                       Your decision records the result and leaves the task
@@ -935,6 +980,17 @@ export function WorkerDialog({
                 </>
               )
             )}
+            {activeTest && activeTest !== pending && (
+              <FixtureActions
+                item={activeTest}
+                data={data}
+                path={path}
+                space={space}
+                refresh={() => reload((n) => n + 1)}
+                waiting={testing}
+                setWaiting={setTesting}
+              />
+            )}
             {!data.canAssign && (
               <p>Assignment and decisions require Run agents and Edit tasks.</p>
             )}
@@ -972,7 +1028,7 @@ export function WorkerDialog({
                     <summary>
                       #{item.id} · {item.agent} ·{" "}
                       {item.draft
-                        ? "Code draft · Untested · "
+                        ? "Code draft · " + testLabel(item.tests) + " · "
                         : item.brief
                           ? "Brief · "
                           : ""}

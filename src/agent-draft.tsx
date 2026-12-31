@@ -1,3 +1,5 @@
+import { Reports } from "./agent-fixture";
+import { testLabel } from "./fixture";
 import { useState } from "react";
 import type { Exercise, WorkerRecord } from "./work";
 
@@ -15,8 +17,8 @@ export function ExercisePreview({ fixture }: { fixture: Exercise }) {
         </pre>
       </details>
       <small>
-        One proposed file, up to 6 KiB. Relay never runs it or writes it to your
-        project.
+        One proposed file, up to 6 KiB. Drafting never runs or applies the file.
+        Testing requires separate confirmation.
       </small>
     </section>
   );
@@ -35,7 +37,7 @@ export function DraftResult({ item }: { item: WorkerRecord }) {
         <strong>
           {fixture.file} · {fixture.version}
         </strong>
-        <b className="untested">Untested</b>
+        <b className="untested">{testLabel(item.tests)}</b>
       </div>
       <small>
         {item.route.join(" → ")} · v{item.version}
@@ -45,9 +47,10 @@ export function DraftResult({ item }: { item: WorkerRecord }) {
         {usage.outputTokens ?? "Unknown"} output tokens
       </small>
       <p>
-        Review only. No VM test has run. Accepting records your decision and
-        leaves the file unapplied.
+        Accepting records your decision and leaves the file unapplied. A test
+        covers only the named CSV cases.
       </p>
+      <Reports item={item} />
       <div className="draftViews" role="group" aria-label="File view">
         {views.map((label) => (
           <button

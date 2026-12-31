@@ -1033,13 +1033,14 @@ export function Agents({
             showWorkers(false);
             clear();
           }}
-          save={async (enabled, briefs, drafts) => {
+          save={async (enabled, briefs, drafts, tests) => {
             const result = await change(path + "/work", {
               op: "policy",
               revision: panel.workers.revision,
               enabled,
               briefs,
               drafts,
+              tests,
             });
             if (result) {
               showWorkers(false);

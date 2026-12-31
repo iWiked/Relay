@@ -229,9 +229,9 @@ export function briefService(
         last?.status === "Running" ||
         db
           .prepare(
-            "SELECT 1 FROM worker_checklists WHERE projectId=? AND requestId=?",
+            "SELECT 1 FROM worker_checklists WHERE projectId=? AND requestId=? UNION ALL SELECT 1 FROM fixture_tests WHERE projectId=? AND requestId=?",
           )
-          .get(pid, input.requestId)
+          .get(pid, input.requestId, pid, input.requestId)
       )
         stale();
       const scope = hash([

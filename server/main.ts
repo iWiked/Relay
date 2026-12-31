@@ -1,3 +1,4 @@
+import { localRunner } from "./runner";
 import express from "express";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
@@ -49,6 +50,15 @@ const store = await workspace(
   cfg,
   testing ? fixtureModel : undefined,
   testing ? undefined : openAIConfig(process.env),
+  testing
+    ? {
+        image: "Browser simulation",
+        async run(_signal, release) {
+          await release();
+          return { outputs: ["Name,City", "invalid", "invalid", "invalid"] };
+        },
+      }
+    : localRunner(process.env.RELAY_FIXTURE_IMAGE),
 );
 if (testing) {
   seed(store);

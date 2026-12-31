@@ -758,3 +758,15 @@
   color: white;
   background: var(--brand);
 }
+
+.fixtureCase {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 5px;
+  border-bottom: 1px solid var(--line);
+}
+.draftViewer small {
+  display: block;
+  overflow-wrap: anywhere;
+}

@@ -2194,11 +2194,17 @@ async function draftPage(
   page: import("@playwright/test").Page,
   name: string,
   mobile = false,
+  fixtures = false,
 ) {
   const { btn, open } = await workerPage(page, name);
   await btn("Checklist workers").click();
   await btn("Enable code drafts").click();
   await expect(page.getByText("Code draft · Not granted")).toBeVisible();
+  if (fixtures) {
+    await btn("Checklist workers").click();
+    await btn("Enable fixture tests").click();
+    await expect(btn("New agent")).toBeEnabled();
+  }
   await btn("New agent").click();
   await page
     .getByRole("combobox", { name: "Template", exact: true })
@@ -2285,4 +2291,38 @@ test("Worker draft · mobile file views fit and rejection records a reason", asy
     .getByText(/Developer · Code draft · Untested · Rejected/)
     .click();
   await expect(dialog).toContainText("Also escape commas.");
+});
+
+test("Worker fixture · explicit mobile preview and named results stay separate from the draft decision", async ({
+  page,
+}) => {
+  const { btn, dialog } = await draftPage(page, "Test CSV", true, true);
+  await btn("Run fixture tests").press("Enter");
+  await expect(dialog.getByLabel("Exact file to test")).toContainText(
+    "serializeCsv",
+  );
+  await expect(dialog).toContainText("csv-checks-v1");
+  await expect(dialog).toContainText("Browser simulation");
+  await expect(
+    dialog.getByRole("region", { name: "Fixture reports" }),
+  ).toHaveCount(0);
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Back to draft").click();
+  await btn("Run fixture tests").click();
+  await btn("Confirm fixture test").press("Enter");
+  const reports = dialog.getByRole("region", { name: "Fixture reports" });
+  await expect(reports).toContainText("Test #");
+  await expect(reports).toContainText("Empty exportPass");
+  await expect(reports).toContainText("CommasFail");
+  await expect(reports).toContainText("Line breaksFail");
+  await expect(reports).toContainText("Doubled quotesFail");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Reject code draft").click();
+  await expect(
+    dialog.getByText(/Developer · Code draft · Tests failed · Rejected/),
+  ).toBeVisible();
 });

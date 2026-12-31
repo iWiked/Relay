@@ -1,3 +1,5 @@
+import type { Runner, Outcome } from "../server/runner";
+import { harness, type TestPreview } from "../src/fixture";
 import { trace as workerGraph } from "../src/agent-graph";
 import { evidence } from "../src/handoff";
 import type { BriefInput, BriefPreview } from "../src/work";
@@ -38,6 +40,7 @@ async function start(
   integrations: Pick<Config, "providers" | "inbox"> = {},
   modelProvider?: ModelProvider,
   cloud?: OpenAIConfig,
+  runner?: Runner,
 ) {
   let link = "";
   const outer = express();
@@ -62,6 +65,7 @@ async function start(
     },
     modelProvider,
     cloud,
+    runner,
   );
   outer.use(app);
   const base = "http://127.0.0.1:" + port + "/api/";
@@ -1684,8 +1688,9 @@ async function agentProject(
   provider?: ModelProvider,
   cloud?: OpenAIConfig,
   file = ":memory:",
+  runner?: Runner,
 ) {
-  const a = await start(file, false, {}, provider, cloud);
+  const a = await start(file, false, {}, provider, cloud, runner);
   t.after(a.stop);
   const call = a.request;
   await call("projects", { name: "Launch", goal: "Ship the app" });
@@ -2928,8 +2933,9 @@ async function recallFixture(
   t: TestContext,
   provider?: ModelProvider,
   file?: string,
+  runner?: Runner,
 ) {
-  const p = await agentProject(t, provider, undefined, file);
+  const p = await agentProject(t, provider, undefined, file, runner);
   await p.create("Export documents");
   const write = (body: object) => memoryResult(p.call(memoryPath, body));
   const add = async (
@@ -4661,6 +4667,20 @@ test("Worker checklist · owner opts in, manager grants, member runs and explici
     (await member(work, { ...input, agentId: wrong.id, version: 1 })).status,
     409,
   );
+  assert.equal(
+    (
+      await member(work, {
+        op: "previewTest",
+        id: 1,
+        revision: 1,
+        fixture: "csv-v1",
+        harness,
+        taskId: created[0],
+        requestId: randomUUID(),
+      })
+    ).status,
+    403,
+  );
   const { ticket } = await memoryResult<ChecklistPreview>(member(work, input));
   const confirm = { ...input, ticket, op: "confirm" };
   assert.equal((await owner(work, confirm)).status, 409);
@@ -4837,11 +4857,13 @@ async function briefFixture(
   control: Parameters<typeof recallModel>[0] = {},
   provider?: ModelProvider,
   file?: string,
+  runner?: Runner,
 ) {
   const p = await recallFixture(
     t,
     provider ?? recallModel({ response: () => briefExample, ...control }),
     file,
+    runner,
   );
   await p.call(
     "tasks/1",
@@ -5836,12 +5858,14 @@ async function draftFixture(
   control: Parameters<typeof recallModel>[0] = {},
   file?: string,
   provider?: ModelProvider,
+  runner?: Runner,
 ) {
   const p = await briefFixture(
     t,
     { response: () => codeFile, ...control },
     provider,
     file,
+    runner,
   );
   const body = {
     ...fromTemplate(3),
@@ -5850,7 +5874,9 @@ async function draftFixture(
   };
   const grant = { op: "agent", version: 0, body };
   assert.equal((await p.agents(grant)).status, 409);
-  await memoryResult(p.send({ ...enableWorkers, revision: 1, drafts: true }));
+  await memoryResult(
+    p.send({ ...enableWorkers, revision: 1, drafts: true, tests: !!runner }),
+  );
   const developer = await memoryResult<{ id: string }>(p.agents(grant));
   const input = (extra: Partial<BriefInput> = {}) =>
     p.input({
@@ -6167,4 +6193,475 @@ test("Worker draft · immutable accepted and rejected proposals reopen after res
   assert.equal(history.history[0].draft?.body, codeFile.body);
   assert.equal(history.attempts.length, 2);
   assert.ok(!("__relayFixtureRan" in globalThis));
+});
+
+const correctCsv = [
+  "Name,City",
+  'Name,City\r\n"Lee, Jo",Rome\r\nJo,',
+  'Address\r\n"a\nb"\r\n"b\rc"\r\n"c\r\nd"',
+  '"A""B"\r\n"""ok"""',
+];
+const testMachine = (run: Runner["run"]): Runner => ({
+  image: "synthetic-v1",
+  run,
+});
+async function fixtureProject(t: TestContext, runner?: Runner, file?: string) {
+  const p = await draftFixture(t, {}, file, undefined, runner);
+  const { confirm } = await p.previewDraft({ notes: [p.shared] });
+  await memoryResult(p.send(confirm));
+  const result = (await p.history()).history[0];
+  const testInput = () => ({
+    op: "previewTest",
+    taskId: 2,
+    id: result.id,
+    revision: 1,
+    harness,
+    fixture: "csv-v1",
+    requestId: randomUUID(),
+  });
+  async function ticket() {
+    const data = testInput();
+    const shown = await memoryResult<TestPreview>(p.send(data));
+    return {
+      shown,
+      launch: { ...data, op: "confirmTest", ticket: shown.ticket },
+    };
+  }
+  const latest = async () => (await p.history()).history[0];
+  return {
+    ...p,
+    ticket,
+    result,
+    latest,
+    testInput,
+    draftRequest: confirm.requestId,
+  };
+}
+test("Worker fixture · operator and project opt-in, exact pending revision and harness are mandatory", async (t) => {
+  const off = await fixtureProject(t);
+  assert.equal((await off.send(off.testInput())).status, 409);
+  assert.equal(
+    (
+      await off.send({
+        ...enableWorkers,
+        revision: 2,
+        drafts: true,
+        tests: true,
+      })
+    ).status,
+    409,
+  );
+  const p = await fixtureProject(
+    t,
+    testMachine(async () => {
+      throw Error("Not expected");
+    }),
+  );
+  for (const change of [
+    { id: 101 },
+    { revision: 2 },
+    { harness: "other" },
+    { fixture: "csv-v2" },
+    { body: "x" },
+  ]) {
+    assert.ok(
+      [400, 409].includes(
+        (await p.send({ ...p.testInput(), ...change })).status,
+      ),
+    );
+  }
+  const { launch } = await p.ticket();
+  assert.equal((await p.send({ ...launch, revision: 2 })).status, 409);
+  await memoryResult(
+    p.send({ ...enableWorkers, revision: 2, drafts: true, tests: false }),
+  );
+  assert.equal((await p.send(launch)).status, 409);
+  assert.equal((await p.send(p.testInput())).status, 409);
+});
+test("Worker fixture · duplicate confirmations share one report and leave decisions, tasks, memory and model usage alone", async (t) => {
+  let calls = 0;
+  const p = await fixtureProject(
+    t,
+    testMachine(async (_, release) => {
+      const packet = await release();
+      calls++;
+      assert.deepEqual(Object.keys(packet).sort(), ["body", "inputs", "job"]);
+      assert.equal(packet.body, codeFile.body);
+      assert.equal(packet.inputs.length, 4);
+      assert.doesNotMatch(
+        JSON.stringify(packet),
+        /UTF-8 CSV|Sensitive parent|example.org/,
+      );
+      return { outputs: correctCsv };
+    }),
+  );
+  const tasks = await p.tasks(),
+    memory = (await memoryResult(p.call(memoryPath))).notes,
+    used = (await p.read()).ai.used;
+  assert.equal(
+    (await p.send({ ...p.testInput(), requestId: p.draftRequest })).status,
+    409,
+  );
+  const { shown, launch } = await p.ticket();
+  assert.equal(shown.body, codeFile.body);
+  assert.equal(calls, 0);
+  const other = await p.a.auth("sign-in/email", p.a.credentials);
+  const cookie = other.headers
+    .getSetCookie()
+    .map((s) => s.split(";")[0])
+    .join("; ");
+  const otherSession = await fetch(p.a.base + workerPath, {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify(launch),
+  });
+  assert.equal(otherSession.status, 409);
+  const pair = await Promise.all([p.send(launch), p.send(launch)]);
+  assert.equal(pair[0].status, 200);
+  assert.equal(pair[1].status, 200);
+  assert.equal((await pair[0].json()).id, (await pair[1].json()).id);
+  assert.equal(calls, 1);
+  const item = await p.latest();
+  assert.equal(item.decision, null);
+  assert.equal(item.tests?.length, 1);
+  assert.equal(item.tests?.[0].status, "Passed");
+  assert.equal(item.tests?.[0].digest, shown.digest);
+  assert.deepEqual(
+    item.tests?.[0].cases?.map((t) => t.name),
+    shown.names,
+  );
+  assert.deepEqual(await p.tasks(), tasks);
+  assert.deepEqual((await memoryResult(p.call(memoryPath))).notes, memory);
+  assert.equal((await p.read()).ai.used, used);
+  assert.ok(!("__relayFixtureRan" in globalThis));
+  await memoryResult(p.decide(item.id));
+  assert.equal((await p.send(p.testInput())).status, 409);
+  assert.equal((await p.latest()).tests?.[0].status, "Passed");
+  assert.equal(
+    (
+      await p.send({
+        ...p.draftInput({ requestId: launch.requestId }),
+        op: "previewDraft",
+      })
+    ).status,
+    409,
+  );
+});
+test("Worker fixture · named failures stay with the exact draft and retries never replace evidence", async (t) => {
+  const answers: Outcome[] = [
+    { outputs: ["", ...correctCsv.slice(1)] },
+    { outputs: { passed: true } },
+    { error: "Timeout" },
+    { error: "Resource limit" },
+  ];
+  const p = await fixtureProject(
+    t,
+    testMachine(async (_, release) => {
+      await release();
+      return answers.shift()!;
+    }),
+  );
+  for (const state of [
+    "Failed",
+    "Invalid output",
+    "Timeout",
+    "Resource limit",
+  ]) {
+    const { launch } = await p.ticket();
+    assert.equal((await (await p.send(launch)).json()).status, state);
+  }
+  const current = await p.latest();
+  assert.equal(current.tests?.length, 4);
+  assert.deepEqual(
+    current.tests?.[3].cases?.map((t) => t.passed),
+    [false, true, true, true],
+  );
+  assert.equal(current.decision, null);
+  await memoryResult(p.decide(current.id, false));
+  const { confirm } = await p.previewDraft();
+  await memoryResult(p.send(confirm));
+  assert.deepEqual((await p.latest()).tests, []);
+  const trace = await (
+    await p.call(workerPath + "/trace?runId=" + current.inputs.planId)
+  ).json();
+  assert.equal(trace[0].tests.length, 4);
+  assert.doesNotMatch(JSON.stringify(trace), /relayFixtureRan/);
+});
+function holdFixture() {
+  let resume!: () => void, entered!: () => void;
+  const started = new Promise<void>((r) => (entered = r)),
+    gate = new Promise<void>((r) => (resume = r));
+  return {
+    started,
+    finish: () => resume(),
+    runner: testMachine(async (_, release) => {
+      await release();
+      entered();
+      await gate;
+      return { outputs: correctCsv };
+    }),
+  };
+}
+test("Worker fixture · cancellation holds the slot until cleanup and discards late results", async (t) => {
+  const held = holdFixture();
+  const p = await fixtureProject(t, held.runner);
+  const { launch } = await p.ticket();
+  const pending = p.send(launch);
+  await held.started;
+  const record = (await p.latest()).tests![0];
+  assert.equal(record.status, "Running");
+  assert.equal((await p.decide(p.result.id)).status, 409);
+  await memoryResult(p.send({ op: "cancelTest", id: record.id, taskId: 2 }));
+  assert.equal((await p.decide(p.result.id)).status, 409);
+  held.finish();
+  assert.equal((await (await pending).json()).status, "Cancelled");
+  assert.equal((await p.latest()).tests?.[0].cases, undefined);
+  await memoryResult(p.decide(p.result.id));
+});
+test("Worker fixture · stale context before release or after execution discards results", async (t) => {
+  const held = holdFixture(),
+    p = await fixtureProject(t, held.runner);
+  const { launch } = await p.ticket();
+  const pending = p.send(launch);
+  await held.started;
+  await memoryResult(
+    p.call("tasks/2", { revision: 1, title: "Revised" }, "PATCH"),
+  );
+  held.finish();
+  assert.equal((await (await pending).json()).status, "Discarded");
+  assert.equal((await p.latest()).tests?.[0].cases, undefined);
+  let sent = false;
+  const q = await fixtureProject(
+    t,
+    testMachine(async (_, release) => {
+      await memoryResult(
+        q.call("tasks/2", { revision: 1, title: "Updated" }, "PATCH"),
+      );
+      try {
+        await release();
+        sent = true;
+      } catch {
+        return { error: "Cancelled" };
+      }
+      return { outputs: correctCsv };
+    }),
+  );
+  const next = await q.ticket();
+  assert.equal((await (await q.send(next.launch)).json()).status, "Discarded");
+  assert.equal(sent, false);
+});
+test("Worker fixture · missing isolation or unconfirmed cleanup disables further runs without host execution", async (t) => {
+  for (const error of [
+    "Isolation unavailable",
+    "Cleanup unconfirmed",
+  ] as const) {
+    const p = await fixtureProject(
+      t,
+      testMachine(async () => ({ error })),
+    );
+    const { launch } = await p.ticket();
+    assert.equal((await (await p.send(launch)).json()).status, error);
+    assert.match((await p.history()).testing.reason!, /disabled/);
+    assert.equal((await p.send(p.testInput())).status, 409);
+    assert.ok(!("__relayFixtureRan" in globalThis));
+  }
+});
+test("Worker fixture · restart interrupts stranded work and blocks replay or automatic recovery", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-tests-")),
+    file = join(dir, "db");
+  let count = 0;
+  const machine = testMachine(async (_, release) => {
+    await release();
+    count++;
+    return { outputs: correctCsv };
+  });
+  const p = await fixtureProject(t, machine, file);
+  const { launch } = await p.ticket();
+  await memoryResult(p.send(launch));
+  p.a.stop();
+  const db = new Database(file);
+  db.prepare(
+    "UPDATE fixture_tests SET status='Running', checks=NULL,finished=NULL",
+  ).run();
+  db.close();
+  const reopened = await start(file, false, {}, undefined, undefined, machine);
+  t.after(() => {
+    reopened.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const h = await memoryResult<WorkerActivity>(
+    reopened.request(workerPath + "?taskId=2"),
+  );
+  assert.equal(h.history[0].tests?.[0].status, "Interrupted");
+  assert.match(h.testing.reason!, /disabled/);
+  assert.equal((await reopened.request(workerPath, p.testInput())).status, 409);
+  assert.equal(count, 1);
+});
+
+test("Worker fixture · visible managers can stop a running test even with task editing denied", async (t) => {
+  const held = holdFixture();
+  const a = await start(
+    ":memory:",
+    false,
+    {},
+    recallModel({ response: () => codeFile }),
+    undefined,
+    held.runner,
+  );
+  t.after(a.stop);
+  const { id } = await memoryResult<{ id: number }>(
+    a.request("organizations", {
+      name: "CSV fixtures",
+      kind: "Standard",
+      discoverable: true,
+      confirm: true,
+    }),
+  );
+  const owner = client(a, a.cookie, id),
+    cookie = await account(a, "tester-room@example.org"),
+    manager = client(a, cookie, id);
+  const person = (await (await client(a, cookie)("me")).json()).user;
+  await memoryResult(client(a, cookie)("join", { id, request: true }));
+  const manage = (body: object) => memoryResult(owner("manage", body));
+  await manage({ op: "approve", id: person.id });
+  await manage({ op: "membership", id: person.id, role: "Manager" });
+  const project = await (await owner("projects", { name: "Tests" })).json();
+  const task = await (
+    await owner("tasks", { projectId: project.id, title: "CSV" })
+  ).json();
+  const path = "projects/" + project.id + "/agents",
+    work = path + "/work";
+  await manage({
+    op: "role",
+    role: { name: "View only", rules: { editTasks: "Deny" } },
+  });
+  await manage({
+    op: "assign",
+    assignment: {
+      subject: person.id,
+      role: "View only",
+      target: String(project.id),
+      level: "Project",
+    },
+  });
+  const plan = await memoryResult<{ id: number }>(
+    owner(path, {
+      op: "run",
+      taskId: task.id,
+      revision: 1,
+      agentId: "planner",
+      version: 1,
+    }),
+  );
+  const { created } = await memoryResult<{ created: number[] }>(
+    owner(path, { op: "decide", runId: plan.id, approve: true }),
+  );
+  await memoryResult(
+    owner(work, { ...enableWorkers, drafts: true, tests: true }),
+  );
+  await memoryResult(owner(path, aiSettings));
+  const worker = await memoryResult<{ id: string }>(
+    owner(path, {
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(3), codeDraft: true },
+    }),
+  );
+  const data = {
+    taskId: created[0],
+    revision: 1,
+    agentId: worker.id,
+    version: 1,
+    criterion: "Keep headers",
+    includeDescription: false,
+    fixtureVersion: "csv-v1",
+    requestId: randomUUID(),
+  };
+  const preview = await memoryResult<BriefPreview>(
+    owner(work, { op: "previewDraft", ...data }),
+  );
+  await memoryResult(
+    owner(work, { op: "confirmDraft", ticket: preview.ticket, ...data }),
+  );
+  const read = () =>
+    memoryResult<WorkerActivity>(manager(work + "?taskId=" + created[0]));
+  const input = {
+    taskId: created[0],
+    revision: 1,
+    id: (await read()).history[0].id,
+    fixture: "csv-v1",
+    harness,
+    requestId: randomUUID(),
+  };
+  assert.equal(
+    (await manager(work, { op: "previewTest", ...input })).status,
+    403,
+  );
+  const { ticket } = await memoryResult<TestPreview>(
+    owner(work, { op: "previewTest", ...input }),
+  );
+  const waiting = owner(work, { op: "confirmTest", ...input, ticket });
+  await held.started;
+  try {
+    const activity = await read();
+    assert.equal(activity.testing.canTest, false);
+    const test = activity.history[0].tests![0];
+    assert.equal(test.canCancel, true);
+    await memoryResult(
+      manager(work, { op: "cancelTest", taskId: created[0], id: test.id }),
+    );
+  } finally {
+    held.finish();
+  }
+  assert.equal((await (await waiting).json()).status, "Cancelled");
+});
+
+test("Worker fixture · an audit failure rolls back cancellation but cannot undo the runner lock", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-fault-")),
+    file = join(dir, "db");
+  let started!: () => void, finish!: () => void;
+  const running = new Promise<void>((r) => (started = r)),
+    wait = new Promise<void>((r) => (finish = r));
+  let aborted = false;
+  const p = await fixtureProject(
+    t,
+    testMachine(async (signal, release) => {
+      await release();
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      started();
+      await wait;
+      return { error: "Cleanup unconfirmed" };
+    }),
+    file,
+  );
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    p.a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const { launch } = await p.ticket();
+  const pending = p.send(launch);
+  await running;
+  try {
+    const id = (await p.latest()).tests![0].id;
+    db.exec(`CREATE TRIGGER reject_fixture_audit BEFORE INSERT ON audit
+    WHEN NEW.event IN ('Fixture test finished','Fixture test cancelled')
+    BEGIN SELECT RAISE(ABORT,'Synthetic audit failure'); END;`);
+    assert.equal(
+      (await p.send({ op: "cancelTest", id, taskId: 2 })).status,
+      500,
+    );
+    assert.equal((await p.latest()).tests![0].status, "Running");
+    assert.equal(aborted, false);
+  } finally {
+    finish();
+  }
+  assert.equal((await pending).status, 500);
+  assert.ok(db.prepare("SELECT 1 FROM fixture_lock").get());
+  assert.match((await p.history()).testing.reason!, /disabled/);
+  db.prepare("DELETE FROM fixture_lock").run();
+  assert.match((await p.history()).testing.reason!, /disabled/);
 });

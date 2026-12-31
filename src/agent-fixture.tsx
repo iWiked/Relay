@@ -1,0 +1,177 @@
+import { useState } from "react";
+import { harness, testLabel, type TestPreview } from "./fixture";
+import type { WorkerRecord, WorkerActivity } from "./work";
+import { message, request } from "./session";
+
+export function Reports({ item }: { item: WorkerRecord }) {
+  if (!item.tests?.length) return null;
+  return (
+    <section aria-label="Fixture reports">
+      {item.tests.map((r, i) => (
+        <details key={r.id} open={i === 0}>
+          <summary>
+            Test #{r.id} · {r.status}
+          </summary>
+          <small>
+            {r.by} · {new Date(r.created).toLocaleString()} · Draft #{item.id} v
+            {r.revision}
+          </small>
+          <small>
+            {r.fixture} · {r.harness} ·{" "}
+            {r.image === "Browser simulation" ? r.image : "Offline VM"}
+          </small>
+          {r.cases?.map((t) => (
+            <div className="fixtureCase" key={t.name}>
+              <span>{t.name}</span>
+              <b>{t.passed ? "Pass" : "Fail"}</b>
+            </div>
+          ))}
+          {r.status === "Failed" && (
+            <p>
+              At least one CSV output differed. Review the file before deciding.
+            </p>
+          )}
+          {!r.cases && <p>No verified case results for this attempt.</p>}
+          <details>
+            <summary>File and image identifiers</summary>
+            <small>File · {r.digest}</small>
+            <small>Image · {r.image}</small>
+          </details>
+        </details>
+      ))}
+    </section>
+  );
+}
+export function FixtureActions({
+  item,
+  data,
+  path,
+  space,
+  refresh,
+  waiting,
+  setWaiting,
+}: {
+  item: WorkerRecord;
+  data: WorkerActivity;
+  path: string;
+  space: number;
+  refresh: () => void;
+  waiting: boolean;
+  setWaiting: (v: boolean) => void;
+}) {
+  const [preview, show] = useState<TestPreview & { requestId: string }>();
+  const [error, report] = useState("");
+  const [busy, lock] = useState(false);
+  const active = item.tests?.find(
+    (r) => r.status === "Running" || r.status === "Stopping",
+  );
+  const { testing } = data;
+  const unavailable =
+    testing.reason ||
+    (!testing.enabled
+      ? "An owner can enable fixture tests under Checklist workers."
+      : !testing.canTest
+        ? "Testing requires Manage agents, Run agents and Edit tasks."
+        : "");
+  async function send(op: "previewTest" | "confirmTest" | "cancelTest") {
+    report("");
+    const requestId = preview?.requestId ?? crypto.randomUUID();
+    const input = {
+      op,
+      id: item.id,
+      revision: item.revision,
+      fixture: item.draft!.fixture.version,
+      harness,
+      taskId: data.taskId,
+      requestId,
+    };
+    if (op === "confirmTest") {
+      show(undefined);
+      setWaiting(true);
+    } else lock(true);
+    try {
+      if (op === "previewTest") {
+        const next = await request<TestPreview>(path, input, space);
+        show({ ...next, requestId });
+      } else {
+        await request(
+          path,
+          op === "cancelTest"
+            ? { op, id: active!.id, taskId: data.taskId }
+            : { ...input, ticket: preview!.ticket },
+          space,
+        );
+      }
+    } catch (e) {
+      report(message(e));
+    } finally {
+      if (op === "confirmTest") setWaiting(false);
+      else lock(false);
+      if (op !== "previewTest") refresh();
+    }
+  }
+  return (
+    <section className="workerSource draftViewer" aria-label="Fixture testing">
+      <strong role="status">
+        {waiting && !active ? "Starting test…" : testLabel(item.tests)}
+      </strong>
+      {error && <p role="alert">{error}</p>}
+      {active || waiting ? (
+        <>
+          <p>
+            Decisions are paused until the runner stops. You can close this
+            window.
+          </p>
+          {active && active.canCancel && (
+            <button
+              className="outline"
+              disabled={busy || active.status === "Stopping"}
+              onClick={() => send("cancelTest")}
+            >
+              Cancel fixture test
+            </button>
+          )}
+        </>
+      ) : unavailable ? (
+        <p>{unavailable}</p>
+      ) : preview ? (
+        <>
+          <p>
+            Draft #{item.id} · v{item.revision} · {item.draft!.fixture.version}{" "}
+            · {harness}
+          </p>
+          <small>File · {preview.digest}</small>
+          <small>Image · {preview.image}</small>
+          <pre tabIndex={0} aria-label="Exact file to test">
+            <code>{preview.body}</code>
+          </pre>
+          <p>{preview.names.join(" · ")}</p>
+          <p>
+            Only this file, fixed inputs and a random job ID go to a fresh
+            offline VM. Project members with agent access can see the report.
+          </p>
+          <small>
+            1 CPU · 1 GiB RAM · 32 MiB scratch · 30 seconds for tests · 90
+            seconds total. Confirm within two minutes.
+          </small>
+          <div className="agentRow">
+            <button className="outline" onClick={() => show(undefined)}>
+              Back to draft
+            </button>
+            <button className="primary" onClick={() => send("confirmTest")}>
+              Confirm fixture test
+            </button>
+          </div>
+        </>
+      ) : (
+        <button
+          className="outline"
+          disabled={busy}
+          onClick={() => send("previewTest")}
+        >
+          Run fixture tests
+        </button>
+      )}
+    </section>
+  );
+}

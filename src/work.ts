@@ -1,3 +1,4 @@
+import type { TestConfig, TestReport } from "./fixture";
 import type { NoteRef } from "./memory";
 import type { ModelUsage } from "./agents";
 export type Exercise = {
@@ -8,6 +9,8 @@ export type Exercise = {
 };
 export type ChangeLine = { kind: "same" | "removed" | "added"; text: string };
 export type WorkerPolicy = {
+  tests?: boolean;
+  runner?: TestConfig;
   drafts?: boolean;
   enabled: boolean;
   revision: number;
@@ -41,6 +44,7 @@ export type WorkerTrace = {
   agent: string;
   by: string;
   kind: "Brief" | "Checklist" | "Code draft" | "Draft attempt";
+  tests?: TestReport[];
   draftAttempt?: Pick<
     BriefAttempt,
     | "id"
@@ -154,6 +158,7 @@ export type ChecklistPreview = {
   skills: string[];
 };
 export type WorkerRecord = Checklist & {
+  tests?: TestReport[];
   changes?: ChangeLine[];
   handoff?: Transfer;
   outgoing?: Transfer;
@@ -170,6 +175,7 @@ export type WorkerRecord = Checklist & {
   };
 };
 export type WorkerActivity = {
+  testing: TestConfig & { canTest: boolean };
   enabled: boolean;
   canAssign: boolean;
   taskId: number;

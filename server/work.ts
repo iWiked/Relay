@@ -1,3 +1,4 @@
+import { fixtureService, operations } from "./fixture";
 import { csv, changes } from "./draft";
 import { handoffService, handoff } from "./handoff";
 import type { WorkerTrace } from "../src/work";
@@ -40,12 +41,14 @@ const assignment = {
   requestId: z.uuid(),
 };
 const commands = z.discriminatedUnion("op", [
+  ...operations,
   z.strictObject({
     op: z.literal("policy"),
     revision: z.number().int().nonnegative(),
     enabled: z.boolean(),
     briefs: z.boolean().optional(),
     drafts: z.boolean().optional(),
+    tests: z.boolean().optional(),
   }),
   z.strictObject({
     op: z.literal("previewBrief"),
@@ -84,6 +87,7 @@ const commands = z.discriminatedUnion("op", [
   }),
 ]);
 export type WorkerServices = {
+  runner?: import("./runner").Runner;
   settings: (pid: number) => AISettings;
   provider: ModelProvider;
   refresh: (req: Request, space: number) => Promise<Context>;
@@ -219,16 +223,36 @@ export function workerRoutes(
     db.exec(
       "ALTER TABLE worker_policy ADD COLUMN drafts INTEGER NOT NULL DEFAULT 0",
     );
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('worker_policy') WHERE name='tests'",
+      )
+      .get()
+  )
+    db.exec(
+      "ALTER TABLE worker_policy ADD COLUMN tests INTEGER NOT NULL DEFAULT 0",
+    );
   function policy(pid: number): WorkerPolicy {
     const row = db
       .prepare(
-        "SELECT enabled,briefs,drafts,revision FROM worker_policy WHERE projectId=?",
+        "SELECT enabled,briefs,drafts,tests,revision FROM worker_policy WHERE projectId=?",
       )
       .get(pid) as
-      | { enabled: number; briefs: number; drafts: number; revision: number }
+      | {
+          enabled: number;
+          briefs: number;
+          drafts: number;
+          tests: number;
+          revision: number;
+        }
       | undefined;
     return {
       enabled: !!row?.enabled,
+      ...(row?.tests ? { tests: true } : {}),
+      ...(row?.drafts
+        ? { runner: { enabled: !!row.tests, ...fixtures.config() } }
+        : {}),
       revision: row?.revision ?? 0,
       ...(row?.drafts ? { drafts: true } : {}),
       ...(row?.briefs ? { briefs: true } : {}),
@@ -353,6 +377,10 @@ export function workerRoutes(
         "SELECT id,created,revision,requester,snapshot,result,decision FROM worker_checklists WHERE projectId=? AND taskId=? ORDER BY id DESC",
       )
       .all(pid, taskId) as Stored[];
+    const manage = inspect(c.org, c.me, "manageAgents", String(pid)).allow;
+    const canAssign = (["runAgents", "editTasks"] as const).every(
+      (key) => inspect(c.org, c.me, key, String(pid)).allow,
+    );
     const history = rows.map((row, index): WorkerRecord => {
       const result: Checklist = JSON.parse(row.result);
       const match = choices.find((x) => x.agent.id === result.agentId);
@@ -364,6 +392,7 @@ export function workerRoutes(
         ...(result.draft
           ? {
               changes: changes(result.draft.fixture.starter, result.draft.body),
+              tests: fixtures.history(row.id, c.actor.id, manage, canAssign),
             }
           : {}),
         id: row.id,
@@ -402,12 +431,14 @@ export function workerRoutes(
       };
     });
     handoffs.attach(pid, taskId, history);
-    const canAssign = (["runAgents", "editTasks"] as const).every(
-      (action) => inspect(c.org, c.me, action, String(pid)).allow,
-    );
     const activity: WorkerActivity = {
       enabled: config.enabled,
       canAssign,
+      testing: {
+        enabled: !!config.tests,
+        ...fixtures.config(),
+        canTest: canAssign && manage,
+      },
       taskId,
       revision: task.revision,
       title: task.title,
@@ -545,6 +576,11 @@ export function workerRoutes(
     );
   }
   const briefs = briefService(db, s, briefSource, reserveHandoff);
+  const fixtures = fixtureService(
+    db,
+    s,
+    (c, pid, taskId) => load(c, pid, taskId).activity,
+  );
   const handoffs = handoffService(db);
   const taskQuery = z.strictObject({
     taskId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
@@ -630,6 +666,7 @@ export function workerRoutes(
             : result.brief
               ? "Brief"
               : "Checklist",
+          tests: result.tests,
           draftAttempt: result.draft
             ? drafts.get(result.draft.attemptId)
             : undefined,
@@ -669,7 +706,16 @@ export function workerRoutes(
     pid: number,
     input: Exclude<
       z.infer<typeof commands>,
-      { op: "previewBrief" | "confirmBrief" | "previewDraft" | "confirmDraft" }
+      {
+        op:
+          | "previewBrief"
+          | "confirmBrief"
+          | "previewDraft"
+          | "confirmDraft"
+          | "previewTest"
+          | "confirmTest"
+          | "cancelTest";
+      }
     >,
   ) {
     s.access(c, pid);
@@ -679,22 +725,42 @@ export function workerRoutes(
       const before = policy(pid);
       if (before.revision !== input.revision) changed();
       const enabledDrafts = input.enabled && (input.drafts ?? !!before.drafts);
+      if (
+        input.tests &&
+        (!enabledDrafts || (!before.tests && fixtures.config().reason))
+      )
+        throw new Invalid(
+          "Enable code drafts and configure a verified runner first.",
+          409,
+        );
+      const enabledTests = enabledDrafts && (input.tests ?? !!before.tests);
       const enabledBriefs = input.enabled && (input.briefs ?? !!before.briefs);
       db.prepare(
-        "INSERT INTO worker_policy(projectId,revision,enabled,briefs,drafts) VALUES(?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,briefs=excluded.briefs,drafts=excluded.drafts",
+        "INSERT INTO worker_policy(projectId,revision,enabled,briefs,drafts,tests) VALUES(?,?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,briefs=excluded.briefs,drafts=excluded.drafts,tests=excluded.tests",
       ).run(
         pid,
         input.revision + 1,
         Number(input.enabled),
         Number(enabledBriefs),
         Number(enabledDrafts),
+        Number(enabledTests),
       );
       s.audit(
         c,
         "Worker policy changed",
         String(pid),
-        JSON.stringify([before.enabled, !!before.briefs, !!before.drafts]),
-        JSON.stringify([input.enabled, enabledBriefs, enabledDrafts]),
+        JSON.stringify([
+          before.enabled,
+          !!before.briefs,
+          !!before.drafts,
+          !!before.tests,
+        ]),
+        JSON.stringify([
+          input.enabled,
+          enabledBriefs,
+          enabledDrafts,
+          enabledTests,
+        ]),
         pid,
       );
       return policy(pid);
@@ -714,6 +780,9 @@ export function workerRoutes(
         !item ||
         item.revision !== input.revision ||
         item.decision ||
+        item.tests?.some(
+          (r) => r.status === "Running" || r.status === "Stopping",
+        ) ||
         item.stale
       )
         changed();
@@ -824,7 +893,7 @@ export function workerRoutes(
         ),
       };
     }
-    if (briefs.occupied())
+    if (briefs.occupied() || fixtures.occupied())
       throw new Invalid("A worker is busy. Try again when it finishes.", 429);
     s.tickets.confirm(c.actor.session, scope, prompt, input.ticket);
     reserveHandoff(c, pid, input, agent.name);
@@ -859,6 +928,29 @@ export function workerRoutes(
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
     const input = commands.parse(req.body);
+    if (
+      "requestId" in input &&
+      input.op !== "previewTest" &&
+      input.op !== "confirmTest"
+    ) {
+      s.access(c, pid);
+      if (
+        db
+          .prepare(
+            "SELECT 1 FROM fixture_tests WHERE projectId=? AND requestId=?",
+          )
+          .get(pid, input.requestId)
+      )
+        changed();
+    }
+    if (
+      input.op === "previewTest" ||
+      input.op === "confirmTest" ||
+      input.op === "cancelTest"
+    ) {
+      res.json(await fixtures.run(req, c, pid, input));
+      return;
+    }
     if (
       input.op === "previewDraft" ||
       input.op === "confirmDraft" ||

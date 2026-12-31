@@ -99,6 +99,7 @@ const edit = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("decide"), runId: id, approve: z.boolean() }),
 ]);
 type Services = {
+  runner?: import("./runner").Runner;
   provider: ModelProvider;
   cloud?: OpenAIConfig;
   refresh: (req: Request, space: number) => Promise<Context>;
@@ -1221,6 +1222,7 @@ export function agentService(
   });
   const recall = recallService(db);
   const workerPolicy = workerRoutes(app, db, path + "/work", {
+    runner: service.runner,
     access,
     library,
     route,

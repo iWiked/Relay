@@ -32,7 +32,7 @@ Use the existing project session and workspace header. The agent library include
 
 POST to the same path without a query. Use `op: policy` with the expected policy revision and enabled flag, or `op: preview` with the fields in [ChecklistInput](../src/work.ts). Repeat the preview fields with `op: confirm` and the ticket. Exact duplicate confirmations return the original ID after access checks. For `op: decide`, send taskId, result ID as id, result revision, accepted and an optional rejection reason. Result creation and decisions each commit with their audit event.
 
-The offline operation completes synchronously. It has no external work to cancel. VM tests remain planned.
+The offline operation completes synchronously. It has no external work to cancel.
 
 ## Local research briefs
 
@@ -76,3 +76,15 @@ Relay stores the proposal and decision in project history. It never reads a chec
 ### Draft API
 
 Use the worker endpoint with `op: policy` and `drafts: true` and grant the agent `codeDraft` separately. Read the current `fixture.version` from worker activity. Use the [brief request fields](../src/work.ts) with `fixtureVersion`, `previewDraft` and then `confirmDraft` with the ticket. Confirm the same inputs within two minutes. The only model field is `body`, the complete replacement JavaScript file (up to 6 KiB). The stored record including escaped text and metadata must fit 8 KiB. Extra fields such as paths, commands, other files and test verdicts invalidate the response. The exercise expects a single exported function without comments, template literals or division. Use single or double quotes. Regex literals can match a comma, double quote, CR or LF, individually or in a character class. Unusual JavaScript syntax can be rejected. These checks validate the submission format and give no assurance that the proposed code is correct or safe to execute.
+
+## Test a pending draft
+
+1. The operator must first [build and verify the VM](fixture-runner.md) and start Relay with the verified image pin. On a fresh install the runner is disabled. A workspace owner can then turn on **Agents → Checklist workers → Enable fixture tests** after enabling drafts. Do this before drafting. A worker policy change makes existing drafts historical.
+2. With **Manage agents**, **Run agents** and **Edit tasks**, open a current pending draft and choose **Run fixture tests**. Review the exact file, version, image identifier, resource limits and four cases. Backing out sends nothing to the guest. Confirm within two minutes. There is no model call, quota cost or automatic retry.
+3. Close the window to leave the test running or choose **Cancel fixture test**. Project-visible agent managers can cancel even without editing rights. The requester can cancel with current run and edit rights. A decision must wait for the runner to stop. A new attempt needs its own preview. A changed input, lost permission or expired preview during startup prevents the file from being sent. If authorization or task state changes during execution Relay discards the results.
+4. Inspect the named results for **Empty export**, **Commas**, **Line breaks** and **Doubled quotes**. **Tests failed** identifies a mismatch. **Invalid output** means Relay could not compare four bounded strings. An interrupted, timed out or cancelled attempt has no verdict. An untested draft remains readable. History and the graph preserve earlier attempts. Passing these examples proves neither safety nor general correctness.
+5. Decide separately. Tests never accept a file, apply changes to a repository, complete the task or write memory.
+
+### Test API
+
+On the worker endpoint set `tests` in the owner's revisioned `policy` operation. Use `previewTest` with `taskId`, result `id`, result `revision`, `fixture` (`csv-v1`), `harness` (`csv-checks-v1`) and a fresh `requestId` UUID. Use `confirmTest` with the same inputs and returned `ticket`. The server resolves the stored file. Poll worker activity for `history[].tests` and use the test ID with `cancelTest` and `taskId`. Duplicate confirmations return the same receipt. No endpoint accepts a custom command, harness, image path, file or test input.

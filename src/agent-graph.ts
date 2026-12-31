@@ -1,4 +1,5 @@
 import { autonomy, effective, type Library, type Run } from "./agents";
+import { testLabel } from "./fixture";
 import type { WorkerTrace } from "./work";
 import type { NoteSource } from "./memory";
 
@@ -238,7 +239,7 @@ export function trace(
       title: row.agent + " · " + row.kind + " #" + row.id,
       label:
         (row.stale ? "Historical" : state) +
-        (row.kind === "Code draft" ? " · Untested" : ""),
+        (row.kind === "Code draft" ? " · " + testLabel(row.tests) : ""),
       parents: [
         incoming.get(row.id) ??
           (attempt?.retryOf
@@ -248,6 +249,17 @@ export function trace(
       detail: [
         "Requested by " + row.by,
         ...draftDetails,
+        ...(row.tests ?? []).map(
+          (t) =>
+            "Test #" +
+            t.id +
+            " · " +
+            t.status +
+            " · " +
+            t.harness +
+            " · " +
+            t.by,
+        ),
         ...(decision ? [state + " by " + decision.by] : []),
         ...(row.stale ? [row.stale] : []),
       ],
