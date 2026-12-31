@@ -2196,8 +2196,18 @@ async function draftPage(
   mobile = false,
   fixtures = false,
   review = false,
+  loop = false,
 ) {
   const { btn, open } = await workerPage(page, name);
+  if (loop) {
+    await btn("Checklist workers").click();
+    await btn("Enable Ollama briefs").click();
+    await expect(page.getByText("Ollama brief · Not granted")).toBeVisible();
+    await btn("Edit agent").click();
+    await page.getByLabel("Grant Ollama brief").check();
+    await btn("Save new version").click();
+    await expect(page.getByText("Ollama brief · Select a model")).toBeVisible();
+  }
   await btn("Checklist workers").click();
   await btn("Enable code drafts").click();
   await expect(page.getByText("Code draft · Not granted")).toBeVisible();
@@ -2236,6 +2246,7 @@ async function draftPage(
     exact: true,
   });
   if (mobile) await page.setViewportSize({ width: 390, height: 844 });
+  if (loop) return { btn, dialog };
   await dialog.getByLabel("Deliverable").selectOption("draft");
   await dialog.getByText("Starter file", { exact: true }).click();
   await expect(dialog.getByLabel("CSV starter")).toContainText("serializeCsv");
@@ -2458,4 +2469,83 @@ test("Draft review · inspect a failed mobile draft and explicitly include only 
   expect(
     await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
   ).toBeTruthy();
+});
+test("Feedback loop · mobile guide prepares exact prompts and waits for every human confirmation", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn, dialog } = await draftPage(
+    page,
+    "Feedback team",
+    true,
+    true,
+    true,
+    true,
+  );
+  await dialog.getByText("Guided feedback loop", { exact: true }).click();
+  await dialog.getByLabel("Additional criterion").fill("Keep my checklist");
+  await btn("Start feedback loop").click();
+  const guide = dialog.getByRole("region", { name: "Feedback loop" });
+  await expect(guide).toContainText("Research");
+  await expect(dialog.getByLabel("Additional criterion")).toHaveValue(
+    "Keep my checklist",
+  );
+  await btn("Prepare research").click();
+  const request = dialog.getByLabel("Brief request");
+  await expect(request).toHaveValue(/CSV serialization/);
+  await request.fill("Keep my edited brief");
+  await btn("Pause guide").click();
+  await expect(guide).toContainText("Paused");
+  await expect(request).toHaveValue("Keep my edited brief");
+  await btn("Resume guide").click();
+  await expect(guide).toContainText("Research");
+  await expect(request).toHaveValue("Keep my edited brief");
+  await btn("Preview brief").click();
+  await expect(dialog.getByLabel("Outgoing brief prompt")).not.toContainText(
+    "Quote CSV fields",
+  );
+  await btn("Send brief to Ollama").click();
+  await expect(guide).toContainText("Check brief");
+  await btn("Accept brief").click();
+  await btn("Prepare handoff").click();
+  await expect(btn("Preview code draft")).toBeDisabled();
+  await btn("Select all text").click();
+  await btn("Preview code draft").click();
+  await expect(dialog.getByLabel("Outgoing code draft prompt")).toContainText(
+    "Quote fields containing commas.",
+  );
+  await btn("Send code draft to Ollama").click();
+  await btn("Go to fixture testing").click();
+  await expect(
+    dialog.getByRole("region", { name: "Fixture testing" }),
+  ).toBeFocused();
+  await btn("Run fixture tests").click();
+  await btn("Confirm fixture test").click();
+  await btn("Preview reviewer request").click();
+  await expect(dialog.getByLabel("Outgoing draft review prompt")).toContainText(
+    "named case results",
+  );
+  await btn("Send draft review to Ollama").click();
+  await expect(guide).toContainText("correction 1 of 3");
+  await btn("Preview with suggestion").click();
+  await expect(dialog.getByLabel("Outgoing correction prompt")).toContainText(
+    "Wrap fields containing a comma",
+  );
+  await btn("Send correction to Ollama").click();
+  await expect(guide).toContainText("fresh offline test");
+  await expect(
+    dialog.getByRole("region", { name: "Fixture testing" }),
+  ).toContainText("Untested");
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await dialog.getByLabel("Rejection reason").fill("Check empty rows first");
+  await btn("End guide").click();
+  await expect(guide).toHaveCount(0);
+  await expect(dialog.getByLabel("Rejection reason")).toHaveValue(
+    "Check empty rows first",
+  );
+  await dialog.getByLabel("Rejection reason").fill("");
+  await expect(btn("Run fixture tests")).toBeEnabled();
+  await expect(btn("Accept code draft")).toBeEnabled();
 });

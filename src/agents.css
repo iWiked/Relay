@@ -779,3 +779,15 @@
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
+
+.loopSetup,
+.loopGuide p {
+  margin: 10px 0;
+}
+.loopGuide {
+  border-left: 3px solid var(--brand);
+  overflow-wrap: anywhere;
+}
+.loopGuide .agentRow {
+  flex-wrap: wrap;
+}

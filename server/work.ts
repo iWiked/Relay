@@ -1,3 +1,4 @@
+import { loopCommands, loopService } from "./loop";
 import { inspectDraft, suggestion } from "./code-review";
 import { correctionFeedback, fixtureService, operations } from "./fixture";
 import { csv, changes } from "./draft";
@@ -69,6 +70,7 @@ const commands = z.discriminatedUnion("op", [
     ticket: z.uuid(),
   }),
   ...operations,
+  ...loopCommands,
   z.strictObject({
     op: z.literal("policy"),
     revision: z.number().int().nonnegative(),
@@ -262,6 +264,7 @@ export function workerRoutes(
     db.exec(
       "ALTER TABLE worker_policy ADD COLUMN tests INTEGER NOT NULL DEFAULT 0",
     );
+  const guides = loopService(db);
   function policy(pid: number): WorkerPolicy {
     const row = db
       .prepare(
@@ -583,7 +586,13 @@ export function workerRoutes(
           !!source?.outgoing && !source.stale && !source.outgoing.resultId;
       }
     }
-    return { activity, choices, task, lib, project };
+    const guide = guides(
+      pid,
+      activity,
+      ai.revision,
+      new Map(choices.map((x) => [x.agent.id, x.snapshot])),
+    );
+    return { activity, choices, task, lib, project, guide };
   }
   function briefSource(
     c: Context,
@@ -976,11 +985,29 @@ export function workerRoutes(
       return briefs.cancel(c, pid, input.taskId, input.id);
     check(c, "runAgents", pid);
     check(c, "editTasks", pid);
-    const { task, activity, choices, lib, project } = load(
+    const { task, activity, choices, lib, project, guide } = load(
       c,
       pid,
       input.taskId,
     );
+    if ("checkpoint" in input) {
+      const { before, after } = guide(input);
+      const event = {
+        startLoop: "started",
+        endLoop: "ended",
+        pauseLoop: "paused",
+        resumeLoop: "resumed",
+      }[input.op];
+      s.audit(
+        c,
+        "Worker feedback loop " + event,
+        String(task.id),
+        JSON.stringify(before ?? null),
+        JSON.stringify(after ?? null),
+        pid,
+      );
+      return load(c, pid, task.id).activity;
+    }
     if (input.op === "decide") {
       const item = activity.history.find((h) => h.id === input.id);
       if (

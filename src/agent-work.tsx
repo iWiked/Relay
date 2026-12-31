@@ -1,3 +1,5 @@
+import { FeedbackLoop, type Control } from "./agent-loop";
+import type { NextStep, LoopTeam } from "./loop";
 import { ReviewRequest, ReviewResults } from "./agent-code-review";
 import { FixtureActions } from "./agent-fixture";
 import { testLabel } from "./fixture";
@@ -658,6 +660,72 @@ export function WorkerDialog({
       if (!sendingBrief) wait(false);
     }
   }
+  async function controlLoop(input: Control) {
+    if (!data || busy) return;
+    wait(true);
+    try {
+      const updated = await request<WorkerActivity>(
+        path,
+        { ...input, taskId, checkpoint: data.loopCheckpoint },
+        space,
+      );
+      // Guide controls must not reset an in-progress manual assignment or decision.
+      setData(updated);
+      report("");
+      announce(
+        input.op === "endLoop"
+          ? "Guide ended. Worker history is unchanged."
+          : "",
+      );
+    } catch (e) {
+      report(message(e));
+    } finally {
+      wait(false);
+    }
+  }
+  function advance(step: NextStep, team: LoopTeam) {
+    switch (step.kind) {
+      case "Check brief":
+      case "Decide":
+        follow(step.id);
+        break;
+      case "Test":
+        body.current
+          ?.querySelector<HTMLElement>('[data-fixture="' + step.id + '"]')
+          ?.focus();
+        break;
+      case "Review":
+        void submit("preview", {
+          reviewer: team.reviewer,
+          question:
+            "Use the named case results and CSV rules to identify the defect. Suggest one concrete change and how to verify it.",
+        });
+        break;
+      case "Correct":
+        void submit("preview", { reviewId: step.review });
+        break;
+      case "Research":
+      case "Handoff": {
+        const draft = step.kind === "Handoff";
+        const attempt = data?.attempts.find((a) => a.id === step.retry);
+        changeMode(draft ? "draft" : "brief", attempt, step.source);
+        select(draft ? team.developer : team.researcher);
+        edit(
+          draft
+            ? "Implement serializeCsv for the supplied exercise. Check quoting, row separators and empty fields."
+            : "Identify CSV serialization edge cases and examples to test for commas, quotes, line breaks and empty fields.",
+        );
+        requestAnimationFrame(() =>
+          body.current
+            ?.querySelector<HTMLElement>(
+              draft && !attempt ? "textarea" : "[data-criterion]",
+            )
+            ?.focus(),
+        );
+        break;
+      }
+    }
+  }
   const heading = preview
     ? "content" in preview.value
       ? "Preview " + modelLabel
@@ -726,6 +794,14 @@ export function WorkerDialog({
                 </small>
               )}
             </div>
+            {!preview && !sending && (
+              <FeedbackLoop
+                data={data}
+                busy={busy || testingNow}
+                control={controlLoop}
+                advance={advance}
+              />
+            )}
             {running || sending ? (
               <div>
                 <p role="status">
@@ -1069,6 +1145,7 @@ export function WorkerDialog({
                             ? "Brief request"
                             : "Additional criterion (optional)"}
                         <input
+                          data-criterion=""
                           value={criterion}
                           disabled={busy}
                           maxLength={400}

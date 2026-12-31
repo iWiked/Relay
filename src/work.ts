@@ -206,6 +206,8 @@ export type WorkerRecord = Checklist & {
   };
 };
 export type WorkerActivity = {
+  loop?: import("./loop").Loop;
+  loopCheckpoint?: string;
   testing: TestConfig & { canTest: boolean };
   enabled: boolean;
   canAssign: boolean;

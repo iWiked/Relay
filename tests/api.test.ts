@@ -1,3 +1,4 @@
+import { nextStep } from "../src/loop";
 import type { Runner, Outcome } from "../server/runner";
 import { harness, type TestPreview } from "../src/fixture";
 import { trace as workerGraph } from "../src/agent-graph";
@@ -6600,6 +6601,21 @@ test("Worker fixture · visible managers can stop a running test even with task 
   const { ticket } = await memoryResult<TestPreview>(
     owner(work, { op: "previewTest", ...input }),
   );
+  assert.equal((await read()).loopCheckpoint, undefined);
+  const authorized = await memoryResult<WorkerActivity>(
+    owner(work + "?taskId=" + input.taskId),
+  );
+  assert.ok(authorized.loopCheckpoint);
+  assert.equal(
+    (
+      await manager(work, {
+        op: "endLoop",
+        taskId: input.taskId,
+        checkpoint: authorized.loopCheckpoint,
+      })
+    ).status,
+    403,
+  );
   const deniedCorrection = await manager(work, {
     ...data,
     requestId: randomUUID(),
@@ -7504,4 +7520,224 @@ test("Draft review · a dual-granted Developer cannot review its own draft", asy
   assert.equal((await preview(author.id, author.version)).status, 409);
   assert.equal((await preview(other.id, 1)).status, 200);
   assert.equal((await p.read()).ai.used, 1);
+});
+async function loopProject(t: TestContext, file?: string) {
+  const prompts: string[] = [],
+    files: string[] = [];
+  const runner = testMachine(async (_, release) => {
+    files.push((await release()).body);
+    return { outputs: files.length === 1 ? ["x", "y", "z", "q"] : correctCsv };
+  });
+  const p = await draftFixture(
+    t,
+    {
+      respond: async (prompt) => {
+        prompts.push(prompt);
+      },
+      response: () =>
+        [briefExample, codeFile, sampleAdvice, correctedFile][
+          prompts.length - 1
+        ],
+    },
+    file,
+    undefined,
+    runner,
+  );
+  const body = { ...fromTemplate(4), codeReview: true };
+  const reviewer = await memoryResult<{ id: string }>(
+    p.agents({ op: "agent", version: 0, body }),
+  );
+  const team = {
+    researcher: p.input().agentId,
+    developer: p.developer.id,
+    reviewer: reviewer.id,
+  };
+  const begin = {
+    op: "startLoop",
+    team,
+    taskId: 2,
+    checkpoint: (await p.history()).loopCheckpoint,
+  };
+  async function move(op: string) {
+    return p.send({
+      op,
+      taskId: 2,
+      checkpoint: (await p.history()).loopCheckpoint,
+    });
+  }
+  const stage = async () => {
+    const activity = await p.history();
+    assert.ok(activity.loop);
+    return nextStep(activity, activity.loop);
+  };
+  async function testDraft() {
+    const item = (await p.history()).history[0];
+    const input = {
+      taskId: 2,
+      id: item.id,
+      revision: item.revision,
+      fixture: "csv-v1",
+      harness,
+      requestId: randomUUID(),
+    };
+    const { ticket } = await memoryResult<TestPreview>(
+      p.send({ ...input, op: "previewTest" }),
+    );
+    await memoryResult(p.send({ ...input, op: "confirmTest", ticket }));
+    return (await p.history()).history[0].tests![0];
+  }
+  return {
+    ...p,
+    move,
+    team,
+    begin,
+    stage,
+    body,
+    prompts,
+    files,
+    runner,
+    testDraft,
+  };
+}
+test("Feedback loop · exact handoff, reviewed failure, correction, clean retest and human decision", async (t) => {
+  const p = await loopProject(t);
+  const tasks = await p.tasks();
+  await memoryResult(p.send(p.begin));
+  assert.equal((await p.stage()).kind, "Research");
+  assert.equal(p.prompts.length, 0);
+  await memoryResult(p.send((await p.preview()).confirm));
+  const brief = (await p.history()).history[0];
+  assert.equal((await p.stage()).kind, "Check brief");
+  await memoryResult(p.decide(brief.id));
+  assert.deepEqual(await p.stage(), { kind: "Handoff", source: brief.id });
+  const text = briefExample.findings,
+    start = evidence(brief).indexOf(text);
+  const handoff = {
+    sourceId: brief.id,
+    revision: 2,
+    text,
+    start,
+    end: start + text.length,
+  };
+  await memoryResult(p.send((await p.previewDraft({ handoff })).confirm));
+  const draft = (await p.history()).history[0];
+  assert.equal((await p.stage()).kind, "Test");
+  assert.equal(p.files.length, 0);
+  const test = await p.testDraft();
+  assert.equal(test.status, "Failed");
+  assert.deepEqual(await p.stage(), { kind: "Review", test: test.id });
+  const reviewTarget = {
+    sourceId: draft.id,
+    revision: draft.revision,
+    testId: test.id,
+  };
+  const input = p.input({ agentId: p.team.reviewer, reviewTarget });
+  const preview = await memoryResult<BriefPreview>(
+    p.send({ ...input, op: "previewReview" }),
+  );
+  const review = await memoryResult<{ id: number }>(
+    p.send({ ...input, op: "confirmReview", ticket: preview.ticket }),
+  );
+  assert.deepEqual(await p.stage(), {
+    kind: "Correct",
+    review: review.id,
+    test: test.id,
+    attempt: 1,
+  });
+  await memoryResult(
+    p.send(
+      (
+        await p.previewDraft({
+          correction: { ...reviewTarget, reviewId: review.id },
+        })
+      ).confirm,
+    ),
+  );
+  assert.equal((await p.stage()).kind, "Test");
+  assert.equal((await p.testDraft()).status, "Passed");
+  assert.equal((await p.stage()).kind, "Decide");
+  const fixed = (await p.history()).history[0];
+  assert.equal(fixed.decision, null);
+  await memoryResult(p.decide(fixed.id));
+  assert.equal((await p.stage()).kind, "Finished");
+  assert.equal(p.prompts.length, 4);
+  assert.deepEqual(p.files, [codeFile.body, correctedFile.body]);
+  assert.deepEqual(await p.tasks(), tasks);
+});
+test("Feedback loop · rejects forged teams, conflicting starts, stale controls and replay after ending", async (t) => {
+  const p = await loopProject(t);
+  for (const reviewer of ["missing", p.team.developer, p.team.researcher]) {
+    assert.equal(
+      (await p.send({ ...p.begin, team: { ...p.team, reviewer } })).status,
+      409,
+    );
+  }
+  const responses = await Promise.all([p.send(p.begin), p.send(p.begin)]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+  const pause = {
+    op: "pauseLoop",
+    taskId: 2,
+    checkpoint: (await p.history()).loopCheckpoint,
+  };
+  await memoryResult(p.send(pause));
+  assert.equal((await p.stage()).kind, "Paused");
+  await memoryResult(p.move("resumeLoop"));
+  assert.equal((await p.send(pause)).status, 409);
+  await memoryResult(p.move("endLoop"));
+  assert.equal((await p.history()).loop, undefined);
+  assert.equal((await p.send(p.begin)).status, 409);
+  assert.equal(p.prompts.length, 0);
+});
+test("Feedback loop · revocation stops guidance and manual work stays independent", async (t) => {
+  const p = await loopProject(t);
+  await memoryResult(p.send(p.begin));
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: p.team.reviewer,
+      version: 1,
+      body: { ...p.body, codeReview: false },
+    }),
+  );
+  assert.equal((await p.stage()).kind, "Stopped");
+  await memoryResult(p.move("endLoop"));
+  await memoryResult(p.send((await p.preview()).confirm));
+  assert.equal(
+    (
+      await p.send({
+        ...p.begin,
+        checkpoint: (await p.history()).loopCheckpoint,
+      })
+    ).status,
+    409,
+  );
+});
+test("Feedback loop · persisted team and pause survive restart without replay and follow task deletion", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-guide-")),
+    file = join(dir, "db");
+  const p = await loopProject(t, file);
+  await memoryResult(p.send(p.begin));
+  await memoryResult(p.move("pauseLoop"));
+  const before = (await p.history()).loop;
+  p.a.stop();
+  const a = await start(file, false, {}, recallModel(), undefined, p.runner);
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const now = await memoryResult<WorkerActivity>(
+    a.request(workerPath + "?taskId=2"),
+  );
+  assert.deepEqual(now.loop, before);
+  assert.equal(now.attempts.length, 0);
+  db.pragma("foreign_keys = ON");
+  db.prepare("DELETE FROM activity WHERE taskId=2").run();
+  db.prepare("DELETE FROM tasks WHERE id=2").run();
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_guides").pluck().get(),
+    0,
+  );
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
 });

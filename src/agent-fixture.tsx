@@ -134,7 +134,12 @@ export function FixtureActions({
     }
   }
   return (
-    <section className="workerSource draftViewer" aria-label="Fixture testing">
+    <section
+      tabIndex={-1}
+      data-fixture={item.id}
+      className="workerSource draftViewer"
+      aria-label="Fixture testing"
+    >
       <strong role="status">
         {waiting && !active ? "Starting test…" : testLabel(item.tests)}
       </strong>
