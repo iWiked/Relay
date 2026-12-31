@@ -190,6 +190,18 @@ export const fixtureModel: ModelProvider = {
     return {
       async generate(input) {
         return {
+          ...(input.inspection
+            ? {
+                inspection: {
+                  diagnosis:
+                    "The escape helper doubles quotes but does not enclose fields containing commas or line breaks.",
+                  recommendation:
+                    "Wrap fields containing a comma, double quote, CR or LF in double quotes. Keep the header as one row.",
+                  verification:
+                    "Retest a field containing both a comma and an embedded quote.",
+                },
+              }
+            : {}),
           ...(input.exercise
             ? {
                 file: {
@@ -222,7 +234,7 @@ export const fixtureModel: ModelProvider = {
               }
             : {}),
           summary:
-            input.brief || input.exercise
+            input.brief || input.exercise || input.inspection
               ? []
               : [
                   input.question

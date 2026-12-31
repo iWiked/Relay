@@ -251,6 +251,15 @@ export function agentService(
   ) {
     const old = lib.agents.find((a) => a.id === input.id);
     if ((input.id && !old) || input.version !== (old?.version ?? 0)) conflict();
+    if (
+      input.body.codeReview &&
+      (!input.body.skills.includes("verify") ||
+        (!old?.codeReview && !workerPolicy(pid).drafts))
+    )
+      throw new Invalid(
+        "Enable code drafts and select the Review skill before granting draft review.",
+        409,
+      );
     if (input.body.codeDraft && !old?.codeDraft && !workerPolicy(pid).drafts)
       throw new Invalid(
         "An owner must enable code drafts before granting access.",

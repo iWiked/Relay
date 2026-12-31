@@ -103,19 +103,28 @@ export function AttemptHistory({
         <details key={a.id}>
           <summary>
             #{a.id} · {a.agent} ·{" "}
-            {a.correction
-              ? "Correction · "
-              : a.fixtureVersion
-                ? "Code draft · "
-                : ""}
+            {a.review
+              ? "Draft review · "
+              : a.correction
+                ? "Correction · "
+                : a.fixtureVersion
+                  ? "Code draft · "
+                  : ""}
             {a.status} · {a.attempt} of 3
           </summary>
           <small>
             {a.by} · {a.model} · {new Date(a.created).toLocaleString()}
           </small>
+          {a.review && (
+            <small>
+              Draft #{a.review.sourceId} ·{" "}
+              {a.review.testId ? "Test #" + a.review.testId : "Untested"}
+            </small>
+          )}
           {a.correction && (
             <small>
               Draft #{a.correction.sourceId} · Test #{a.correction.testId}
+              {a.correction.reviewId && " · Review #" + a.correction.reviewId}
             </small>
           )}
           {a.handoffSource && (

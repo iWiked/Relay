@@ -93,7 +93,7 @@ type RecordRow = Omit<TestReport, "canCancel" | "cases"> & {
   checks: string | null;
 };
 // Feedback comes only from Relay's graded report on this exact file and image.
-export function correctionFeedback(
+export function verifiedReport(
   report: TestReport,
   body: string,
   image?: string,
@@ -107,11 +107,11 @@ export function correctionFeedback(
   )
     return stale();
   if (report.status === "Invalid output")
-    return { previousBody: body, status: "Invalid output" as const };
+    return { status: "Invalid output" as const };
   if (
-    report.status !== "Failed" ||
+    (report.status !== "Failed" && report.status !== "Passed") ||
     report.cases?.length !== cases.length ||
-    !report.cases.some((t) => t.passed === false)
+    (report.status === "Passed") !== report.cases.every((t) => t.passed)
   )
     return stale();
   const checks = cases.map(({ name }, i) => {
@@ -120,7 +120,16 @@ export function correctionFeedback(
       return stale();
     return { name, passed: check.passed };
   });
-  return { previousBody: body, status: "Failed" as const, cases: checks };
+  return { status: report.status, cases: checks };
+}
+export function correctionFeedback(
+  report: TestReport,
+  body: string,
+  image?: string,
+) {
+  const summary = verifiedReport(report, body, image);
+  if (summary.status === "Passed") return stale();
+  return { previousBody: body, status: summary.status, cases: summary.cases };
 }
 
 export function fixtureService(
@@ -286,7 +295,9 @@ export function fixtureService(
       const data = activity(actor, pid, taskId);
       const item = data.history.find((h) => h.id === input.id);
       if (
-        data.attempts.some((a) => a.correction && a.status === "Running") ||
+        data.attempts.some(
+          (a) => (a.correction || a.review) && a.status === "Running",
+        ) ||
         !data.testing.enabled ||
         data.testing.reason ||
         data.testing.image !== image ||

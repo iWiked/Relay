@@ -770,3 +770,12 @@
   display: block;
   overflow-wrap: anywhere;
 }
+
+.draftReviews {
+  overflow-wrap: anywhere;
+}
+.draftReviews details {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}

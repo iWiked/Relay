@@ -37,7 +37,25 @@ export type Transfer = {
   sourceAgent: string;
   resultId: number | null;
 };
+export type ReviewTarget = {
+  sourceId: number;
+  revision: number;
+  testId: number | null;
+};
+export type DraftAdvice = {
+  diagnosis: string;
+  recommendation: string;
+  verification: string;
+};
+export type DraftReview = ReviewTarget & {
+  version: number;
+  route: string[];
+  stale?: boolean;
+  advice?: DraftAdvice;
+  usage?: ModelUsage;
+};
 export type Correction = {
+  reviewId?: number;
   sourceId: number;
   revision: number;
   testId: number;
@@ -48,7 +66,8 @@ export type WorkerTrace = {
   id: number;
   agent: string;
   by: string;
-  kind: "Brief" | "Checklist" | "Code draft" | "Draft attempt";
+  kind: "Brief" | "Checklist" | "Code draft" | "Draft attempt" | "Draft review";
+  reviewTarget?: ReviewTarget;
   tests?: TestReport[];
   draftAttempt?: Pick<
     BriefAttempt,
@@ -67,6 +86,7 @@ export type WorkerTrace = {
   attempts: string[];
 };
 export type BriefAttempt = {
+  review?: DraftReview;
   correction?: Correction;
   fixtureVersion?: string;
   handoffSource?: number;
@@ -88,6 +108,7 @@ export type BriefAttempt = {
   reason: string;
 };
 export type BriefInput = ChecklistInput & {
+  reviewTarget?: ReviewTarget;
   correction?: Correction;
   retryOf?: number;
   fixtureVersion?: string;
@@ -200,6 +221,7 @@ export type WorkerActivity = {
     reason: string;
     briefReason: string;
     draftReason: string;
+    reviewReason: string;
   }[];
   briefs: boolean;
   fixture?: Exercise;

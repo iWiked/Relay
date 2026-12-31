@@ -17,3 +17,5 @@ A Developer can propose a new version of the built-in CSV exercise after a VM te
 - The server rechecks permissions, worker settings, model identity and input freshness at confirmation and before disclosure. It checks the request and current access again before saving. A changed or forgotten source note also invalidates downstream corrections.
 - A running correction blocks decisions and tests of its source. Cancellation discards late replies. Restart marks unfinished generations failed and never resubmits them.
 - Model history and the plan graph keep the links between drafts, test reports and correction attempts. The graph uses identifiers and status for corrections and leaves file contents out. The test runner still receives only the confirmed file, a job ID and fixed inputs.
+
+You can also [ask an independent Reviewer](phase-4.3.md) to inspect the draft and select its suggested change for a correction preview.

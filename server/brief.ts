@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import type { Request } from "express";
 import type { BriefAttempt, BriefInput, Checklist } from "../src/work";
 import type { WorkerServices } from "./work";
-import { briefText, type ModelInput } from "./ai";
+import { draftAdvice, briefText, type ModelInput } from "./ai";
 import { check, type Context } from "./directory";
 import { Invalid } from "./identity";
 
@@ -13,17 +13,21 @@ type Source = {
   base: Checklist;
   payload: ModelInput;
   latest?: number;
-  correctionAttempt?: number;
+  modelAttempt?: number;
 };
 type Command = BriefInput &
   (
     | { op: "previewBrief" }
     | { op: "previewDraft" }
-    | { op: "confirmBrief" | "confirmDraft"; ticket: string }
+    | { op: "previewReview" }
+    | { op: "confirmReview" | "confirmBrief" | "confirmDraft"; ticket: string }
   );
 type State = BriefAttempt["status"];
 type Row = Omit<BriefAttempt, "canCancel" | "canRetry" | "notes"> & {
   notes: string;
+  reviewSource: number | null;
+  reviewData: string | null;
+  adviceFrom: number | null;
   correctionTest: number | null;
   correctionSource?: number;
   correctionRevision?: number;
@@ -82,6 +86,22 @@ export function briefService(
       .get()
   )
     db.exec("ALTER TABLE worker_briefs ADD COLUMN fixtureVersion TEXT");
+  db.transaction(() => {
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('worker_briefs') WHERE name='reviewSource'",
+        )
+        .get()
+    )
+      db.exec(`
+        ALTER TABLE worker_briefs ADD COLUMN reviewSource INTEGER REFERENCES worker_checklists(id) ON DELETE CASCADE;
+        ALTER TABLE worker_briefs ADD COLUMN reviewData TEXT;
+        ALTER TABLE worker_briefs ADD COLUMN adviceFrom INTEGER REFERENCES worker_briefs(id) ON DELETE SET NULL;
+        CREATE INDEX worker_reviews ON worker_briefs(reviewSource);
+        CREATE INDEX worker_suggestions ON worker_briefs(adviceFrom);
+      `);
+  }).immediate();
   let occupied = false;
   const used = (pid: number, key: string) =>
     db
@@ -96,6 +116,7 @@ export function briefService(
     pid: number,
     taskId: number,
     canAssign: boolean,
+    reviewCurrent: (agentId: string, snapshot: string) => boolean,
     eligible: (
       agentId: string,
       snapshot: string,
@@ -113,11 +134,18 @@ export function briefService(
       id: r.id,
       fixtureVersion: r.fixtureVersion ?? undefined,
       handoffSource: r.handoffSource ?? undefined,
+      review: r.reviewData
+        ? {
+            ...JSON.parse(r.reviewData),
+            stale: !reviewCurrent(r.agentId, r.snapshot),
+          }
+        : undefined,
       correction: r.correctionTest
         ? {
             sourceId: r.correctionSource!,
             revision: r.correctionRevision!,
             testId: r.correctionTest,
+            reviewId: r.adviceFrom ?? undefined,
           }
         : undefined,
       requestId: r.actor === c.actor.id ? r.requestId : undefined,
@@ -137,6 +165,7 @@ export function briefService(
         r.status === "Running" &&
         (manage || (canAssign && r.actor === c.actor.id)),
       canRetry:
+        !r.reviewSource &&
         !r.correctionTest &&
         canAssign &&
         eligible(r.agentId, r.snapshot, r.fixtureVersion) &&
@@ -162,11 +191,13 @@ export function briefService(
     const row = lookup(pid, id);
     s.audit(
       c,
-      (row?.correctionTest
-        ? "Worker correction "
-        : row?.fixtureVersion
-          ? "Worker code draft "
-          : "Worker brief ") + status.toLowerCase(),
+      (row?.reviewSource
+        ? "Worker draft review "
+        : row?.correctionTest
+          ? "Worker correction "
+          : row?.fixtureVersion
+            ? "Worker code draft "
+            : "Worker brief ") + status.toLowerCase(),
       String(id),
       "Running",
       status,
@@ -201,7 +232,8 @@ export function briefService(
       )
         stale();
       s.access(fresh, pid);
-      if (input.correction) check(fresh, "manageAgents", pid);
+      if (input.correction || input.reviewTarget)
+        check(fresh, "manageAgents", pid);
       check(fresh, "runAgents", pid);
       check(fresh, "editTasks", pid);
     }
@@ -209,7 +241,9 @@ export function briefService(
       const prior = used(pid, input.requestId);
       if (!prior) return;
       if (
-        (input.op !== "confirmBrief" && input.op !== "confirmDraft") ||
+        (input.op !== "confirmBrief" &&
+          input.op !== "confirmDraft" &&
+          input.op !== "confirmReview") ||
         prior.receipt !== receipt
       )
         stale();
@@ -224,6 +258,7 @@ export function briefService(
         input.retryOf &&
         (!attempt ||
           attempt.correctionTest ||
+          attempt.reviewSource ||
           (attempt.fixtureVersion ?? undefined) !== input.fixtureVersion ||
           (attempt.handoffSource ?? undefined) !== input.handoff?.sourceId ||
           attempt.taskId !== input.taskId ||
@@ -252,7 +287,11 @@ export function briefService(
       )
         stale();
       const scope = hash([
-        input.fixtureVersion ? "draft" : "brief",
+        input.reviewTarget
+          ? "review"
+          : input.fixtureVersion
+            ? "draft"
+            : "brief",
         pid,
         actor.id,
         actor.actor.id,
@@ -260,7 +299,8 @@ export function briefService(
         data.snapshot,
         input.handoff,
         input.correction,
-        data.correctionAttempt,
+        input.reviewTarget,
+        data.modelAttempt,
         data.latest,
         data.base.noteSourceRevisions,
         last,
@@ -275,7 +315,7 @@ export function briefService(
         ...data,
         scope,
         ai,
-        attempt: data.correctionAttempt ?? (attempt?.attempt ?? 0) + 1,
+        attempt: data.modelAttempt ?? (attempt?.attempt ?? 0) + 1,
       };
     }
     authorize(c);
@@ -300,7 +340,11 @@ export function briefService(
             "The project's daily Ollama allowance is used up.",
             429,
           );
-        if (input.op === "previewBrief" || input.op === "previewDraft") {
+        if (
+          input.op === "previewReview" ||
+          input.op === "previewBrief" ||
+          input.op === "previewDraft"
+        ) {
           const { ticket } = s.tickets.preview(session, next.scope, prompt);
           return {
             preview: {
@@ -326,8 +370,8 @@ export function briefService(
         const id = Number(
           db
             .prepare(
-              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion,correctionTest)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?,?)`,
+              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion,correctionTest,reviewSource,reviewData,adviceFrom)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?,?,?,?,?)`,
             )
             .run(
               pid,
@@ -348,22 +392,43 @@ export function briefService(
               input.handoff?.sourceId ?? null,
               input.fixtureVersion ?? null,
               input.correction?.testId ?? null,
+              input.reviewTarget?.sourceId ?? null,
+              input.reviewTarget
+                ? JSON.stringify({
+                    ...input.reviewTarget,
+                    version: input.version,
+                    route: next.base.route,
+                  })
+                : null,
+              input.correction?.reviewId ?? null,
             ).lastInsertRowid,
         );
         s.audit(
           fresh,
-          input.correction
-            ? "Worker correction requested"
-            : input.fixtureVersion
-              ? "Worker code draft requested"
-              : "Worker brief requested",
+          input.reviewTarget
+            ? "Worker draft review requested"
+            : input.correction
+              ? "Worker correction requested"
+              : input.fixtureVersion
+                ? "Worker code draft requested"
+                : "Worker brief requested",
           String(id),
-          input.correction
+          input.reviewTarget
             ? "Draft #" +
+                input.reviewTarget.sourceId +
+                " · " +
+                (input.reviewTarget.testId
+                  ? "Test #" + input.reviewTarget.testId
+                  : "Untested")
+            : input.correction
+              ? "Draft #" +
                 input.correction.sourceId +
                 " · Test #" +
-                input.correction.testId
-            : String(input.taskId),
+                input.correction.testId +
+                (input.correction.reviewId
+                  ? " · Review #" + input.correction.reviewId
+                  : "")
+              : String(input.taskId),
           input.agentId,
           pid,
         );
@@ -398,6 +463,8 @@ export function briefService(
       const draft = await model.generate(ready.payload, prompt);
       const fixture = ready.payload.exercise?.fixture;
       if (
+        !!input.reviewTarget !== (draft.inspection !== undefined) ||
+        (input.reviewTarget && draft.brief !== undefined) ||
         (fixture ? draft.brief !== undefined : draft.file !== undefined) ||
         draft.steps.length ||
         draft.summary.length ||
@@ -405,6 +472,31 @@ export function briefService(
         draft.usage.model !== prompt.model
       )
         throw new Error("Invalid worker response");
+      if (input.reviewTarget) {
+        const advice = draftAdvice.parse(draft.inspection);
+        const data = JSON.stringify({
+          ...input.reviewTarget,
+          version: input.version,
+          route: ready.base.route,
+          advice,
+          usage: draft.usage,
+        });
+        if (Buffer.byteLength(data) > 8192)
+          throw Error("Draft review too large");
+        validating = true;
+        const final = await s.refresh(req, c.id);
+        return db
+          .transaction(() => {
+            validate(final);
+            db.prepare("UPDATE worker_briefs SET reviewData=? WHERE id=?").run(
+              data,
+              id,
+            );
+            finish(final, pid, id, "Completed", "");
+            return { id, status: "Completed", resultId: null };
+          })
+          .immediate();
+      }
       const meta = {
         usage: draft.usage,
         settingsRevision: ready.ai.revision,
@@ -467,11 +559,13 @@ export function briefService(
       if (live?.status === "Cancelled") return { id, status: "Cancelled" };
       const reason = validating
         ? "Access or context changed, or the preview expired. No result saved."
-        : input.correction
-          ? "Ollama did not return a changed, valid CSV file. Review the request and preview again."
-          : input.fixtureVersion
-            ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
-            : "Ollama did not return a valid brief. Check the model or shorten the request.";
+        : input.reviewTarget
+          ? "Ollama did not return a valid draft review. Check the model and preview again."
+          : input.correction
+            ? "Ollama did not return a changed, valid CSV file. Review the request and preview again."
+            : input.fixtureVersion
+              ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
+              : "Ollama did not return a valid brief. Check the model or shorten the request.";
       if (live?.status === "Running")
         db.transaction(() =>
           finish(c, pid, id, validating ? "Discarded" : "Failed", reason),

@@ -229,6 +229,19 @@ function AgentFields({
           Requires an owner to enable code drafts and an eligible local model.
           Proposals are text only.
         </small>
+        <label className="tick">
+          <input
+            type="checkbox"
+            checked={!!body.codeReview}
+            disabled={!panel.workers.drafts && !body.codeReview}
+            onChange={(e) => update({ codeReview: e.target.checked })}
+          />
+          Grant Draft review
+        </label>
+        <small>
+          Review another worker’s file with local Ollama. Requires code drafts,
+          the Review skill and effective level 2. Advice only.
+        </small>
         {!panel.workers.briefs && (
           <small>
             Workspace owners can turn on briefs under Checklist workers.
@@ -344,6 +357,7 @@ export function AgentEditor({
           checklist: false,
           brief: false,
           codeDraft: false,
+          codeReview: false,
           name: ("Copy of " + agent.name).slice(0, 64),
           reportsTo: original.reportsTo || "supervisor",
           onCreate: false,

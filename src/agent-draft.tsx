@@ -60,6 +60,7 @@ export function DraftResult({
         <div className="workerSource">
           <strong>
             Correction {correction.attempt} of 3 · Test #{correction.testId}
+            {correction.reviewId && " · Review #" + correction.reviewId}
           </strong>
           <small>Changes compare this proposal with the previous draft.</small>
           <button

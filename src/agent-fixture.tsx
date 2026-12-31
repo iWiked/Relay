@@ -54,9 +54,10 @@ export function FixtureActions({
   blocked,
 }: {
   correction?: {
+    initialReviewId?: number;
     guidance: string;
     edit: (value: string) => void;
-    preview: () => void;
+    preview: (reviewId?: number) => void;
   };
   blocked?: boolean;
   item: WorkerRecord;
@@ -70,6 +71,17 @@ export function FixtureActions({
   const [preview, show] = useState<TestPreview & { requestId: string }>();
 
   const latest = item.tests?.[0];
+  const [suggestion, choose] = useState(
+    String(correction?.initialReviewId ?? ""),
+  );
+  const reviews = data.attempts.filter(
+    (a) =>
+      a.review?.sourceId === item.id &&
+      !!a.review.advice &&
+      !a.review.stale &&
+      a.review.testId === latest?.id,
+  );
+  const selected = reviews.find((a) => String(a.id) === suggestion);
   const used = item.correctionAttempts ?? 0;
   const [error, report] = useState("");
   const [busy, lock] = useState(false);
@@ -214,6 +226,27 @@ export function FixtureActions({
                       before sending to local Ollama. Failed and cancelled
                       requests count toward the limit.
                     </p>
+                    {reviews.length > 0 && (
+                      <>
+                        <label>
+                          Reviewer suggestion
+                          <select
+                            value={selected?.id ?? ""}
+                            onChange={(e) => choose(e.target.value)}
+                          >
+                            <option value="">No suggestion</option>
+                            {reviews.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                Review #{a.id} · {a.agent}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        {selected && (
+                          <p>{selected.review?.advice?.recommendation}</p>
+                        )}
+                      </>
+                    )}
                     <label>
                       Correction guidance (optional)
                       <input
@@ -226,7 +259,7 @@ export function FixtureActions({
                     <button
                       className="outline"
                       disabled={busy || blocked}
-                      onClick={correction.preview}
+                      onClick={() => correction.preview(selected?.id)}
                     >
                       Preview correction
                     </button>

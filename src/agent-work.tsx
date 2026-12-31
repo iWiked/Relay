@@ -1,3 +1,4 @@
+import { ReviewRequest, ReviewResults } from "./agent-code-review";
 import { FixtureActions } from "./agent-fixture";
 import { testLabel } from "./fixture";
 import { ExercisePreview, DraftResult } from "./agent-draft";
@@ -318,7 +319,8 @@ export function WorkerDialog({
     setSource(undefined);
     choose(undefined);
   }
-  const [sending, send] = useState(false);
+  const [sending, send] = useState("");
+  const [returnTo, setReturnTo] = useState<BriefInput>();
   const submission = useRef<string | null>(null);
   const [criterion, edit] = useState("");
   const [guidance, setGuidance] = useState("");
@@ -327,11 +329,13 @@ export function WorkerDialog({
     input: BriefInput;
     value: ChecklistPreview | BriefPreview;
   }>();
-  const modelLabel = preview?.input.correction
-    ? "correction"
-    : drafting
-      ? "code draft"
-      : "brief";
+  const modelLabel = preview?.input.reviewTarget
+    ? "draft review"
+    : preview?.input.correction
+      ? "correction"
+      : drafting
+        ? "code draft"
+        : "brief";
   const [reason, explain] = useState("");
   const [status, announce] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
@@ -358,10 +362,12 @@ export function WorkerDialog({
     workers.find((a) => a.id === selected && !a.reason) ??
     (retry ? undefined : workers.find((a) => !a.reason));
   const activeLabel = running
-    ? running.fixtureVersion
-      ? "code draft"
-      : "brief"
-    : modelLabel;
+    ? running.review
+      ? "draft review"
+      : running.fixtureVersion
+        ? "code draft"
+        : "brief"
+    : sending || modelLabel;
   const label = pending?.draft
     ? "code draft"
     : pending?.brief
@@ -382,11 +388,15 @@ export function WorkerDialog({
         if (cancelled) {
           submission.current = null;
           clearSource();
-          send(false);
+          send("");
           pick([]);
           setRetry(undefined);
           announce(
-            (cancelled.fixtureVersion ? "Code draft" : "Brief") +
+            (cancelled.review
+              ? "Draft review"
+              : cancelled.fixtureVersion
+                ? "Code draft"
+                : "Brief") +
               " cancelled. The attempt counts and Ollama may still be busy.",
           );
         }
@@ -435,6 +445,7 @@ export function WorkerDialog({
       changeMode("checklist");
   }, [deliverable, drafting, data]);
   function reset() {
+    setReturnTo(undefined);
     setGuidance("");
     clearSource();
     report("");
@@ -450,10 +461,14 @@ export function WorkerDialog({
     try {
       await request(path, { op: "cancel", id, taskId }, space);
       submission.current = null;
-      send(false);
+      send("");
       reset();
       announce(
-        (running?.fixtureVersion ? "Code draft" : "Brief") +
+        (running?.review
+          ? "Draft review"
+          : running?.fixtureVersion
+            ? "Code draft"
+            : "Brief") +
           " cancelled. The attempt counts and Ollama may still be busy.",
       );
     } catch (e) {
@@ -464,7 +479,8 @@ export function WorkerDialog({
   }
   async function submit(
     action: "preview" | "confirm" | "accept" | "reject",
-    correctionRequest?: string,
+    draftRequest?:
+      { reviewer: string; question: string } | { reviewId?: number },
   ) {
     if (!data || busy) return;
     const sendingBrief =
@@ -473,9 +489,34 @@ export function WorkerDialog({
     report("");
     announce("");
     try {
-      if (
+      if (action === "preview" && draftRequest && "reviewer" in draftRequest) {
+        const worker = data.workers.find((a) => a.id === draftRequest.reviewer);
+        if (!worker || !pending?.draft)
+          throw Error("Refresh worker activity and try again.");
+        const input: BriefInput = {
+          reviewTarget: {
+            sourceId: pending.id,
+            revision: pending.revision,
+            testId: pending.tests?.[0]?.id ?? null,
+          },
+          agentId: worker.id,
+          version: worker.version,
+          taskId,
+          revision: data.revision,
+          includeDescription: false,
+          criterion: draftRequest.question,
+          requestId: crypto.randomUUID(),
+        };
+        const value = await request<BriefPreview>(
+          path,
+          { ...input, op: "previewReview" },
+          space,
+        );
+        show({ input, value });
+      } else if (
         action === "preview" &&
-        correctionRequest !== undefined &&
+        draftRequest &&
+        !("reviewer" in draftRequest) &&
         pending?.draft &&
         pending.tests?.[0]
       ) {
@@ -484,13 +525,14 @@ export function WorkerDialog({
             sourceId: pending.id,
             revision: pending.revision,
             testId: pending.tests[0].id,
+            reviewId: draftRequest.reviewId,
           },
           fixtureVersion: pending.draft.fixture.version,
           agentId: pending.agentId,
           version: pending.version,
           taskId,
           revision: data.revision,
-          criterion: correctionRequest,
+          criterion: guidance,
           includeDescription: false,
           requestId: crypto.randomUUID(),
         };
@@ -501,11 +543,7 @@ export function WorkerDialog({
         );
         changeMode("draft");
         show({ input, value });
-      } else if (
-        action === "preview" &&
-        correctionRequest === undefined &&
-        worker
-      ) {
+      } else if (action === "preview" && !draftRequest && worker) {
         if (sourceId && !excerpt)
           throw Error("Select an excerpt before previewing.");
         const input: BriefInput = {
@@ -538,7 +576,7 @@ export function WorkerDialog({
         const local = "content" in preview.value;
         if (local) {
           submission.current = preview.input.requestId;
-          send(true);
+          send(modelLabel);
           wait(false);
           show(undefined);
         }
@@ -547,11 +585,13 @@ export function WorkerDialog({
             path,
             {
               ...preview.input,
-              op: preview.input.fixtureVersion
-                ? "confirmDraft"
-                : local
-                  ? "confirmBrief"
-                  : "confirm",
+              op: preview.input.reviewTarget
+                ? "confirmReview"
+                : preview.input.fixtureVersion
+                  ? "confirmDraft"
+                  : local
+                    ? "confirmBrief"
+                    : "confirm",
               ticket: preview.value.ticket,
             },
             space,
@@ -561,11 +601,19 @@ export function WorkerDialog({
           announce(
             local
               ? response.status === "Completed"
-                ? preview.input.correction
-                  ? "Correction ready. Review the changes and confirm a new fixture test."
-                  : (drafting ? "Code draft" : "Brief") +
-                    " ready for a decision."
-                : (drafting ? "Code draft" : "Brief") + " · " + response.status
+                ? preview.input.reviewTarget
+                  ? "Draft review ready. No changes were applied."
+                  : preview.input.correction
+                    ? "Correction ready. Review the changes and confirm a new fixture test."
+                    : (drafting ? "Code draft" : "Brief") +
+                      " ready for a decision."
+                : (preview.input.reviewTarget
+                    ? "Draft review"
+                    : drafting
+                      ? "Code draft"
+                      : "Brief") +
+                  " · " +
+                  response.status
               : "Checklist ready for a decision.",
           );
           reset();
@@ -576,7 +624,7 @@ export function WorkerDialog({
         } finally {
           if (local && submission.current === preview.input.requestId) {
             submission.current = null;
-            send(false);
+            send("");
           }
         }
       } else if (pending && (action === "accept" || action === "reject")) {
@@ -702,12 +750,33 @@ export function WorkerDialog({
               </div>
             ) : preview ? (
               <>
+                {preview.input.reviewTarget && (
+                  <div className="workerSource">
+                    <strong>
+                      Review draft #{preview.input.reviewTarget.sourceId} ·{" "}
+                      {preview.input.reviewTarget.testId
+                        ? "Test #" + preview.input.reviewTarget.testId
+                        : "Untested"}
+                    </strong>
+                    <p>
+                      The Reviewer receives this file and any listed case
+                      results. It cannot run code, change the file or decide the
+                      draft.
+                    </p>
+                  </div>
+                )}
                 {preview.input.correction && (
                   <div className="workerSource">
                     <strong>
                       Correct draft #{preview.input.correction.sourceId} using
                       test #{preview.input.correction.testId}
                     </strong>
+                    {preview.input.correction.reviewId && (
+                      <small>
+                        Includes the suggestion from review #
+                        {preview.input.correction.reviewId}.
+                      </small>
+                    )}
                     <p>
                       A changed file replaces the pending proposal. The previous
                       draft and report stay in history. Review the new file
@@ -782,7 +851,10 @@ export function WorkerDialog({
                   <button
                     className="outline"
                     disabled={busy}
-                    onClick={() => show(undefined)}
+                    onClick={() => {
+                      setReturnTo(preview.input);
+                      show(undefined);
+                    }}
                   >
                     Back
                   </button>
@@ -805,14 +877,34 @@ export function WorkerDialog({
                   data-result={pending.id}
                 >
                   <RecordDetails item={pending} follow={follow} />
+                  <ReviewResults item={pending} attempts={data.attempts} />
                 </div>
+                {pending.draft && !testingNow && (
+                  <ReviewRequest
+                    item={pending}
+                    data={data}
+                    busy={busy}
+                    initial={
+                      returnTo?.reviewTarget?.sourceId === pending.id
+                        ? returnTo
+                        : undefined
+                    }
+                    preview={(id, question) =>
+                      submit("preview", { reviewer: id, question })
+                    }
+                  />
+                )}
                 {pending.draft && (
                   <FixtureActions
                     key={pending.id}
                     correction={{
                       guidance,
                       edit: setGuidance,
-                      preview: () => submit("preview", guidance),
+                      initialReviewId:
+                        returnTo?.correction?.sourceId === pending.id
+                          ? returnTo.correction.reviewId
+                          : undefined,
+                      preview: (reviewId) => submit("preview", { reviewId }),
                     }}
                     blocked={busy}
                     item={pending}
@@ -1107,6 +1199,7 @@ export function WorkerDialog({
                         : "Historical"}
                     </summary>
                     <RecordDetails item={item} follow={follow} />
+                    <ReviewResults item={item} attempts={data.attempts} />
                   </details>
                 ))}
               </section>

@@ -1,3 +1,4 @@
+import { inspectDraft, suggestion } from "./code-review";
 import { correctionFeedback, fixtureService, operations } from "./fixture";
 import { csv, changes } from "./draft";
 import { handoffService, handoff } from "./handoff";
@@ -29,7 +30,12 @@ import { unchecked } from "./planner";
 import type { recallService } from "./recall";
 
 const id = z.number().int().positive();
-const correction = z.strictObject({ sourceId: id, revision: id, testId: id });
+const correction = z.strictObject({
+  sourceId: id,
+  revision: id,
+  testId: id,
+  reviewId: id.optional(),
+});
 const assignment = {
   handoff: handoff.optional(),
   notes: selection.optional(),
@@ -41,7 +47,27 @@ const assignment = {
   includeDescription: z.boolean(),
   requestId: z.uuid(),
 };
+const reviewFields = {
+  taskId: id,
+  revision: id,
+  agentId: assignment.agentId,
+  version: id,
+  requestId: z.uuid(),
+  includeDescription: z.literal(false),
+  criterion: assignment.criterion,
+  reviewTarget: z.strictObject({
+    sourceId: id,
+    revision: id,
+    testId: id.nullable(),
+  }),
+};
 const commands = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("previewReview"), ...reviewFields }),
+  z.strictObject({
+    op: z.literal("confirmReview"),
+    ...reviewFields,
+    ticket: z.uuid(),
+  }),
   ...operations,
   z.strictObject({
     op: z.literal("policy"),
@@ -347,6 +373,13 @@ export function workerRoutes(
           : !ai.model
             ? "Choose a local model in AI settings"
             : routeError;
+      const reviewReason = !config.drafts
+        ? "Code drafts are disabled"
+        : !agent.codeReview || !agent.skills.includes("verify")
+          ? "Draft review permission and Review skill required"
+          : !ai.model
+            ? "Choose a local model in AI settings"
+            : routeError;
       const inputs: Checklist["inputs"] = {
         planId: source?.runId ?? 0,
         step: source?.step ?? 0,
@@ -372,6 +405,7 @@ export function workerRoutes(
         inputs,
         reason,
         briefReason,
+        reviewReason,
         draftReason,
       };
     });
@@ -433,6 +467,32 @@ export function workerRoutes(
       };
     });
     handoffs.attach(pid, taskId, history);
+    const attempts = briefs.history(
+      c,
+      pid,
+      taskId,
+      canAssign,
+      (agentId, snapshot) =>
+        choices.some(
+          (choice) =>
+            choice.agent.id === agentId &&
+            !choice.reviewReason &&
+            choice.snapshot === snapshot,
+        ),
+      (agentId, snapshot, fixtureVersion) =>
+        !blocker &&
+        choices.some(
+          (choice) =>
+            choice.agent.id === agentId &&
+            (fixtureVersion
+              ? fixtureVersion === csv.version && !choice.draftReason
+              : !choice.briefReason) &&
+            choice.snapshot === snapshot,
+        ),
+    );
+    const reviews = new Map(
+      attempts.filter((a) => a.review).map((a) => [a.id, a.review!]),
+    );
     // Check the whole lineage before marking older pending results historical.
     // A changed note or revoked research handoff also invalidates its corrections.
     const records = new Map(history.map((row) => [row.id, row]));
@@ -445,11 +505,22 @@ export function workerRoutes(
         parent.stale ||
         parent.decision ||
         parent.revision !== ref.revision ||
-        parent.tests?.[0]?.id !== ref.testId
+        parent.tests?.[0]?.id !== ref.testId ||
+        (ref.reviewId && !(reviews.get(ref.reviewId)?.stale === false))
       )
         row.stale = "The original draft or its inputs changed.";
       if (parent?.draft)
         row.changes = changes(parent.draft.body, row.draft.body);
+    }
+    for (const review of reviews.values()) {
+      const source = records.get(review.sourceId);
+      if (
+        !source ||
+        source.stale ||
+        source.revision !== review.revision ||
+        (source.tests?.[0]?.id ?? null) !== review.testId
+      )
+        review.stale = true;
     }
     for (const row of history.slice(1)) {
       if (!row.decision && !row.stale)
@@ -479,30 +550,18 @@ export function workerRoutes(
       briefs: !!config.briefs,
       fixture: config.drafts ? csv : undefined,
       model: ai.model,
-      attempts: briefs.history(
-        c,
-        pid,
-        taskId,
-        canAssign,
-        (agentId, snapshot, fixtureVersion) =>
-          !blocker &&
-          choices.some(
-            (choice) =>
-              choice.agent.id === agentId &&
-              (fixtureVersion
-                ? fixtureVersion === csv.version && !choice.draftReason
-                : !choice.briefReason) &&
-              choice.snapshot === snapshot,
-          ),
+      attempts,
+      workers: choices.map(
+        ({ agent, reason, briefReason, draftReason, reviewReason }) => ({
+          reviewReason,
+          draftReason,
+          briefReason,
+          id: agent.id,
+          name: agent.name,
+          version: agent.version,
+          reason,
+        }),
       ),
-      workers: choices.map(({ agent, reason, briefReason, draftReason }) => ({
-        draftReason,
-        briefReason,
-        id: agent.id,
-        name: agent.name,
-        version: agent.version,
-        reason,
-      })),
       history,
     };
     for (const row of history) {
@@ -544,7 +603,11 @@ export function workerRoutes(
     const choice = choices.find((x) => x.agent.id === input.agentId);
     if (
       !choice ||
-      (input.fixtureVersion ? choice.draftReason : choice.briefReason) ||
+      (input.reviewTarget
+        ? choice.reviewReason
+        : input.fixtureVersion
+          ? choice.draftReason
+          : choice.briefReason) ||
       choice.agent.version !== input.version ||
       task.revision !== input.revision ||
       !activity.source
@@ -553,8 +616,12 @@ export function workerRoutes(
     const pending = activity.history.find((h) => !h.stale && !h.decision);
     const ref = input.correction;
     let feedback: ReturnType<typeof correctionFeedback> | undefined;
-    let correctionAttempt: number | undefined;
-    if (ref) {
+    let modelAttempt: number | undefined;
+    const review = input.reviewTarget
+      ? inspectDraft(activity, pending, input, running)
+      : undefined;
+    if (review) modelAttempt = review.attempt;
+    else if (ref) {
       const test = pending?.tests?.[0];
       if (
         !input.fixtureVersion ||
@@ -580,9 +647,8 @@ export function workerRoutes(
         activity.testing.image,
       );
       const active = activity.attempts.find((a) => a.id === running);
-      correctionAttempt =
-        active?.attempt ?? (pending.correctionAttempts ?? 0) + 1;
-      if (correctionAttempt > 3)
+      modelAttempt = active?.attempt ?? (pending.correctionAttempts ?? 0) + 1;
+      if (modelAttempt > 3)
         throw new Invalid(
           "Three correction attempts used. Decide this draft before starting new work.",
           409,
@@ -625,21 +691,26 @@ export function workerRoutes(
         false,
         notes?.texts,
       ),
-      ...(input.fixtureVersion
-        ? {
-            exercise: {
-              ...(feedback ? { correction: feedback } : {}),
-              fixture: csv,
-              ...request,
-            },
-          }
-        : { brief: request }),
+      ...(review
+        ? { inspection: review.inspection }
+        : input.fixtureVersion
+          ? {
+              exercise: {
+                ...(feedback ? { correction: feedback } : {}),
+                ...(ref?.reviewId
+                  ? { reviewerSuggestion: suggestion(activity, ref) }
+                  : {}),
+                fixture: csv,
+                ...request,
+              },
+            }
+          : { brief: request }),
     };
     return {
       snapshot,
       base,
       payload,
-      correctionAttempt,
+      modelAttempt,
       latest: activity.history[0]?.id,
     };
   }
@@ -735,6 +806,24 @@ export function workerRoutes(
       const drafts = new Map<number, WorkerTrace["draftAttempt"]>();
       const corrections = new Map<number, WorkerTrace[]>();
       for (const a of activity.attempts.slice().reverse()) {
+        if (a.review) {
+          const { sourceId, revision, testId, stale } = a.review;
+          const group = corrections.get(sourceId) ?? [];
+          group.push({
+            taskId,
+            step,
+            id: a.id,
+            agent: a.agent,
+            by: a.by,
+            kind: "Draft review",
+            reviewTarget: { sourceId, revision, testId },
+            stale: stale ? "The reviewer or its inputs changed." : "",
+            decision: null,
+            attempts: [a.status, a.model, ...(a.reason ? [a.reason] : [])],
+          });
+          corrections.set(sourceId, group);
+          continue;
+        }
         if (!a.fixtureVersion) continue;
         const { id, model, fixtureVersion, status, reason, retryOf, created } =
           a;
@@ -824,6 +913,8 @@ export function workerRoutes(
       z.infer<typeof commands>,
       {
         op:
+          | "previewReview"
+          | "confirmReview"
           | "previewBrief"
           | "confirmBrief"
           | "previewDraft"
@@ -895,7 +986,9 @@ export function workerRoutes(
       if (
         !item ||
         item.revision !== input.revision ||
-        activity.attempts.some((a) => a.correction && a.status === "Running") ||
+        activity.attempts.some(
+          (a) => (a.correction || a.review) && a.status === "Running",
+        ) ||
         item.decision ||
         item.tests?.some(
           (r) => r.status === "Running" || r.status === "Stopping",
@@ -1069,6 +1162,8 @@ export function workerRoutes(
       return;
     }
     if (
+      input.op === "previewReview" ||
+      input.op === "confirmReview" ||
       input.op === "previewDraft" ||
       input.op === "confirmDraft" ||
       input.op === "previewBrief" ||

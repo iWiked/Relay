@@ -2195,6 +2195,7 @@ async function draftPage(
   name: string,
   mobile = false,
   fixtures = false,
+  review = false,
 ) {
   const { btn, open } = await workerPage(page, name);
   await btn("Checklist workers").click();
@@ -2219,6 +2220,15 @@ async function draftPage(
     .selectOption("fixture:local");
   await btn("Save AI settings").click();
   await expect(page.getByText("Code draft · Enabled")).toBeVisible();
+  if (review) {
+    await btn("New agent").click();
+    await page
+      .getByRole("combobox", { name: "Template", exact: true })
+      .selectOption({ label: "Reviewer" });
+    await page.getByLabel("Grant Draft review").check();
+    await btn("Create agent").click();
+    await expect(page.getByText("Draft review · Enabled")).toBeVisible();
+  }
   await open.first().click();
   await btn("Assign worker").click();
   const dialog = page.getByRole("dialog", {
@@ -2387,4 +2397,65 @@ test("Worker correction · mobile review, prompt confirmation, history and expli
   ).toBeVisible();
   await expect(dialog.getByLabel("Deliverable")).toHaveValue("draft");
   await expect(dialog.getByLabel("Include task description")).not.toBeChecked();
+});
+
+test("Draft review · inspect a failed mobile draft and explicitly include only the recommendation", async ({
+  page,
+}) => {
+  const { btn, dialog } = await draftPage(
+    page,
+    "Independent review",
+    true,
+    true,
+    true,
+  );
+  await expect(
+    dialog.getByRole("combobox", { name: "Draft reviewer", exact: true }),
+  ).toContainText("Reviewer");
+  await btn("Run fixture tests").click();
+  await btn("Confirm fixture test").click();
+  await expect(btn("Preview correction")).toBeVisible();
+  await dialog.getByLabel("Review question (optional)").fill("Check quoting");
+  await btn("Preview draft review").press("Enter");
+  const prompt = dialog.getByLabel("Outgoing draft review prompt");
+  await expect(prompt).toContainText("Check quoting");
+  await expect(prompt).toContainText("Doubled quotes");
+  await expect(prompt).toContainText("serializeCsv");
+  await expect(dialog.locator("pre strong")).toHaveCount(0);
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Back").click();
+  await expect(dialog.getByLabel("Review question (optional)")).toHaveValue(
+    "Check quoting",
+  );
+  await btn("Preview draft review").click();
+  await btn("Send draft review to Ollama").press("Enter");
+  const result = dialog.getByRole("region", { name: "Draft reviews" });
+  await expect(result).toContainText("The escape helper");
+  await expect(result).toContainText("How to verify");
+  await expect(btn("Accept code draft")).toBeEnabled();
+  const select = dialog.getByRole("combobox", {
+    name: "Reviewer suggestion",
+    exact: true,
+  });
+  await expect(select).toHaveValue("");
+  await select.selectOption({ index: 1 });
+  await btn("Preview correction").click();
+  const next = dialog.getByLabel("Outgoing correction prompt");
+  await expect(next).toContainText("Wrap fields containing a comma");
+  await expect(next).not.toContainText("The escape helper");
+  await btn("Back").click();
+  await expect(select).not.toHaveValue("");
+  await btn("Preview correction").click();
+  await btn("Send correction to Ollama").click();
+  await expect(dialog.getByText(/Correction 1 of 3 .*Review #/)).toBeVisible();
+  await expect(
+    dialog.getByRole("region", { name: "Fixture testing" }),
+  ).toContainText("Untested");
+  await dialog.getByRole("button", { name: /View draft #/ }).click();
+  await expect(result).toBeVisible();
+  expect(
+    await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
 });

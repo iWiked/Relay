@@ -28,6 +28,7 @@ export const agentInput = z.strictObject({
   checklist: z.boolean().optional(),
   brief: z.boolean().optional(),
   codeDraft: z.boolean().optional(),
+  codeReview: z.boolean().optional(),
   reportsTo: z.string().max(64),
   team: z.string().max(100),
   skills: z

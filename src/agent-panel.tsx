@@ -761,6 +761,20 @@ export function Agents({
                           : "Enabled"}
                 </small>
               )}
+              {(panel.workers.drafts || agent.codeReview) && (
+                <small>
+                  Draft review ·{" "}
+                  {!panel.workers.drafts
+                    ? "Project disabled"
+                    : !agent.codeReview
+                      ? "Not granted"
+                      : cap !== 2
+                        ? "Requires level 2"
+                        : !ai.model
+                          ? "Select a model"
+                          : "Enabled"}
+                </small>
+              )}
               {panel.triggerErrors[agent.id] && (
                 <div role="alert">
                   Last automatic run · {panel.triggerErrors[agent.id]}

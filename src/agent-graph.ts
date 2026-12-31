@@ -195,8 +195,33 @@ export function trace(
   const incoming = new Map<number, string>();
   for (const row of work) {
     if (run.decision?.created[row.step] !== row.taskId) continue;
+    if (row.kind === "Draft review" && row.reviewTarget) {
+      const { sourceId, testId } = row.reviewTarget;
+      nodes.push({
+        id: "draft-review-" + row.id,
+        kind: "worker",
+        taskId: row.taskId,
+        title: row.agent + " · Review #" + row.id,
+        label: row.stale ? "Historical" : row.attempts[0],
+        parents: ["result-" + sourceId],
+        detail: [
+          "Requested by " + row.by,
+          "Draft #" +
+            sourceId +
+            (testId ? " · Test #" + testId : " · Untested"),
+          ...row.attempts,
+          ...(row.stale ? [row.stale] : []),
+        ],
+      });
+      continue;
+    }
     const attempt = row.draftAttempt;
     const correction = attempt?.correction;
+    const correctionParent = correction?.reviewId
+      ? "draft-review-" + correction.reviewId
+      : correction
+        ? "result-" + correction.sourceId
+        : undefined;
     const draftDetails = attempt
       ? [
           "Attempt #" +
@@ -214,6 +239,9 @@ export function trace(
                   correction.testId,
               ]
             : []),
+          ...(correction?.reviewId
+            ? ["Suggestion from review #" + correction.reviewId]
+            : []),
           ...(attempt.retryOf ? ["Retry of #" + attempt.retryOf] : []),
           ...(attempt.reason ? [attempt.reason] : []),
         ]
@@ -226,8 +254,8 @@ export function trace(
         title: row.agent + " · Draft attempt #" + attempt.id,
         label: attempt.status,
         parents: [
-          correction
-            ? "result-" + correction.sourceId
+          correctionParent
+            ? correctionParent
             : attempt.retryOf
               ? "draft-attempt-" + attempt.retryOf
               : stepId(row.step),
@@ -252,8 +280,8 @@ export function trace(
         (row.stale ? "Historical" : state) +
         (row.kind === "Code draft" ? " · " + testLabel(row.tests) : ""),
       parents: [
-        correction
-          ? "result-" + correction.sourceId
+        correctionParent
+          ? correctionParent
           : (incoming.get(row.id) ??
             (attempt?.retryOf
               ? "draft-attempt-" + attempt.retryOf

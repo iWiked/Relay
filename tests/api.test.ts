@@ -6607,6 +6607,18 @@ test("Worker fixture · visible managers can stop a running test even with task 
     correction: { sourceId: input.id, revision: 1, testId: 1 },
   });
   assert.equal(deniedCorrection.status, 403);
+  const deniedReview = await manager(work, {
+    op: "previewReview",
+    taskId: input.taskId,
+    requestId: randomUUID(),
+    criterion: "Review",
+    revision: 1,
+    agentId: worker.id,
+    version: 1,
+    includeDescription: false,
+    reviewTarget: { sourceId: input.id, revision: 1, testId: null },
+  });
+  assert.equal(deniedReview.status, 403);
   const waiting = owner(work, { op: "confirmTest", ...input, ticket });
   await held.started;
   try {
@@ -7034,4 +7046,462 @@ test("Worker correction · restart preserves file, evidence and budget, deleting
       0,
     );
   assert.deepEqual(db.pragma("foreign_key_check"), []);
+});
+
+const sampleAdvice = {
+  diagnosis: "The row helper receives strings instead of rows.",
+  recommendation: "Keep the header row intact and escape commas.",
+  verification: "Check a quoted header independently.",
+};
+async function reviewProject(
+  t: TestContext,
+  options: {
+    control?: Parameters<typeof recallModel>[0];
+    outcomes?: Outcome[];
+    file?: string;
+    test?: boolean;
+  } = {},
+) {
+  const prompts: string[] = [],
+    files: string[] = [];
+  let answer: unknown = sampleAdvice;
+  const runner = testMachine(async (_, release) => {
+    files.push((await release()).body);
+    return (
+      options.outcomes?.shift() ?? {
+        outputs: [correctCsv[0], "secret guest text", "x", "y"],
+      }
+    );
+  });
+  const p = await draftFixture(
+    t,
+    {
+      respond: async (prompt) => {
+        prompts.push(prompt);
+        await options.control?.respond?.(prompt);
+      },
+      response: () =>
+        prompts.length === 1
+          ? codeFile
+          : prompts.at(-1)?.includes('"inspection":')
+            ? answer
+            : correctedFile,
+      warm: options.control?.warm,
+    },
+    options.file,
+    undefined,
+    runner,
+  );
+  const body = { ...fromTemplate(4), codeReview: true };
+  const reviewer = await memoryResult<{ id: string }>(
+    p.agents({ op: "agent", body, version: 0 }),
+  );
+  await memoryResult(
+    p.send((await p.previewDraft({ notes: [p.shared] })).confirm),
+  );
+  const current = async () => (await p.history()).history[0];
+  const source = await current();
+  const testInput = () => ({
+    taskId: 2,
+    id: source.id,
+    revision: source.revision,
+    fixture: "csv-v1",
+    harness,
+    requestId: randomUUID(),
+    op: "previewTest",
+  });
+  async function runTest() {
+    const data = testInput();
+    const { ticket } = await memoryResult<TestPreview>(p.send(data));
+    return memoryResult<{ id: number; status: string }>(
+      p.send({ ...data, op: "confirmTest", ticket }),
+    );
+  }
+  const report = options.test === false ? null : await runTest();
+  const target = {
+    sourceId: source.id,
+    revision: source.revision,
+    testId: report?.id ?? null,
+  };
+  const input = () =>
+    p.input({
+      agentId: reviewer.id,
+      reviewTarget: target,
+      criterion: "Check row shape",
+    });
+  const preview = (extra: object = {}) =>
+    p.send({ ...input(), op: "previewReview", ...extra });
+  async function ticket() {
+    const data = input();
+    const shown = await memoryResult<BriefPreview>(preview(data));
+    return {
+      shown,
+      confirm: { ...data, op: "confirmReview", ticket: shown.ticket },
+    };
+  }
+  const inspect = async () =>
+    memoryResult<{ id: number; resultId: null; status: string }>(
+      p.send((await ticket()).confirm),
+    );
+  const correction = (reviewId: number) => ({
+    ...target,
+    testId: report!.id,
+    reviewId,
+  });
+  const use = (reviewId: number) =>
+    p.send({
+      ...p.draftInput({ correction: correction(reviewId) }),
+      op: "previewDraft",
+    });
+  const revoke = () =>
+    memoryResult(
+      p.agents({
+        op: "agent",
+        id: reviewer.id,
+        version: 1,
+        body: { ...body, codeReview: false },
+      }),
+    );
+  return {
+    ...p,
+    prompts,
+    files,
+    body,
+    reviewer,
+    current,
+    source,
+    report,
+    runTest,
+    testInput,
+    target,
+    input,
+    preview,
+    ticket,
+    inspect,
+    correction,
+    use,
+    revoke,
+    runner,
+    respond: (next: unknown) => {
+      answer = next;
+    },
+  };
+}
+test("Draft review · exact report and file, advisory result, explicit correction selection and trace", async (t) => {
+  const p = await reviewProject(t);
+  const tasks = await p.tasks(),
+    notes = (await memoryResult(p.call(memoryPath))).notes;
+  const { shown, confirm } = await p.ticket();
+  assert.equal(shown.attempt, 1);
+  assert.equal(p.prompts.length, 1);
+  const ctx = JSON.parse(
+    shown.content.split("<|im_start|>user\n")[1].split("<|im_end|>")[0],
+  );
+  assert.equal(
+    ctx.inspection.signature,
+    "serializeCsv(headers: string[], rows: string[][]): string",
+  );
+  assert.equal(ctx.inspection.body, codeFile.body);
+  assert.deepEqual(ctx.inspection.report, {
+    status: "Failed",
+    cases: (await p.current()).tests![0].cases,
+  });
+  assert.equal(ctx.inspection.question, "Check row shape");
+  assert.doesNotMatch(
+    shown.content,
+    /secret guest text|UTF-8 CSV|Sensitive parent|example.org|synthetic-v1|Respect empty fields/,
+  );
+  assert.equal((await p.send({ ...confirm, criterion: "other" })).status, 409);
+  const result = await memoryResult<{ id: number; resultId: null }>(
+    p.send(confirm),
+  );
+  assert.equal(result.resultId, null);
+  assert.deepEqual(await memoryResult(p.send(confirm)), result);
+  assert.equal(p.prompts[1], shown.content);
+  assert.equal(p.prompts.length, 2);
+  const h = await p.history();
+  assert.equal(h.history.length, 1);
+  assert.equal(h.history[0].decision, null);
+  assert.equal(h.attempts[0].canRetry, false);
+  assert.deepEqual(h.attempts[0].review?.advice, sampleAdvice);
+  assert.equal(h.attempts[0].review?.sourceId, p.source.id);
+  assert.equal(h.attempts[0].review?.testId, p.report!.id);
+  const noReview = await p.previewDraft({
+    correction: { ...p.target, testId: p.report!.id },
+  });
+  assert.ok(!noReview.shown.content.includes(sampleAdvice.recommendation));
+  const fix = await p.previewDraft({ correction: p.correction(result.id) });
+  assert.ok(fix.shown.content.includes(sampleAdvice.recommendation));
+  assert.ok(!fix.shown.content.includes(sampleAdvice.diagnosis));
+  assert.ok(!fix.shown.content.includes(sampleAdvice.verification));
+  assert.equal(
+    (await p.send({ ...fix.confirm, correction: { ...p.target } })).status,
+    409,
+  );
+  await memoryResult(p.send(fix.confirm));
+  const child = await p.current();
+  assert.equal(child.draft?.correction?.reviewId, result.id);
+  assert.equal(child.decision, null);
+  assert.deepEqual(child.tests, []);
+  assert.equal((await p.read()).ai.used, 3);
+  assert.deepEqual(p.files, [codeFile.body]);
+  assert.deepEqual(tasks, await p.tasks());
+  assert.deepEqual(notes, (await memoryResult(p.call(memoryPath))).notes);
+  const links = await (
+    await p.call(workerPath + "/trace?runId=" + p.source.inputs.planId)
+  ).json();
+  assert.deepEqual(
+    links.map((link: { kind: string }) => link.kind),
+    ["Code draft", "Draft review", "Code draft"],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(links),
+    /__relayFixtureRan|intact and escape/,
+  );
+  const graph = workerGraph(
+    (await p.read()).runs.find((r) => r.id === p.source.inputs.planId)!,
+    [],
+    links,
+  );
+  const review = "draft-review-" + result.id;
+  assert.deepEqual(graph.nodes.find((n) => n.id === review)?.parents, [
+    "result-" + p.source.id,
+  ]);
+  assert.deepEqual(
+    graph.nodes.find((n) => n.id === "result-" + child.id)?.parents,
+    [review],
+  );
+  await p.revoke();
+  assert.ok((await p.current()).stale);
+});
+test("Draft review · untested and passed files are reviewable but cannot trigger corrections", async (t) => {
+  const p = await reviewProject(t, {
+    test: false,
+    outcomes: [{ outputs: correctCsv }],
+  });
+  const { shown, confirm } = await p.ticket();
+  assert.doesNotMatch(shown.content, /"report":/);
+  const first = await p.inspect();
+  const report = await p.runTest();
+  assert.equal((await p.send(confirm)).status, 409);
+  assert.equal((await p.history()).attempts[0].review?.stale, true);
+  p.target.testId = report.id;
+  const next = await p.ticket();
+  assert.match(next.shown.content, /"status":"Passed"/);
+  await memoryResult(p.send(next.confirm));
+  assert.equal(
+    (
+      await p.send({
+        ...p.draftInput({
+          correction: { ...p.target, testId: report.id, reviewId: first.id },
+        }),
+        op: "previewDraft",
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await p.current()).decision, null);
+  await memoryResult(p.decide(p.source.id));
+  assert.equal((await p.preview()).status, 409);
+});
+test("Draft review · grant, role, separate identity, exact task, allowed context and latest test are required", async (t) => {
+  const p = await reviewProject(t);
+  for (const extra of [
+    { agentId: p.developer.id },
+    { agentId: "planner" },
+    { version: 2 },
+    { taskId: 1 },
+    { revision: 2 },
+    ...[
+      { sourceId: 999 },
+      { revision: 2 },
+      { testId: null },
+      { testId: 999 },
+    ].map((change) => ({ reviewTarget: { ...p.target, ...change } })),
+  ])
+    assert.equal((await p.preview(extra)).status, 409);
+  for (const extra of [
+    { notes: [p.shared] },
+    { includeDescription: true },
+    { body: "other" },
+    { fixtureVersion: "csv-v1" },
+    { retryOf: 1 },
+    { reviewTarget: { ...p.target, status: "Failed" } },
+  ])
+    assert.equal((await p.preview(extra)).status, 400);
+  assert.equal(
+    (
+      await p.agents({
+        op: "agent",
+        version: 0,
+        body: { ...fromTemplate(2), codeReview: true },
+      })
+    ).status,
+    409,
+  );
+  const advice = await p.inspect();
+  const correction = await p.previewDraft({
+    correction: p.correction(advice.id),
+  });
+  const old = (await p.ticket()).confirm;
+  const fresh = await p.runTest();
+  assert.equal((await p.send(old)).status, 409);
+  assert.equal((await p.send(correction.confirm)).status, 409);
+  assert.equal(
+    (
+      await p.send({
+        ...p.draftInput({
+          correction: { ...p.correction(advice.id), testId: fresh.id },
+        }),
+        op: "previewDraft",
+      })
+    ).status,
+    409,
+  );
+  p.target.testId = fresh.id;
+  await p.revoke();
+  assert.equal((await p.preview({ version: 2 })).status, 409);
+  assert.equal(p.prompts.length, 2);
+});
+
+test("Draft review · reject malformed advice, limit tries and block ordinary retry bypasses", async (t) => {
+  const p = await reviewProject(t, { outcomes: [{ error: "Invalid output" }] });
+  for (const invalid of [
+    { ...sampleAdvice, approved: true },
+    { ...sampleAdvice, diagnosis: " " },
+    { ...sampleAdvice, recommendation: "x".repeat(901) },
+  ]) {
+    p.respond(invalid);
+    const { shown, confirm } = await p.ticket();
+    assert.match(shown.content, /"status":"Invalid output"/);
+    assert.equal((await p.send(confirm)).status, 502);
+    const attempt = (await p.history()).attempts[0];
+    assert.equal(attempt.status, "Failed");
+    assert.equal(attempt.canRetry, false);
+    assert.equal(attempt.review?.advice, undefined);
+    assert.equal((await p.use(attempt.id)).status, 409);
+  }
+  assert.equal((await p.preview()).status, 409);
+  assert.equal((await p.read()).ai.used, 4);
+  assert.equal((await p.current()).correctionAttempts, 0);
+  assert.equal((await p.current()).decision, null);
+});
+test("Draft review · cancellation blocks late advice, decisions and retests pause while running", async (t) => {
+  let entered!: () => void, resume!: () => void;
+  const started = new Promise<void>((r) => (entered = r)),
+    gate = new Promise<void>((r) => (resume = r));
+  const p = await reviewProject(t, {
+    control: {
+      respond: async (prompt) => {
+        if (prompt.includes('"inspection":')) {
+          entered();
+          await gate;
+        }
+      },
+    },
+  });
+  const { confirm } = await p.ticket();
+  const sending = p.send(confirm);
+  await started;
+  try {
+    const row = (await p.history()).attempts[0];
+    assert.equal(row.status, "Running");
+    assert.equal((await p.decide(p.source.id)).status, 409);
+    assert.equal((await p.send(p.testInput())).status, 409);
+    assert.equal((await p.preview()).status, 409);
+    await memoryResult(p.send({ op: "cancel", taskId: 2, id: row.id }));
+  } finally {
+    resume();
+  }
+  assert.equal(
+    (await memoryResult<{ status: string }>(sending)).status,
+    "Cancelled",
+  );
+  assert.equal((await p.history()).attempts[0].review?.advice, undefined);
+  assert.equal((await p.ticket()).shown.attempt, 2);
+});
+test("Draft review · revoke before disclosure or during inference, discard stale replies", async (t) => {
+  for (const late of [false, true]) {
+    let warm = 0;
+    const p = await reviewProject(t, {
+      control: {
+        warm: async () => {
+          if (++warm === 2 && !late) await p.revoke();
+        },
+        respond: async (prompt) => {
+          if (late && prompt.includes('"inspection":')) await p.revoke();
+        },
+      },
+    });
+    const { confirm } = await p.ticket();
+    assert.equal((await p.send(confirm)).status, 409);
+    const row = (await p.history()).attempts[0];
+    assert.equal(row.status, "Discarded");
+    assert.equal(row.review?.advice, undefined);
+    assert.equal(p.prompts.length, late ? 2 : 1);
+    assert.equal((await p.current()).stale, "");
+  }
+});
+test("Draft review · preserves evidence across restart and cascades when a draft is deleted", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-review-")),
+    file = join(dir, "db");
+  const p = await reviewProject(t, { file });
+  const review = await p.inspect();
+  const before = (await p.history()).attempts[0].review;
+  p.a.stop();
+  const a = await start(file, false, {}, recallModel(), undefined, p.runner);
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const now = await memoryResult<WorkerActivity>(
+    a.request(workerPath + "?taskId=2"),
+  );
+  assert.deepEqual(now.attempts[0].review, before);
+  assert.equal(now.attempts[0].id, review.id);
+  db.pragma("foreign_keys = ON");
+  db.prepare("DELETE FROM worker_checklists WHERE id=?").run(p.source.id);
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_briefs").pluck().get(),
+    0,
+  );
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+});
+
+test("Draft review · a dual-granted Developer cannot review its own draft", async (t) => {
+  const p = await draftFixture(t);
+  await memoryResult(
+    p.agents({
+      op: "agent",
+      id: p.developer.id,
+      version: 1,
+      body: { ...p.body, codeReview: true },
+    }),
+  );
+  const other = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(4), codeReview: true },
+    }),
+  );
+  await memoryResult(p.send((await p.previewDraft({ version: 2 })).confirm));
+  const { history, workers } = await p.history();
+  const author = workers.find((a) => a.id === history[0].agentId)!;
+  assert.equal(author.reviewReason, "");
+  assert.equal(author.version, 2);
+  const preview = (agentId: string, version: number) =>
+    p.send({
+      ...p.input({
+        agentId,
+        version,
+        reviewTarget: { sourceId: history[0].id, revision: 1, testId: null },
+      }),
+      op: "previewReview",
+    });
+  assert.equal((await preview(author.id, author.version)).status, 409);
+  assert.equal((await preview(other.id, 1)).status, 200);
+  assert.equal((await p.read()).ai.used, 1);
 });
