@@ -22,6 +22,22 @@ Use one approved subtask to take the bundled CSV exercise from research through 
 
 Each model send consumes an attempt under the project’s daily limit. Reviews allow three attempts per draft. Corrections allow three attempts across the draft chain. Failed or cancelled calls count. A retest makes previous recommendations historical. The latest current advice from the chosen Reviewer is offered. When limits are reached, inspect the record and decide manually.
 
+## Read a correction report
+
+The CSV guide shows **What to check** for the latest graded failures. The same checks appear in the Reviewer and Developer prompt previews. They come from fixed rules for the exercise. The VM supplies verdicts only. Relay keeps expected answers and raw output out of model requests.
+
+For example, if only **Doubled quotes** fails, check whether header fields pass through the same encoder as data fields. Relay also flags patterns worth inspecting, such as a raw header join, flattened headers or a row formatter mapped over individual strings. These are suggestions based on the source text. Only the VM can supply case verdicts. If a file produced **Invalid output**, first trace how rows are constructed and what the function returns. There are no individual case verdicts for that result.
+
+When two graded runs use the same exercise, test suite and VM image, Relay compares a correction with the exact test that prompted it. Look for cases now passing, still failing or newly failing. Inspect the file yourself before accepting any result.
+
+A correction that returns a previous file from the same chain, ignoring surrounding whitespace, consumes an attempt and leaves the pending file intact. Relay compares earlier versions locally. Only the current file goes into the next review or correction prompt. You can edit the guidance or end the guide and decide manually.
+
+### Recheck a local model
+
+Use synthetic tasks in a disposable project. Keep the same model and VM image across runs. For a fresh assignment, leave optional notes and descriptions empty and use the suggested prompts. For a correction test, start with a pending file that joins headers directly, or one that maps a row formatter over individual header strings. Compare the Reviewer’s explanation with the exercise and the latest report before including the suggestion. Count each correction attempt and record the retest verdict. A suggestion can be wrong even if the Developer later produces a passing file.
+
+On one local Qwen 3.5 4B run, the fresh file passed all four cases. Two recorded synthetic failures took one correction for a raw header join and two for an invalid row mapping combined with altered line breaks. These are examples from one setup. The four cases cannot establish general correctness.
+
 ## Pause, resume and end
 
 The guide is shared across the subtask. **Pause guide** hides suggested actions and keeps your unsent edits in the open dialog. **Resume guide** rechecks work done since the guide started. **End guide** clears the team selection and keeps all evidence. These controls wait for active work to finish. Use the worker or fixture cancellation controls to stop an active attempt.

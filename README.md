@@ -116,6 +116,8 @@ The [agent architecture guide](docs/phase-3.md) explains project supervisors, re
 
 [Start a guided feedback loop](docs/phase-4.4.md) to coordinate a Researcher, Developer and Reviewer around the offline VM. The guide remembers the team, follows the latest evidence and waits for your confirmation at each step.
 
+The [Phase 4.5 design](docs/phase-4.5.md) proposes a durable job queue, scheduled reminders and parallel local model and VM work.
+
 ## Verify locally
 
 Every push runs [Relay CI](.github/workflows/ci.yml) on Ubuntu 24.04 with Node 24. After a successful build, both suites run even if the API tests fail. A failed step fails the job. Check the badge above for the latest result on `main`.

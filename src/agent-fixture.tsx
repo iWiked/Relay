@@ -1,5 +1,12 @@
 import { useState } from "react";
-import { harness, testLabel, type TestPreview } from "./fixture";
+import {
+  harness,
+  testLabel,
+  compareCases,
+  repairFocus,
+  rowCheck,
+  type TestPreview,
+} from "./fixture";
 import type { WorkerRecord, WorkerActivity } from "./work";
 import { message, request } from "./session";
 
@@ -71,6 +78,25 @@ export function FixtureActions({
   const [preview, show] = useState<TestPreview & { requestId: string }>();
 
   const latest = item.tests?.[0];
+  const parent = item.draft?.correction;
+  const previous =
+    parent &&
+    data.history
+      .find((h) => h.id === parent.sourceId)
+      ?.tests?.find((t) => t.id === parent.testId);
+  const current =
+    latest &&
+    latest.image === data.testing.image &&
+    latest.harness === harness &&
+    latest.fixture === item.draft?.fixture.version &&
+    latest.revision === item.revision &&
+    !data.testing.reason
+      ? latest
+      : undefined;
+  const comparison =
+    current && previous ? compareCases(previous, current) : undefined;
+  const focus = repairFocus(current);
+  const structure = rowCheck(current, item.draft!.body);
   const [suggestion, choose] = useState(
     String(correction?.initialReviewId ?? ""),
   );
@@ -144,6 +170,29 @@ export function FixtureActions({
         {waiting && !active ? "Starting test…" : testLabel(item.tests)}
       </strong>
       {error && <p role="alert">{error}</p>}
+      {comparison && previous && (
+        <div
+          className="workerResult"
+          role="group"
+          aria-label="Correction progress"
+        >
+          <strong>Compared with test #{previous.id}</strong>
+          {comparison.fixed.length > 0 && (
+            <p>Now passing · {comparison.fixed.join(", ")}</p>
+          )}
+          {comparison.regressed.length > 0 && (
+            <p>New failures · {comparison.regressed.join(", ")}</p>
+          )}
+          {comparison.remaining.length > 0 && (
+            <p>Still failing · {comparison.remaining.join(", ")}</p>
+          )}
+        </div>
+      )}
+      {focus && (
+        <p>
+          <b>What to check</b> · {focus} {structure}
+        </p>
+      )}
       {active || waiting ? (
         <>
           <p>

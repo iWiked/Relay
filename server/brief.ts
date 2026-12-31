@@ -12,6 +12,7 @@ type Source = {
   snapshot: string;
   base: Checklist;
   payload: ModelInput;
+  priorFiles: ReadonlySet<string>;
   latest?: number;
   modelAttempt?: number;
 };
@@ -447,6 +448,7 @@ export function briefService(
       return now;
     }
     let validating = false;
+    let repeated = false;
     try {
       const model = await s.provider.prepare(prompt.model);
       validating = true;
@@ -503,11 +505,10 @@ export function briefService(
         attemptId: id,
       };
       const body = fixture ? replacement(draft.file) : undefined;
-      if (
-        input.correction &&
-        body?.trim() === ready.payload.exercise?.correction?.previousBody.trim()
-      )
-        throw Error("Unchanged correction");
+      if (input.correction && body && ready.priorFiles.has(body.trim())) {
+        repeated = true;
+        throw Error("Repeated correction");
+      }
       const result = JSON.stringify({
         ...ready.base,
         ...(fixture
@@ -562,7 +563,9 @@ export function briefService(
         : input.reviewTarget
           ? "Ollama did not return a valid draft review. Check the model and preview again."
           : input.correction
-            ? "Ollama did not return a changed, valid CSV file. Review the request and preview again."
+            ? repeated
+              ? "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance."
+              : "Ollama did not return a valid replacement. Check the file format and size before trying again."
             : input.fixtureVersion
               ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
               : "Ollama did not return a valid brief. Check the model or shorten the request.";

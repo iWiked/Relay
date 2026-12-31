@@ -1,3 +1,4 @@
+import { rowCheck } from "../src/fixture";
 import { loopCommands, loopService } from "./loop";
 import { inspectDraft, suggestion } from "./code-review";
 import { correctionFeedback, fixtureService, operations } from "./fixture";
@@ -624,6 +625,7 @@ export function workerRoutes(
       changed();
     const pending = activity.history.find((h) => !h.stale && !h.decision);
     const ref = input.correction;
+    const priorFiles = new Set<string>();
     let feedback: ReturnType<typeof correctionFeedback> | undefined;
     let modelAttempt: number | undefined;
     const review = input.reviewTarget
@@ -655,6 +657,16 @@ export function workerRoutes(
         pending.draft.body,
         activity.testing.image,
       );
+      // Compare only this chain. Older files never enter the outgoing prompt.
+      let ancestor: WorkerRecord | undefined = pending;
+      while (ancestor?.draft) {
+        priorFiles.add(ancestor.draft.body.trim());
+        const parentId: number | undefined =
+          ancestor.draft.correction?.sourceId;
+        if (parentId === undefined) break;
+        if (parentId >= ancestor.id) changed();
+        ancestor = activity.history.find((row) => row.id === parentId);
+      }
       const active = activity.attempts.find((a) => a.id === running);
       modelAttempt = active?.attempt ?? (pending.correctionAttempts ?? 0) + 1;
       if (modelAttempt > 3)
@@ -711,6 +723,7 @@ export function workerRoutes(
                   : {}),
                 fixture: csv,
                 ...request,
+                rowCheck: feedback && rowCheck(feedback, feedback.previousBody),
               },
             }
           : { brief: request }),
@@ -720,6 +733,7 @@ export function workerRoutes(
       base,
       payload,
       modelAttempt,
+      priorFiles,
       latest: activity.history[0]?.id,
     };
   }

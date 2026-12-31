@@ -2399,6 +2399,14 @@ test("Worker correction · mobile review, prompt confirmation, history and expli
   await expect(
     dialog.getByRole("region", { name: "Correct draft" }),
   ).toContainText("Attempt 2 of 3");
+  const comparison = dialog.getByRole("group", { name: "Correction progress" });
+  await expect(comparison).toContainText(
+    "Still failing · Commas, Line breaks, Doubled quotes",
+  );
+  await expect(comparison).not.toContainText("New failures");
+  await expect(
+    dialog.getByRole("region", { name: "Fixture testing" }),
+  ).toContainText("Trace a quote inside a header");
   expect(
     await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth),
   ).toBeTruthy();

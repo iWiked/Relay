@@ -1,3 +1,4 @@
+import { rowCheck } from "../src/fixture";
 import type {
   WorkerActivity,
   WorkerRecord,
@@ -42,16 +43,16 @@ export function inspectDraft(
   if (attempts.length >= 3)
     throw new Invalid("This draft has used all three review attempts.", 409);
   const body = item.draft.body;
+  const report = test && verifiedReport(test, body, activity.testing.image);
   return {
     attempt: attempts.length + 1,
     inspection: {
       signature: "serializeCsv(headers: string[], rows: string[][]): string",
       fixture: csv,
       body,
-      ...(test
-        ? { report: verifiedReport(test, body, activity.testing.image) }
-        : {}),
+      report,
       question: input.criterion,
+      rowCheck: rowCheck(report, body),
     },
   };
 }

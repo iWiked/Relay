@@ -7741,3 +7741,100 @@ test("Feedback loop · persisted team and pause survive restart without replay a
   );
   assert.deepEqual(db.pragma("foreign_key_check"), []);
 });
+
+test("CSV reliability · only failed cases guide both agents, even with conflicting advice", async (t) => {
+  const p = await reviewProject(t, {
+    outcomes: [{ outputs: [...correctCsv.slice(0, 3), "hidden raw output"] }],
+  });
+  p.respond({
+    ...sampleAdvice,
+    recommendation: "Change the line breaks instead.",
+  });
+  const { shown, confirm } = await p.ticket();
+  const review = await memoryResult<{ id: number }>(p.send(confirm));
+  const correction = await memoryResult<BriefPreview>(p.use(review.id));
+  for (const prompt of [shown.content, correction.content]) {
+    const system = prompt.split("<|im_end|>")[0];
+    assert.match(system, /Doubled quotes — Trace a quote inside a header/);
+    assert.doesNotMatch(
+      system,
+      /Line breaks —|Commas —|Empty export —|Change the line breaks instead/,
+    );
+    assert.doesNotMatch(prompt, /hidden raw output|Lee, Jo|Rome/);
+  }
+  assert.match(correction.content, /Ignore conflicting advice/);
+  assert.match(correction.content, /Change the line breaks instead/);
+  assert.equal(p.prompts.length, 2);
+  assert.equal(p.files.length, 1);
+});
+test("CSV reliability · ungraded output prompts a shape check without invented verdicts", async (t) => {
+  const p = await reviewProject(t, { outcomes: [{ error: "Invalid output" }] });
+  const { shown, confirm } = await p.ticket();
+  const review = await memoryResult<{ id: number }>(p.send(confirm));
+  const correction = await memoryResult<BriefPreview>(p.use(review.id));
+  for (const prompt of [shown.content, correction.content]) {
+    assert.match(
+      prompt,
+      /No graded cases. Trace the return type and row construction/,
+    );
+    assert.doesNotMatch(prompt, /Doubled quotes —|"cases":/);
+  }
+});
+test("CSV reliability · a correction cannot cycle to a prior failed file or resend that file", async (t) => {
+  let count = 0;
+  const p = await correctionProject(t, {
+    control: {
+      response: () =>
+        [codeFile, correctedFile, { body: codeFile.body.trim() }][count++],
+    },
+  });
+  await memoryResult(p.send((await p.fix()).confirm));
+  const correction = await p.launch();
+  const { shown, confirm } = await p.fix({ correction });
+  assert.doesNotMatch(shown.content, /__relayFixtureRan/);
+  const res = await p.send(confirm);
+  assert.equal(res.status, 502);
+  assert.match((await res.json()).error, /repeated an earlier file/);
+  const data = await p.history();
+  assert.equal(data.history.length, 2);
+  assert.equal(data.history[0].id, correction.sourceId);
+  assert.equal(data.history[0].decision, null);
+  assert.equal(data.history[0].correctionAttempts, 2);
+  assert.equal(data.attempts[0].status, "Failed");
+  assert.match(data.attempts[0].reason, /repeated an earlier file/);
+  assert.equal(p.bodies.length, 2);
+});
+
+test("CSV reliability · the same row check reaches the exact review and correction previews", async (t) => {
+  const file = {
+    body: correctedFile.body.replace(
+      "[headers, ...rows].map(row => row.map(field).join(','))",
+      "[headers.join(','), ...rows.map(row => row.map(field).join(','))]",
+    ),
+  };
+  const p = await correctionProject(t, {
+    control: { response: () => file },
+    outcomes: [{ outputs: [...correctCsv.slice(0, 3), "invalid"] }],
+  });
+  const reviewer = await memoryResult<{ id: string }>(
+    p.agents({
+      op: "agent",
+      version: 0,
+      body: { ...fromTemplate(4), codeReview: true },
+    }),
+  );
+  const shown = await memoryResult<BriefPreview>(
+    p.send({
+      ...p.input({ agentId: reviewer.id, reviewTarget: p.correction }),
+      op: "previewReview",
+    }),
+  );
+  const payload = (view: BriefPreview) =>
+    JSON.parse(
+      view.content.split("<|im_start|>user\n")[1].split("<|im_end|>")[0],
+    );
+  const check = payload(shown).inspection.rowCheck;
+  assert.match(check, /headers.join bypasses/);
+  assert.equal(payload((await p.fix()).shown).exercise.rowCheck, check);
+  assert.equal(p.bodies.length, 1);
+});
