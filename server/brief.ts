@@ -386,123 +386,127 @@ export function briefService(
       before.ai.model,
       before.payload,
     );
-    const fresh = await s.refresh(req, c.id);
-    authorize(fresh);
-    const reserved = db
-      .transaction(() => {
-        const existing = replay();
-        if (existing) return { existing };
-        const next = build(fresh);
-        if (next.scope !== before.scope) stale();
-        const remaining = next.ai.dailyLimit - next.ai.used;
-        if (remaining <= 0)
-          throw new Invalid(
-            "The project's daily Ollama allowance is used up.",
-            429,
+    const queued = input.op.startsWith("confirm") ? dispatch?.id : undefined;
+    const reserved = await s.capacity.submit("model", pid, queued, async () => {
+      const fresh = await s.refresh(req, c.id);
+      authorize(fresh);
+      return db
+        .transaction(() => {
+          const existing = replay();
+          if (existing) return { existing };
+          const next = build(fresh);
+          if (next.scope !== before.scope) stale();
+          const remaining = next.ai.dailyLimit - next.ai.used;
+          if (remaining <= 0)
+            throw new Invalid(
+              "The project's daily Ollama allowance is used up.",
+              429,
+            );
+          if (
+            input.op === "previewReview" ||
+            input.op === "previewBrief" ||
+            input.op === "previewDraft"
+          ) {
+            const { ticket } = s.tickets.preview(session, next.scope, prompt);
+            return {
+              preview: {
+                ticket,
+                fixture: next.payload.exercise?.fixture,
+                remaining,
+                content: prompt.content,
+                model: prompt.model,
+                attempt: next.attempt,
+                route: next.base.route,
+              },
+            };
+          }
+          if (!dispatch) s.capacity.checkIdle("model", pid, input.taskId);
+          const expires = s.tickets.confirm(
+            session,
+            next.scope,
+            prompt,
+            input.ticket,
           );
-        if (
-          input.op === "previewReview" ||
-          input.op === "previewBrief" ||
-          input.op === "previewDraft"
-        ) {
-          const { ticket } = s.tickets.preview(session, next.scope, prompt);
-          return {
-            preview: {
-              ticket,
-              fixture: next.payload.exercise?.fixture,
-              remaining,
-              content: prompt.content,
-              model: prompt.model,
-              attempt: next.attempt,
-              route: next.base.route,
-            },
-          };
-        }
-        if (!dispatch) s.checkIdle();
-        const expires = s.tickets.confirm(
-          session,
-          next.scope,
-          prompt,
-          input.ticket,
-        );
-        if (dispatch) s.checkIdle();
-        reserveHandoff(fresh, pid, input, next.base.agent);
-        s.reserve(fresh, pid, next.ai);
-        const id = Number(
-          db
-            .prepare(
-              `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion,correctionTest,reviewSource,reviewData,adviceFrom)
+          const lease = s.capacity.claim("model", pid, input.taskId, queued);
+          reserveHandoff(fresh, pid, input, next.base.agent);
+          s.reserve(fresh, pid, next.ai);
+          const id = Number(
+            db
+              .prepare(
+                `INSERT INTO worker_briefs(projectId,taskId,runId,requestId,receipt,actor,"by",agentId,agent,model,snapshot,notes,created,status,retryOf,attempt,handoffSource,fixtureVersion,correctionTest,reviewSource,reviewData,adviceFrom)
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running',?,?,?,?,?,?,?,?)`,
-            )
-            .run(
-              pid,
-              input.taskId,
-              next.base.inputs.planId,
-              input.requestId,
-              receipt,
-              c.actor.id,
-              c.actor.name,
-              input.agentId,
-              next.base.agent,
-              next.ai.model,
-              next.snapshot,
-              JSON.stringify(input.notes ?? []),
-              Date.now(),
-              input.retryOf ?? null,
-              next.attempt,
-              input.handoff?.sourceId ?? null,
-              input.fixtureVersion ?? null,
-              input.correction?.testId ?? null,
-              input.reviewTarget?.sourceId ?? null,
-              input.reviewTarget
-                ? JSON.stringify({
-                    ...input.reviewTarget,
-                    version: input.version,
-                    route: next.base.route,
-                  })
-                : null,
-              input.correction?.reviewId ?? null,
-            ).lastInsertRowid,
-        );
-        jobs.claim(fresh, pid, input.requestId, id, !!input.criterion);
-        s.audit(
-          fresh,
-          input.reviewTarget
-            ? "Worker draft review requested"
-            : input.correction
-              ? "Worker correction requested"
-              : input.fixtureVersion
-                ? "Worker code draft requested"
-                : "Worker brief requested",
-          String(id),
-          input.reviewTarget
-            ? "Draft #" +
-                input.reviewTarget.sourceId +
-                " · " +
-                (input.reviewTarget.testId
-                  ? "Test #" + input.reviewTarget.testId
-                  : "Untested")
-            : input.correction
+              )
+              .run(
+                pid,
+                input.taskId,
+                next.base.inputs.planId,
+                input.requestId,
+                receipt,
+                c.actor.id,
+                c.actor.name,
+                input.agentId,
+                next.base.agent,
+                next.ai.model,
+                next.snapshot,
+                JSON.stringify(input.notes ?? []),
+                Date.now(),
+                input.retryOf ?? null,
+                next.attempt,
+                input.handoff?.sourceId ?? null,
+                input.fixtureVersion ?? null,
+                input.correction?.testId ?? null,
+                input.reviewTarget?.sourceId ?? null,
+                input.reviewTarget
+                  ? JSON.stringify({
+                      ...input.reviewTarget,
+                      version: input.version,
+                      route: next.base.route,
+                    })
+                  : null,
+                input.correction?.reviewId ?? null,
+              ).lastInsertRowid,
+          );
+          jobs.claim(fresh, pid, input.requestId, id, !!input.criterion);
+          s.audit(
+            fresh,
+            input.reviewTarget
+              ? "Worker draft review requested"
+              : input.correction
+                ? "Worker correction requested"
+                : input.fixtureVersion
+                  ? "Worker code draft requested"
+                  : "Worker brief requested",
+            String(id),
+            input.reviewTarget
               ? "Draft #" +
-                input.correction.sourceId +
-                " · Test #" +
-                input.correction.testId +
-                (input.correction.reviewId
-                  ? " · Review #" + input.correction.reviewId
-                  : "")
-              : String(input.taskId),
-          input.agentId,
-          pid,
-        );
-        return { id, expires };
-      })
-      .immediate();
+                  input.reviewTarget.sourceId +
+                  " · " +
+                  (input.reviewTarget.testId
+                    ? "Test #" + input.reviewTarget.testId
+                    : "Untested")
+              : input.correction
+                ? "Draft #" +
+                  input.correction.sourceId +
+                  " · Test #" +
+                  input.correction.testId +
+                  (input.correction.reviewId
+                    ? " · Review #" + input.correction.reviewId
+                    : "")
+                : String(input.taskId),
+            input.agentId,
+            pid,
+          );
+          return { id, expires, lease };
+        })
+        .immediate();
+    });
     if (reserved.existing) return reserved.existing;
     if (reserved.preview) return reserved.preview;
     const id = reserved.id!;
     occupied = true;
-    s.busy(true);
+    const lease = reserved.lease!;
     function validate(actor: Context) {
+      lease.verify();
       if (lookup(pid, id)?.status !== "Running") stale();
       const now = build(actor, id);
       if (now.scope !== before.scope) stale();
@@ -556,6 +560,7 @@ export function briefService(
               id,
             );
             finish(final, pid, id, "Completed", "");
+            lease.release();
             return { id, status: "Completed", resultId: null };
           })
           .immediate();
@@ -613,6 +618,7 @@ export function briefService(
               ).lastInsertRowid,
           );
           finish(final, pid, id, "Completed", "", resultId);
+          lease.release();
           return { id, status: "Completed", resultId };
         })
         .immediate();
@@ -636,13 +642,15 @@ export function briefService(
                   ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
                   : "Ollama did not return a valid brief. Check the model or shorten the request.";
       if (live?.status === "Running")
-        db.transaction(() =>
-          finish(c, pid, id, validating ? "Discarded" : "Failed", reason),
-        ).immediate();
+        db.transaction(() => {
+          lease.verify();
+          finish(c, pid, id, validating ? "Discarded" : "Failed", reason);
+          lease.release();
+        }).immediate();
       throw new Invalid(reason, validating ? 409 : 502);
     } finally {
       occupied = false;
-      s.busy(false);
+      lease.release();
     }
   }
   return { history, cancel, used, run, occupied: () => occupied };

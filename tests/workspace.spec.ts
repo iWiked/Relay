@@ -2737,3 +2737,33 @@ test("Worker scheduling · mobile reminders, pause and manual linked retries", a
   await button(/Prepare job #/).click();
   await expect(btn("Preview queued step")).toBeDisabled();
 });
+
+test("Worker parallel · project owner opts in and rolls back from the mobile queue", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn } = await briefPage(page, "Parallel settings");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await btn("Queue").click();
+  const queue = page.getByRole("dialog", { name: "Project queue" });
+  await queue.getByText("Parallel execution · Off", { exact: true }).click();
+  await expect(queue).toContainText(
+    "Existing queued previews require renewal.",
+  );
+  await queue
+    .getByRole("button", { name: "Enable parallel execution" })
+    .click();
+  await expect(queue).toContainText(
+    "Parallel execution · Model available · VM available",
+  );
+  await queue.getByText("Parallel execution · On", { exact: true }).click();
+  await queue
+    .getByRole("button", { name: "Disable parallel execution" })
+    .click();
+  await expect(queue).toContainText("Worker slot available");
+  expect(
+    await queue.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+});

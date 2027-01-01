@@ -125,10 +125,7 @@ export type WorkerServices = {
   provider: ModelProvider;
   refresh: (req: Request, space: number) => Promise<Context>;
   reserve: (c: Context, pid: number, ai: AISettings) => void;
-  checkIdle: () => void;
-  occupied: () => boolean;
-  recovery: () => string | undefined;
-  busy: (running: boolean, resource?: "model" | "vm") => void;
+  capacity: import("./capacity").Capacity;
   access: (c: Context, pid: number) => boolean;
   library: (space: number, pid: number) => Library;
   route: (lib: Library, a: Agent, org: Org, t: Task) => Agent[];

@@ -284,22 +284,29 @@ export function fixtureService(
       if (queued) return queued;
     }
     const runner = s.runner;
-    const prior = db
-      .prepare("SELECT * FROM fixture_tests WHERE projectId=? AND requestId=?")
-      .get(pid, requestId) as RecordRow | undefined;
-    if (prior) {
-      if (prior.receipt !== receipt || input.op !== "confirmTest")
-        return stale();
-      return { id: prior.id, status: prior.status };
-    }
-    if (
-      db
+    function replay() {
+      const prior = db
         .prepare(
-          "SELECT 1 FROM worker_checklists WHERE projectId=? AND requestId=? UNION ALL SELECT 1 FROM worker_briefs WHERE projectId=? AND requestId=?",
+          "SELECT * FROM fixture_tests WHERE projectId=? AND requestId=?",
         )
-        .get(pid, requestId, pid, requestId)
-    )
-      return stale();
+        .get(pid, requestId) as RecordRow | undefined;
+      if (prior) {
+        if (prior.receipt !== receipt || input.op !== "confirmTest")
+          return stale();
+        return { id: prior.id, status: prior.status };
+      }
+      if (
+        db
+          .prepare(
+            "SELECT 1 FROM worker_checklists WHERE projectId=? AND requestId=? UNION ALL SELECT 1 FROM worker_briefs WHERE projectId=? AND requestId=?",
+          )
+          .get(pid, requestId, pid, requestId)
+      )
+        return stale();
+      return undefined;
+    }
+    const previous = replay();
+    if (previous) return previous;
     if (!runner || config().reason)
       throw new Invalid(config().reason ?? blocked, 409);
     const image = runner.image;
@@ -380,49 +387,73 @@ export function fixtureService(
       const { ticket } = s.tickets.preview(session, scope, prompt);
       return { ticket, body, digest, image, names: cases.map((t) => t.name) };
     }
-    const { id, expires } = db
-      .transaction(() => {
-        if (!dispatch) s.checkIdle();
-        resolve(c);
-        const expires = s.tickets.confirm(session, scope, prompt, input.ticket);
-        if (dispatch) s.checkIdle();
-        const id = Number(
-          db
-            .prepare(
-              `INSERT INTO fixture_tests(projectId,taskId,resultId,revision,fixture,harness,digest,image,requester,requestId,receipt,"by",created,status)
+    const reserved = await s.capacity.submit(
+      "vm",
+      pid,
+      dispatch?.id,
+      async () => {
+        const fresh = dispatch ? await s.refresh(req, c.id) : c;
+        rights(fresh, pid);
+        if (
+          fresh.actor.id !== c.actor.id ||
+          fresh.actor.session !== session ||
+          fresh.id !== c.id
+        )
+          return stale();
+        return db
+          .transaction(() => {
+            const existing = replay();
+            if (existing) return { existing };
+            if (!dispatch) s.capacity.checkIdle("vm", pid, taskId);
+            if (resolve(fresh).scope !== scope) return stale();
+            const expires = s.tickets.confirm(
+              session,
+              scope,
+              prompt,
+              input.ticket,
+            );
+            const lease = s.capacity.claim("vm", pid, taskId, dispatch?.id);
+            const id = Number(
+              db
+                .prepare(
+                  `INSERT INTO fixture_tests(projectId,taskId,resultId,revision,fixture,harness,digest,image,requester,requestId,receipt,"by",created,status)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Running')`,
-            )
-            .run(
+                )
+                .run(
+                  pid,
+                  taskId,
+                  input.id,
+                  input.revision,
+                  input.fixture,
+                  harness,
+                  digest,
+                  image,
+                  c.actor.id,
+                  requestId,
+                  receipt,
+                  c.actor.name,
+                  Date.now(),
+                ).lastInsertRowid,
+            );
+            jobs.claim(fresh, pid, requestId, id);
+            s.audit(
+              c,
+              "Fixture test requested",
+              String(id),
+              String(input.id),
+              "Running",
               pid,
-              taskId,
-              input.id,
-              input.revision,
-              input.fixture,
-              harness,
-              digest,
-              image,
-              c.actor.id,
-              requestId,
-              receipt,
-              c.actor.name,
-              Date.now(),
-            ).lastInsertRowid,
-        );
-        jobs.claim(c, pid, requestId, id);
-        s.audit(
-          c,
-          "Fixture test requested",
-          String(id),
-          String(input.id),
-          "Running",
-          pid,
-        );
-        return { id, expires };
-      })
-      .immediate();
+            );
+            return { id, expires, lease };
+          })
+          .immediate();
+      },
+    );
+    if (reserved.existing) return reserved.existing;
+    const { id, expires, lease } = reserved;
     const abort = new AbortController();
     active = { id, abort };
-    s.busy(true, "vm");
+
     let released = false,
       invalid = false,
       expired = false;
@@ -433,6 +464,7 @@ export function fixtureService(
       abort.abort();
     }, 84000);
     const current = (actor: Context) => {
+      lease.verify();
       const now = resolve(actor, id);
       if (
         now.scope !== scope ||
@@ -492,6 +524,7 @@ export function fixtureService(
       const actor = await s.refresh(req, c.id).catch(() => undefined);
       return db
         .transaction(() => {
+          lease.verify();
           const row = find(pid, id);
           if (!row || !["Running", "Stopping"].includes(row.status))
             return { id, status: "Discarded" };
@@ -539,6 +572,7 @@ export function fixtureService(
             status,
             pid,
           );
+          lease.release();
           return { id, status };
         })
         .immediate();
@@ -551,7 +585,7 @@ export function fixtureService(
       clearTimeout(deadline);
       clearTimeout(timer);
       active = undefined;
-      s.busy(false, "vm");
+      lease.release();
     }
   }
   return { run, history, config, occupied: () => !!active };

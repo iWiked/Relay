@@ -123,7 +123,7 @@ export function JobQueue({
   const [text, edit] = useState("");
   const [preview, show] = useState<Preview>();
   const [busy, wait] = useState(false);
-  const [inFlight, track] = useState<number>();
+  const [inFlight, track] = useState<number[]>([]);
   const heading = useRef<HTMLHeadingElement>(null);
   const endpoint = path + "/jobs";
   useEffect(() => {
@@ -142,7 +142,7 @@ export function JobQueue({
         );
         if (!live) return;
         setPage(result);
-        if (!selected) timer = setTimeout(load, inFlight ? 1000 : 4000);
+        if (!selected) timer = setTimeout(load, inFlight.length ? 1000 : 4000);
       } catch (e) {
         if (live) {
           setPage(undefined);
@@ -181,7 +181,7 @@ export function JobQueue({
     const cursor = op === "confirm" && dueOnly ? job.id + 1 : before;
     if (op === "confirm") {
       setDueOnly(false);
-      track(job.id);
+      track((ids) => [...ids, job.id]);
       update(cursor);
       announce("Starting job #" + job.id + "…");
     } else wait(true);
@@ -204,7 +204,8 @@ export function JobQueue({
           : { ...ref, op, criterion: text, ticket: preview!.ticket },
         space,
       );
-      update(cursor);
+      if (op === "confirm") reload((n) => n + 1);
+      else update(cursor);
       const label =
         job.kind === "Fixture test" && op === "confirm"
           ? " · VM test result · "
@@ -213,18 +214,18 @@ export function JobQueue({
       changed?.();
     } catch (e) {
       if (op === "confirm") {
-        update(cursor);
+        reload((n) => n + 1);
         changed?.();
       }
       report(message(e));
     } finally {
-      if (op === "confirm") track(undefined);
+      if (op === "confirm") track((ids) => ids.filter((id) => id !== job.id));
       else wait(false);
     }
   }
   async function change(
     job: JobSummary | undefined,
-    command: Change | { op: "reminders"; enabled: boolean },
+    command: Change | { op: "reminders" | "parallel"; enabled: boolean },
   ) {
     if (busy || !page) return;
     wait(true);
@@ -235,7 +236,10 @@ export function JobQueue({
         {
           ...command,
           id: job?.id,
-          revision: job?.revision ?? page.settings.revision,
+          revision:
+            command.op === "parallel"
+              ? page.capacity.revision
+              : (job?.revision ?? page.settings.revision),
         },
         space,
       );
@@ -252,9 +256,13 @@ export function JobQueue({
               ? "Job paused."
               : command.op === "resume"
                 ? "Job resumed."
-                : command.enabled
-                  ? "Project reminders enabled."
-                  : "Project reminders suspended.",
+                : command.op === "parallel"
+                  ? command.enabled
+                    ? "Parallel execution enabled."
+                    : "Parallel execution disabled. Active jobs will finish."
+                  : command.enabled
+                    ? "Project reminders enabled."
+                    : "Project reminders suspended.",
       );
     } catch (e) {
       report(message(e));
@@ -327,8 +335,8 @@ export function JobQueue({
                 ? "Only the requester with current access can prepare this step."
                 : page?.recovery
                   ? "Waiting for operator verification."
-                  : page?.busy
-                    ? "Waiting for the worker slot."
+                  : job.waitReason
+                    ? job.waitReason
                     : "Prepare a preview to check current permissions and inputs.")}
           </p>
         )}
@@ -342,7 +350,12 @@ export function JobQueue({
           {job.canPreview && (
             <button
               className="outline"
-              disabled={busy || page?.busy || !!inFlight}
+              disabled={
+                busy ||
+                !!page?.recovery ||
+                !!job.waitReason ||
+                inFlight.includes(job.id)
+              }
               onClick={() => {
                 reset();
                 select(job);
@@ -401,7 +414,7 @@ export function JobQueue({
           {job.canCancel && (
             <button
               className="text"
-              disabled={busy || (queued && inFlight === job.id)}
+              disabled={busy || (queued && inFlight.includes(job.id))}
               onClick={() => send(job, "cancel")}
             >
               Cancel job #{job.id}
@@ -553,7 +566,16 @@ export function JobQueue({
         <>
           <p role="status">
             {page.recovery ??
-              (page.busy ? "Worker slot busy" : "Worker slot available")}{" "}
+              (page.capacity.enabled && !page.capacity.exclusive
+                ? "Parallel execution · Model " +
+                  (page.capacity.model ? "busy" : "available") +
+                  " · VM " +
+                  (page.capacity.vm ? "busy" : "available")
+                : page.busy
+                  ? page.capacity.enabled
+                    ? "Waiting for the shared worker slot"
+                    : "Worker slot busy"
+                  : "Worker slot available")}{" "}
             · {open.length} active on this page
           </p>
           <div className="agentRow">
@@ -585,6 +607,33 @@ export function JobQueue({
               </button>
             )}
           </div>
+          {!taskId && page.settings.owner && (
+            <details className="workerResult">
+              <summary>
+                Parallel execution · {page.capacity.enabled ? "On" : "Off"}
+              </summary>
+              <p>
+                Allow one local model and one verified VM to run together on
+                independent tasks. Both projects must opt in. Overlap can
+                increase memory and CPU use. Existing queued previews require
+                renewal.
+              </p>
+              <button
+                className="outline"
+                disabled={busy}
+                onClick={() =>
+                  change(undefined, {
+                    op: "parallel",
+                    enabled: !page.capacity.enabled,
+                  })
+                }
+              >
+                {page.capacity.enabled
+                  ? "Disable parallel execution"
+                  : "Enable parallel execution"}
+              </button>
+            </details>
+          )}
           {!page.settings.enabled && (
             <p>
               Project reminders are suspended. Scheduled jobs wait until

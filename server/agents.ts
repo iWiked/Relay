@@ -1,4 +1,4 @@
-import { workerSlot } from "./jobs";
+import { workerSlot } from "./capacity";
 import { workerRoutes } from "./work";
 import { reviewRoutes } from "./reviews";
 import type { ReviewRequest } from "../src/reviews";
@@ -672,23 +672,23 @@ export function agentService(
       ready.texts,
     );
   }
-  // Warm-ups and generations share a single slot. Never hold SQLite open while waiting for a model.
-  const slot = workerSlot(db);
-  const { checkIdle, busy } = slot;
+  // Every model path, including warm-up, shares the same execution lease.
+  const slot = workerSlot(db, service.tasks);
   const provider = slot.guardProvider(service.provider);
   async function warmup(c: Context, pid: number, revision: number) {
     requireOwner(c, pid);
     check(c, "runAgents", pid);
-    checkIdle();
+    slot.checkIdle("model", pid);
     const ai = settings(pid);
     if (!ai.model || ai.revision !== revision) conflict();
-    busy(true);
+    const lease = slot.claim("model", pid);
     try {
       await provider.prepare(ai.model);
+      lease.verify();
       if (settings(pid).revision !== revision) conflict();
       return { ok: true };
     } finally {
-      busy(false);
+      lease.release();
     }
   }
   // Only tag and tokenizer metadata are requested before explicit consent.
@@ -733,20 +733,25 @@ export function agentService(
     pid: number,
     input: Generate,
   ) {
-    checkIdle();
     const checked =
       input.op === "generate" && input.notes
         ? await preflight(req, c, pid, input)
         : undefined;
     // Preflight can yield to another request. Reacquire the slot before reserving.
-    checkIdle();
     // Reserve once before model I/O. The automatic warm-up is part of this attempt.
-    const { ai, ready, reservation } = db.transaction(() => {
+    const { ai, ready, reservation, lease } = db.transaction(() => {
       const request = checkRequest(checked?.fresh ?? c, pid, input);
+      const lease = slot.claim(
+        "model",
+        pid,
+        input.taskId,
+        undefined,
+        input.op === "openai",
+      );
       if (input.op === "openai") {
         const reservation = cloud.reserve(c, request.scope, input.ticket);
         service.audit(c, "Model attempt", cloud.model, "", "Confirmed", pid);
-        return { ...request, reservation };
+        return { ...request, reservation, lease };
       }
       const { ai } = request;
       if (ai.used >= ai.dailyLimit)
@@ -764,9 +769,10 @@ export function agentService(
         );
       }
       reserveLocal(c, pid, ai);
-      return { ...request, reservation: undefined };
+      return { ...request, reservation: undefined, lease };
     })();
     function checkFresh(fresh: Context) {
+      lease.verify();
       if (
         fresh.actor.id !== c.actor.id ||
         fresh.actor.session !== c.actor.session
@@ -776,7 +782,6 @@ export function agentService(
       if (updated.ready.context !== ready.context) conflict();
       return updated;
     }
-    busy(true);
     try {
       let draft: Draft;
       if (reservation) {
@@ -813,10 +818,11 @@ export function agentService(
           ready.t.key,
           pid,
         );
+        lease.release();
         return saved;
       })();
     } finally {
-      busy(false);
+      lease.release();
     }
   }
 
@@ -1243,7 +1249,7 @@ export function agentService(
       refresh: service.refresh,
       settings,
       reserve: reserveLocal,
-      ...slot,
+      capacity: slot,
     },
   );
   reviewRoutes(app, db, path, {
@@ -1253,8 +1259,7 @@ export function agentService(
     refresh: service.refresh,
     provider,
     tickets: recall,
-    checkIdle,
-    busy,
+    capacity: slot,
     reserve: reserveLocal,
     audit: service.audit,
   });
@@ -1270,11 +1275,20 @@ export function agentService(
       console.error("Relay could not evaluate agent schedules.");
     }
   };
+  const pulse = setInterval(() => {
+    try {
+      slot.heartbeat();
+    } catch {
+      console.error("Relay could not renew worker leases.");
+    }
+  }, 5000);
+  pulse.unref();
   const timer = setInterval(tick, 60000);
   timer.unref();
   return {
     stop: () => {
       clearInterval(timer);
+      clearInterval(pulse);
       stopMemory();
     },
     tick,

@@ -88,7 +88,7 @@ type Services = {
     pid: number,
     parentId: number,
   ) => {
-    parent: Pick<Run, "route">;
+    parent: Pick<Run, "route" | "taskId">;
     reviewers: Candidate[];
     delegates: Candidate[];
     answer: (id: number) => ReviewAttempt["answer"];
@@ -104,8 +104,7 @@ type Services = {
   refresh: (req: Request, space: number) => Promise<Context>;
   provider: ModelProvider;
   tickets: ReturnType<typeof recallService>;
-  checkIdle: () => void;
-  busy: (running: boolean) => void;
+  capacity: import("./capacity").Capacity;
   reserve: (c: Context, pid: number, ai: AISettings) => void;
   audit: (
     c: Context,
@@ -260,6 +259,7 @@ export function reviewRoutes(
         ai,
         target,
         scope,
+        taskId: source.parent.taskId,
         source: source.parent.route,
         slots: info.slots,
         // A failed attempt also invalidates previews left open in other sessions.
@@ -317,11 +317,14 @@ export function reviewRoutes(
         return { preview };
       }
       if (local) {
-        s.checkIdle();
+        s.capacity.checkIdle("model", pid, now.taskId);
         if (now.ai.used >= now.ai.dailyLimit)
           throw new Invalid("Daily model limit reached. Try local rules.", 429);
       }
       s.tickets.confirm(session, now.confirmation, prompt, input.ticket);
+      const lease = local
+        ? s.capacity.claim("model", pid, now.taskId)
+        : undefined;
       if (local) s.reserve(actor, pid, now.ai);
       const snapshot = JSON.stringify({
         kind,
@@ -356,12 +359,13 @@ export function reviewRoutes(
         "Running",
         pid,
       );
-      return { id };
+      return { id, lease };
     })();
     if (result.preview || result.receipt) {
       res.json(result.preview ?? result.receipt);
       return;
     }
+    const lease = result.lease;
     const attemptId = result.id;
     if (!attemptId) changed();
 
@@ -370,6 +374,7 @@ export function reviewRoutes(
       reason: string | null,
       replyId: number | null = null,
     ) {
+      lease?.verify();
       const updated = db
         .prepare(
           "UPDATE agent_reviews SET status=?,reason=?,replyId=?,completed=? WHERE projectId=? AND id=? AND status='Running'",
@@ -384,16 +389,17 @@ export function reviewRoutes(
         status,
         pid,
       );
+      lease?.release();
       return { id: attemptId, status, reason, replyId };
     }
     // All provider waits occur outside transactions. Losing access invalidates the response.
     function validate(fresh: Context) {
+      lease?.verify();
       const next = build(fresh, true);
       if (next.scope !== before.scope) changed();
       return next.ready;
     }
     let validating = false;
-    if (local) s.busy(true);
     try {
       let draft: Draft | ReturnType<typeof structuralReview>;
       let fresh = actor;
@@ -442,7 +448,7 @@ export function reviewRoutes(
       if (discarded && error instanceof Invalid) throw error;
       throw new Invalid(reason, discarded ? 409 : 502);
     } finally {
-      if (local) s.busy(false);
+      lease?.release();
     }
   });
 }

@@ -9,6 +9,8 @@ export type Reminder = ReminderInput & {
   lastDue: number | null;
 };
 export type JobEvent =
+  | "Parallel execution enabled"
+  | "Parallel execution disabled"
   | JobState
   | "Scheduled"
   | "Reminder cleared"
@@ -49,6 +51,7 @@ export type JobSummary = {
   canCancel: boolean;
   paused: boolean;
   blocked: string;
+  waitReason: string;
   reminder?: Reminder;
   retryOf?: number;
   retryId?: number;
@@ -62,6 +65,13 @@ export type JobSummary = {
 export type QueuePage = {
   jobs: JobSummary[];
   busy: boolean;
+  capacity: {
+    exclusive: boolean;
+    model: boolean;
+    vm: boolean;
+    enabled: boolean;
+    revision: number;
+  };
   settings: { enabled: boolean; revision: number; owner: boolean };
   due: number;
   recovery?: string;

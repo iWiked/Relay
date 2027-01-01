@@ -28,7 +28,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
-import { snapshot, emptyFilters } from "../src/model";
+import { snapshot, emptyFilters, type Task } from "../src/model";
 import { fromTemplate, type AgentPanel } from "../src/agents";
 import { openAIConfig, type OpenAIConfig } from "../server/openai";
 import { ollama, type ModelProvider } from "../server/ai";
@@ -6622,6 +6622,7 @@ test("Worker fixture · visible managers can stop a running test even with task 
     (await manager(jobs, { ...ref, op: "schedule", reminder: null })).status,
     403,
   );
+  assert.equal((await manager(jobs, overlap())).status, 403);
   await memoryResult(manager(jobs, { ...ref, op: "pause" }));
   await memoryResult(manager(jobs, { ...ref, revision: 2, op: "resume" }));
   await memoryResult(manager(jobs, { ...ref, revision: 3, op: "cancel" }));
@@ -8686,4 +8687,412 @@ test("Worker scheduling · manual reviews and corrections consume the same draft
     assert.fail(
       "Queue offered a retry after the shared draft allowance was exhausted",
     );
+});
+async function independentStep(p: Awaited<ReturnType<typeof draftFixture>>) {
+  const response = await p.create("Independent export");
+  assert.equal(response.status, 201);
+  const parent = await response.json();
+  const plan = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, taskId: parent.id, version: 2 }),
+  );
+  const decision = await memoryResult<{ created: number[] }>(
+    p.agents({ op: "decide", runId: plan.id, approve: true }),
+  );
+  return decision.created[0];
+}
+const overlap = (enabled = true, revision = 0) => ({
+  op: "parallel",
+  enabled,
+  revision,
+});
+
+test("Worker parallel · opt-in, stale previews and a queued model completing while the guest is held", async (t) => {
+  const held = holdFixture(),
+    p = await fixtureProject(t, held.runner);
+  const q = projectQueue(p.call);
+  const taskId = await independentStep(p);
+  const model = await q.add({
+    ...p.draftInput({ taskId }),
+    op: "previewDraft",
+  });
+  const old = await q.prepare(model, "Check headers");
+  assert.equal((await q.list()).capacity.enabled, false);
+  await memoryResult(q.send(overlap()));
+  assert.equal((await q.send(overlap())).status, 409);
+  assert.equal((await q.send(old.confirm)).status, 409);
+  const vm = await q.add(p.testInput());
+  const launch = (await q.prepare(vm)).confirm;
+  const waiting = q.send(launch);
+  try {
+    await Promise.race([
+      held.started,
+      waiting.then(() => {
+        throw Error("VM never started");
+      }),
+    ]);
+    const page = await q.list();
+    assert.equal(page.capacity.vm, true);
+    assert.equal(page.capacity.exclusive, false);
+    assert.equal(page.capacity.model, false);
+    const project = await p.call("projects", {
+      name: "Other workspace project",
+    });
+    assert.equal(project.status, 201);
+    const other = "projects/" + (await project.json()).id + "/agents";
+    await memoryResult(p.call(other, aiSettings));
+    await memoryResult(p.call(other + "/work/jobs", overlap()));
+    // Task 2 belongs to the first project. The other project must validate
+    // ownership before looking up resource availability or charging a call.
+    const invalid = await p.call(other, {
+      ...p.run,
+      op: "generate",
+      settingsRevision: 1,
+      taskId: 2,
+    });
+    assert.equal(invalid.status, 409);
+    assert.equal((await memoryResult<AgentPanel>(p.call(other))).ai.used, 0);
+    const draft = page.jobs.find((j) => j.id === model.id)!;
+    assert.equal(draft.waitReason, "");
+    const ticket = await q.prepare(
+      { id: draft.id, revision: draft.revision },
+      "Check headers",
+    );
+    await memoryResult(q.send(ticket.confirm));
+    assert.equal(
+      (await q.list()).jobs.find((j) => j.id === model.id)?.state,
+      "Completed",
+    );
+    assert.equal((await q.list()).capacity.vm, true);
+    await memoryResult(q.send(overlap(false, 1)));
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+    assert.equal((await p.read()).ai.used, 2);
+  } finally {
+    held.finish();
+  }
+  await memoryResult(waiting);
+  const page = await q.list();
+  assert.equal(page.busy, false);
+  assert.equal(page.capacity.enabled, false);
+  assert.equal(page.jobs.find((j) => j.id === vm.id)?.outcome, "Passed");
+});
+
+test("Worker parallel · direct and queued paths share capacity, serial by default, with no charge on contention", async (t) => {
+  const held = holdFixture(),
+    p = await fixtureProject(t, held.runner);
+  const q = projectQueue(p.call);
+  const taskId = await independentStep(p);
+  const draft = await q.add({
+    ...p.draftInput({ taskId }),
+    op: "previewDraft",
+  });
+  const { launch } = await p.ticket();
+  const running = p.send(launch);
+  try {
+    await Promise.race([
+      held.started,
+      running.then(() => {
+        throw Error("VM never started");
+      }),
+    ]);
+    assert.match((await q.list()).jobs[0].waitReason, /shared/);
+    const ticket = await q.prepare(draft, "Check header");
+    assert.equal((await q.send(ticket.confirm)).status, 429);
+    assert.equal((await p.read()).ai.used, 1);
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+    await memoryResult(q.send(overlap()));
+    assert.equal((await q.list()).capacity.exclusive, true);
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+  } finally {
+    held.finish();
+  }
+  await memoryResult(running);
+  assert.equal((await q.list()).busy, false);
+});
+
+function slotFixture(t: TestContext) {
+  const db = new Database(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE projects(id INTEGER PRIMARY KEY);INSERT INTO projects VALUES(1),(2),(3);
+ CREATE TABLE fixture_lock(id INTEGER PRIMARY KEY,reason TEXT,since INTEGER);`);
+  const tasks = [1, 2, 3, 4, 5].map(
+    (id) =>
+      ({
+        id,
+        parentId: id === 5 ? 1 : null,
+        dependencies: id === 2 ? [1] : id === 3 ? [2] : [],
+      }) as Task,
+  );
+  const slot = workerSlot(db, () => tasks);
+  return { db, slot, tasks };
+}
+
+test("Worker parallel · task ancestry, transitive dependencies, project consent and both resource ceilings", (t) => {
+  const { slot, tasks } = slotFixture(t);
+  slot.setPolicy(1, 0, true);
+  const vm = slot.claim("vm", 1, 1);
+  // Listing uses the page's task map. A new dependency must still block the actual claim.
+  const snapshot = new Map(
+    tasks.map((task) => [task.id, { ...task, dependencies: [] }]),
+  );
+  const page = slot.availability(1, snapshot);
+  assert.equal(page.wait("model", 2), "");
+  assert.equal(page.wait("model", 3), "");
+  assert.match(page.wait("vm", 4), /VM slot/);
+  assert.throws(() => slot.claim("vm", 1, 4), /VM slot/);
+  for (const id of [1, 2, 3, 5])
+    assert.throws(() => slot.claim("model", 1, id), /related/);
+  assert.throws(() => slot.claim("model", 2, 6), /shared/);
+  slot.setPolicy(2, 0, true);
+  const model = slot.claim("model", 2, 6);
+  assert.throws(() => slot.claim("model", 1, 4), /model slot/);
+  vm.release();
+  model.verify();
+  assert.throws(() => slot.claim("vm", 2, 6), /related/);
+  model.release();
+  const first = slot.claim("model", 1, 4);
+  const second = slot.claim("vm", 1, 3);
+  first.verify();
+  second.verify();
+  first.release();
+  second.release();
+});
+
+test("Worker parallel · renewals, token fencing and stale releases cannot displace a newer reservation", (t) => {
+  const { slot, db } = slotFixture(t);
+  const old = slot.claim("model", 1, 1, 12);
+  const now = Date.now();
+  let time = now + 60000;
+  const clock = t.mock.method(Date, "now", () => time);
+  slot.heartbeat();
+  assert.equal(
+    db.prepare("SELECT heartbeat FROM worker_slot").pluck().get(),
+    time,
+  );
+  old.release();
+  const newer = slot.claim("model", 1, 1, 13);
+  assert.throws(() => old.verify(), /lease/);
+  old.release();
+  newer.verify();
+  time += 301000;
+  slot.heartbeat();
+  assert.throws(() => newer.verify(), /lease/);
+  newer.release();
+  assert.throws(() => slot.claim("vm", 1, 4), /model call/);
+  clock.mock.restore();
+});
+
+test("Worker parallel · confirmations rotate by project, honor the oldest eligible job and never wait on work", async (t) => {
+  const { slot } = slotFixture(t);
+  const compete = async () => {
+    const order: number[] = [];
+    const claims: ReturnType<typeof slot.claim>[] = [];
+    const contender = (project: number, id: number) =>
+      slot.submit("model", project, id, async () => {
+        order.push(id);
+        if (id === 1) throw Error("Stale approval");
+        claims.push(slot.claim("model", project, undefined, id));
+        return project;
+      });
+    const result = await Promise.allSettled([
+      contender(1, 6),
+      contender(2, 7),
+      contender(1, 3),
+      contender(1, 1),
+    ]);
+    assert.equal(claims.length, 1);
+    claims[0].release();
+    const winner = result.find((r) => r.status === "fulfilled");
+    assert.ok(winner && winner.status === "fulfilled");
+    return { order, project: winner.value };
+  };
+  assert.deepEqual(await compete(), { order: [1, 3, 6, 7], project: 1 });
+  assert.equal((await compete()).project, 2);
+  assert.equal((await compete()).project, 1);
+});
+
+test("Worker parallel · cancelling one resource holds its lease while the other drains independently", async (t) => {
+  const held = holdFixture();
+  const dir = mkdtempSync(join(tmpdir(), "relay-overlap-")),
+    file = join(dir, "jobs"),
+    copy = join(dir, "interrupted");
+  let release!: () => void,
+    started!: () => void,
+    calls = 0;
+  const pending = new Promise<void>((r) => (release = r)),
+    entered = new Promise<void>((r) => (started = r));
+  const p = await draftFixture(
+    t,
+    {
+      respond: async () => {
+        if (++calls === 2) {
+          started();
+          await pending;
+        }
+      },
+    },
+    file,
+    undefined,
+    held.runner,
+  );
+  t.after(() => rmSync(dir, { recursive: true }));
+  await memoryResult(p.send((await p.previewDraft()).confirm));
+  const draft = (await p.history()).history[0];
+  const q = projectQueue(p.call);
+  await memoryResult(q.send(overlap()));
+  const taskId = await independentStep(p);
+  const model = await q.add({
+    op: "previewDraft",
+    ...p.draftInput({ taskId }),
+  });
+  const vm = await q.add({
+    op: "previewTest",
+    taskId: 2,
+    id: draft.id,
+    revision: 1,
+    fixture: "csv-v1",
+    harness,
+    requestId: randomUUID(),
+  });
+  const generating = q.send((await q.prepare(model, "Keep header")).confirm);
+  try {
+    await Promise.race([
+      entered,
+      generating.then(() => {
+        throw Error("Generation never started");
+      }),
+    ]);
+    const running = q.send((await q.prepare(vm)).confirm);
+    await Promise.race([
+      held.started,
+      running.then(() => {
+        throw Error("Guest never started");
+      }),
+    ]);
+    const both = await q.list();
+    assert.ok(both.capacity.vm && both.capacity.model);
+    // Reopen a consistent snapshot with both external operations in flight.
+    const live = new Database(file, { readonly: true });
+    try {
+      await live.backup(copy);
+    } finally {
+      live.close();
+    }
+    const restarted = await start(copy, false, {}, recallModel());
+    try {
+      const recovered = await projectQueue(restarted.request).list();
+      assert.deepEqual(
+        recovered.jobs.map((j) => j.state),
+        ["Interrupted", "Interrupted"],
+      );
+      assert.equal(recovered.capacity.enabled, true);
+      assert.match(recovered.recovery!, /model call/);
+      const history = await memoryResult<WorkerActivity>(
+        restarted.request(workerPath + "?taskId=2"),
+      );
+      assert.match(history.testing.reason!, /cleanup/);
+      assert.equal(
+        (
+          await restarted.request("projects/1/agents", {
+            op: "warmup",
+            settingsRevision: 1,
+          })
+        ).status,
+        409,
+      );
+      assert.equal(calls, 2);
+    } finally {
+      restarted.stop();
+    }
+    await memoryResult(q.send({ ...model, op: "cancel", revision: 2 }));
+    await memoryResult(q.send({ ...vm, op: "cancel", revision: 2 }));
+    assert.equal(
+      (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+      429,
+    );
+    assert.equal((await q.list()).jobs[0].state, "Stopping");
+    held.finish();
+    await memoryResult(running);
+    const one = await q.list();
+    assert.equal(one.capacity.vm, false);
+    assert.equal(one.capacity.model, true);
+  } finally {
+    held.finish();
+    release();
+  }
+  await memoryResult(generating);
+  assert.deepEqual(
+    (await q.list()).jobs.map((j) => j.state),
+    ["Cancelled", "Cancelled"],
+  );
+  assert.equal((await q.list()).busy, false);
+});
+
+test("Worker parallel · upgrades preserve the previous single-slot recovery lock", (t) => {
+  const db = new Database(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE projects(id INTEGER PRIMARY KEY);CREATE TABLE fixture_lock(id INTEGER PRIMARY KEY,reason TEXT,since INTEGER);
+ CREATE TABLE worker_slot(id INTEGER PRIMARY KEY CHECK(id=1),resource TEXT NOT NULL,since INTEGER NOT NULL);
+ INSERT INTO worker_slot VALUES(1,'model',9999999999999)`);
+  const slot = workerSlot(db);
+  assert.throws(() => slot.checkIdle(), /model call/);
+  assert.equal(
+    db.prepare("SELECT resource FROM worker_slot").pluck().get(),
+    "model",
+  );
+});
+
+test("Worker parallel · a stale model response cannot publish evidence or clear a replacement lease", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-late-")),
+    file = join(dir, "jobs");
+  const p = await briefFixture(
+    t,
+    {
+      respond: async () => {
+        const other = new Database(file);
+        try {
+          assert.equal(
+            other
+              .prepare(
+                "UPDATE worker_slot SET owner='other',token='replacement' WHERE resource='model'",
+              )
+              .run().changes,
+            1,
+          );
+        } finally {
+          other.close();
+        }
+      },
+    },
+    undefined,
+    file,
+  );
+  const db = new Database(file, { readonly: true });
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const q = projectQueue(p.call);
+  await memoryResult(q.send(overlap()));
+  const job = await q.add({ ...p.input(), op: "previewBrief" });
+  const { confirm } = await q.prepare(job, "Collect evidence");
+  assert.equal((await q.send(confirm)).status, 409);
+  assert.equal(
+    db.prepare("SELECT token FROM worker_slot").pluck().get(),
+    "replacement",
+  );
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_checklists").pluck().get(),
+    0,
+  );
+  assert.equal((await q.list()).jobs[0].state, "Running");
+  assert.match((await q.list()).recovery!, /model call/);
 });
