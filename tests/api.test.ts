@@ -9435,7 +9435,10 @@ test("Worker overlay · scoped beyond the first page, no queued text or unrelate
 if (!process.env.CI && process.env.RELAY_LIVE_OVERLAP === "1") {
   test("Live overlap · synthetic Ollama and verified offline CSV guest", async (t) => {
     const { localRunner } = await import("../server/runner");
-    const machine = localRunner(process.env.RELAY_FIXTURE_IMAGE);
+    const machine = localRunner(
+      process.env.RELAY_FIXTURE_IMAGE,
+      process.env.RELAY_FIXTURE_PROFILE,
+    );
     assert.ok(machine, "A verified fixture image is required");
     const { freemem, totalmem } = await import("node:os");
     const now = () => Math.round(performance.now());
@@ -9576,6 +9579,38 @@ async function activityFixture(t: TestContext) {
     memoryResult<ActivityData>(p.call(activityPath + query));
   return { p, q, db, get };
 }
+
+test("Worker queue · retry links stay on the same task and event histories stay on the page", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  const first = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  await memoryResult(q.send({ ...first, op: "cancel" }));
+  assert.equal((await q.list()).jobs[0].canRetry, true);
+  const other = await q.add({ ...p.input({ taskId: 3 }), op: "previewBrief" });
+  db.prepare("UPDATE worker_jobs SET retryOf=? WHERE id=?").run(
+    first.id,
+    other.id,
+  );
+  const { jobs } = await q.list();
+  assert.equal(jobs[1].canRetry, false);
+  assert.deepEqual(
+    jobs.map((j) => [j.id, j.retryId, j.retryOf]),
+    [
+      [other.id, undefined, undefined],
+      [first.id, undefined, undefined],
+    ],
+  );
+  assert.deepEqual(
+    jobs.map((j) => j.events.map((e) => e.state)),
+    [["Queued"], ["Queued", "Cancelled"]],
+  );
+  const filtered = await memoryResult<QueuePage>(
+    p.call(jobsPath + "?before=" + other.id + "&taskId=2&group=history"),
+  );
+  assert.deepEqual(filtered.jobs, [jobs[1]]);
+});
 
 test("Worker activity · read-only current jobs leave an overdue reminder, quotas and audit unchanged", async (t) => {
   const { p, q, db, get } = await activityFixture(t);
@@ -10284,6 +10319,22 @@ test("Activity diagnostics · upgrades populated history without inferring from 
   const a = await start(file, false, {}, recallModel());
   try {
     const legacy = await diagnosis(a.request, job.id);
+    const queue = await projectQueue(a.request).list();
+    const history = await memoryResult<WorkerActivity>(
+      a.request(workerPath + "?taskId=2"),
+    );
+    const trace = await memoryResult<LiveTrace>(
+      a.request(
+        workerPath + "/trace?runId=" + queue.jobs[0].runId + "&view=live",
+      ),
+    );
+    assert.equal(queue.jobs[0].outcome, "Details unavailable.");
+    assert.equal(history.attempts[0].reason, "Details unavailable.");
+    assert.equal(trace.jobs[0].outcome, "Details unavailable.");
+    assert.doesNotMatch(
+      JSON.stringify([queue, history, trace]),
+      /legacy-private-canary/,
+    );
     assert.equal(legacy.job.state, "Failed");
     assert.equal(legacy.job.diagnostic, null);
     assert.deepEqual(legacy.events, detail.events);

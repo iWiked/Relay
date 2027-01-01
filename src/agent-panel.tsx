@@ -40,7 +40,6 @@ import { AgentEditor, type AgentDialog } from "./agent-editor";
 import { message, request, type Management } from "./session";
 import type { Project, Task, Workspace } from "./model";
 import type { Change } from "./editor";
-import "./agents.css";
 
 type Props = {
   refreshWorkspace: () => Promise<void>;

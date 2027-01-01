@@ -35,3 +35,15 @@ Inspect all four checks printed by the verifier. Only after they succeed, set `R
 ## Verification record
 
 On the development host, Ubuntu 24.04 under WSL used QEMU 8.2.2 with a 6.8.0-155 guest kernel. The operator check observed one CPU, 1,007,140,864 bytes of guest-visible memory, a 33,554,432-byte scratch volume, only loopback and only the root, proc, sys and temporary mounts. The harness reported zero environment entries, read-only source and UID 65534. The controller confirmed process removal after normal completion, rejection of an undeclared assignment under strict module semantics, invalid Unicode output and interruption. A separate synthetic Relay API run passed all four cases and left the decision pending. A running synthetic loop was cancelled and reaped. CI uses a simulated adapter. Each target machine must produce its own `verified.json` evidence.
+
+## Optional serial profile
+
+The default `pc` profile keeps its original image pin. For this diskless, serial-only exercise, the optional `serial` profile skips PCI and ACPI discovery at Linux boot. It uses the same QEMU machine, guest image, sandbox, resource limits, guest checks, exclusive lock and cleanup latch. Each job still gets a fresh VM. This profile is specific to the CSV fixture.
+
+After building the image, stop dispatching jobs and run one verification at a time from the trusted checkout in Ubuntu. Both verification commands use the same staging filename. The serial profile writes a separate `verified-serial.json`.
+
+```bash
+python3 -I -B scripts/fixture/serial.py --verify
+```
+
+Check all four receipts. Set `RELAY_FIXTURE_PROFILE=serial` and `RELAY_FIXTURE_IMAGE` to the new pin together in the server environment before starting Relay. A missing or mismatched pin or unknown profile leaves testing disabled. Reverify after changing the profile, checkout line endings, controller or guest files. To revert, unset the profile and restore the original PC pin. Never switch profiles to clear a cleanup warning.

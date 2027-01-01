@@ -1,9 +1,15 @@
 import { Gate, Account, type Panel } from "./account";
-import { Administration } from "./administration";
 import { type Session, type Management, request } from "./session";
 import { Building2, ChevronsUpDown } from "lucide-react";
 import "./access.css";
-import { useEffect, useState } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   PanelLeft,
@@ -20,14 +26,59 @@ import "@fontsource-variable/inter/index.css";
 import "./style.css";
 import "./dialog.css";
 import "./planning.css";
-import { Agents } from "./agent-panel";
+import "./agents.css";
 import { WorkspaceTools } from "./workspace-tools";
 import { snapshot, type Project, type Task, type Workspace } from "./model";
 import { Avatar, Modal, ProjectIcon } from "./ui";
 import { Tasks, Summary } from "./views";
-import { ProjectEditor, Editor, type Change, type Edit } from "./editor";
+import type { Change, Edit } from "./editor";
 
 import { ProjectEntry, tabs } from "./project-menu";
+
+const Agents = lazy(() =>
+  import("./agent-panel").then((m) => ({ default: m.Agents })),
+);
+const Administration = lazy(() =>
+  import("./administration").then((m) => ({ default: m.Administration })),
+);
+const Editor = lazy(() =>
+  import("./editor").then((m) => ({ default: m.Editor })),
+);
+const ProjectEditor = lazy(() =>
+  import("./editor").then((m) => ({ default: m.ProjectEditor })),
+);
+
+class Feature extends Component<{ children: ReactNode; close?: () => void }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    const { close, children } = this.props;
+    const message = this.state.failed ? (
+      <p className="stack" role="alert">
+        Relay couldn't open this view. Check your connection and reload the
+        page.
+      </p>
+    ) : (
+      <p className="stack" role="status">
+        Loading…
+      </p>
+    );
+    const fallback = close ? (
+      <Modal title="Relay" close={close}>
+        {message}
+      </Modal>
+    ) : (
+      message
+    );
+    return this.state.failed ? (
+      fallback
+    ) : (
+      <Suspense fallback={fallback}>{children}</Suspense>
+    );
+  }
+}
 
 type Page = (typeof tabs)[number][0] | "Home" | "My tasks";
 type Dialog =
@@ -477,28 +528,36 @@ function App({ s }: { s: Session }) {
               </div>
             </>
           ) : page === "Agents" ? (
-            <Agents
-              key={
-                project.id + ":" + (agentTask ?? "") + ":" + (workerTrace ?? "")
-              }
-              traceId={workerTrace}
-              refreshWorkspace={async () => {
-                setBusy(true);
-                try {
-                  setData(await load(space));
-                } catch (e) {
-                  report(
-                    e instanceof Error ? e.message : "Unable to refresh Relay.",
-                  );
-                } finally {
-                  setBusy(false);
+            <Feature>
+              <Agents
+                key={
+                  project.id +
+                  ":" +
+                  (agentTask ?? "") +
+                  ":" +
+                  (workerTrace ?? "")
                 }
-              }}
-              {...{ space, org, data, project, change, error, open }}
-              taskId={agentTask}
-              clear={() => report("")}
-              busy={busy || needsRefresh}
-            />
+                traceId={workerTrace}
+                refreshWorkspace={async () => {
+                  setBusy(true);
+                  try {
+                    setData(await load(space));
+                  } catch (e) {
+                    report(
+                      e instanceof Error
+                        ? e.message
+                        : "Unable to refresh Relay.",
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                {...{ space, org, data, project, change, error, open }}
+                taskId={agentTask}
+                clear={() => report("")}
+                busy={busy || needsRefresh}
+              />
+            </Feature>
           ) : page === "Summary" ? (
             <>
               <p className="objective">{project.goal}</p>
@@ -534,45 +593,49 @@ function App({ s }: { s: Session }) {
       </main>
       {panel &&
         (panel === "Organization" ? (
-          <Administration s={{ ...s, org }} data={data} close={closePanel} />
+          <Feature close={closePanel}>
+            <Administration s={{ ...s, org }} data={data} close={closePanel} />
+          </Feature>
         ) : (
           <Account s={s} mode={panel} close={closePanel} />
         ))}
       {dialog?.type === "project" && (
-        <ProjectEditor
-          org={org}
-          project={dialog.project}
-          busy={busy}
-          error={error}
-          close={close}
-          save={async (name, goal, access, columns) => {
-            const p = dialog.project;
-            const result = await change(
-              p ? "projects/" + p.id : "projects",
-              p
-                ? { name, goal, columns, revision: p.revision }
-                : { name, goal, ...access },
-              p ? "PATCH" : "POST",
-            );
-            if (
-              result &&
-              typeof result === "object" &&
-              "id" in result &&
-              typeof result.id === "number"
-            ) {
-              if (p) close();
-              else go("Board", result.id);
-              if (!p)
-                try {
-                  setOrg(
-                    await request<Management>("management", undefined, space),
-                  );
-                } catch (e) {
-                  report("Project saved. Reload to refresh access settings.");
-                }
-            }
-          }}
-        />
+        <Feature close={close}>
+          <ProjectEditor
+            org={org}
+            project={dialog.project}
+            busy={busy}
+            error={error}
+            close={close}
+            save={async (name, goal, access, columns) => {
+              const p = dialog.project;
+              const result = await change(
+                p ? "projects/" + p.id : "projects",
+                p
+                  ? { name, goal, columns, revision: p.revision }
+                  : { name, goal, ...access },
+                p ? "PATCH" : "POST",
+              );
+              if (
+                result &&
+                typeof result === "object" &&
+                "id" in result &&
+                typeof result.id === "number"
+              ) {
+                if (p) close();
+                else go("Board", result.id);
+                if (!p)
+                  try {
+                    setOrg(
+                      await request<Management>("management", undefined, space),
+                    );
+                  } catch (e) {
+                    report("Project saved. Reload to refresh access settings.");
+                  }
+              }
+            }}
+          />
+        </Feature>
       )}
       {dialog?.type === "task" &&
         (!editProject ? (
@@ -582,23 +645,25 @@ function App({ s }: { s: Session }) {
             </p>
           </Modal>
         ) : (
-          <Editor
-            key={dialog.edit.task?.id ?? "new"}
-            project={editProject}
-            data={data}
-            s={s}
-            edit={dialog.edit}
-            plan={(task, traceId) => {
-              go("Agents", task.projectId);
-              targetTask(task.id);
-              traceWorker(traceId);
-            }}
-            open={open}
-            close={close}
-            change={change}
-            busy={busy}
-            error={error}
-          />
+          <Feature close={close}>
+            <Editor
+              key={dialog.edit.task?.id ?? "new"}
+              project={editProject}
+              data={data}
+              s={s}
+              edit={dialog.edit}
+              plan={(task, traceId) => {
+                go("Agents", task.projectId);
+                targetTask(task.id);
+                traceWorker(traceId);
+              }}
+              open={open}
+              close={close}
+              change={change}
+              busy={busy}
+              error={error}
+            />
+          </Feature>
         ))}
       {needsRefresh && (
         <Modal title="Changes saved">

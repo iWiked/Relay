@@ -40,9 +40,20 @@ const reply = z.union([
     ]),
   }),
 ]);
-export function localRunner(pin: string | undefined): Runner | undefined {
+export function localRunner(
+  pin: string | undefined,
+  profile = "pc",
+): Runner | undefined {
   if (!pin || !/^[a-f0-9]{64}$/.test(pin)) return;
-  const args = ["-I", "scripts/fixture/runner.py", pin];
+  if (profile !== "pc" && profile !== "serial") {
+    console.warn("Unknown fixture profile. Testing remains disabled.");
+    return;
+  }
+  const script =
+    profile === "serial"
+      ? "scripts/fixture/serial.py"
+      : "scripts/fixture/runner.py";
+  const args = ["-I", "-B", script, pin];
   const windows = process.platform === "win32";
   const executable = windows
     ? resolve(process.env.SystemRoot ?? "C:/Windows", "System32", "wsl.exe")

@@ -1,3 +1,4 @@
+import { publicOutcome } from "./worker-messages";
 import type { Request } from "express";
 import { CapacityBusy, type Resource } from "./capacity";
 import {
@@ -134,6 +135,8 @@ export function jobService(
  created INTEGER NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,
  attemptId INTEGER,outcome TEXT NOT NULL DEFAULT '',UNIQUE(projectId,requestId));
  CREATE INDEX IF NOT EXISTS jobs_run ON worker_jobs(projectId,runId,taskId,id);
+ CREATE INDEX IF NOT EXISTS jobs_page ON worker_jobs(projectId,id);
+ CREATE INDEX IF NOT EXISTS jobs_task_page ON worker_jobs(projectId,taskId,id);
  CREATE INDEX IF NOT EXISTS jobs_project ON worker_jobs(projectId,state,id);
  CREATE TABLE IF NOT EXISTS worker_job_events(
  jobId INTEGER NOT NULL REFERENCES worker_jobs(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
@@ -182,12 +185,28 @@ export function jobService(
   const read = (pid: number, key: string) =>
     byRequest.get(pid, key) as Row | undefined;
 
-  const reminder = (job: number) =>
-    db
-      .prepare(
-        "SELECT local,zone,repeat,firstDue,nextDue,lastDue FROM worker_schedules WHERE jobId=?",
-      )
-      .get(job) as Reminder | undefined;
+  const schedule = db.prepare(
+    "SELECT local,zone,repeat,firstDue,nextDue,lastDue FROM worker_schedules WHERE jobId=?",
+  );
+  const reminder = (job: number) => schedule.get(job) as Reminder | undefined;
+
+  // Scoped to one synchronous read or scheduler pass. A later dispatch must
+  // always resolve the current task links and permissions again.
+  function dependencies(pid: number, tasks: Map<number, Task>) {
+    const cache = new Map<number, ReturnType<typeof blocker>>();
+    return (taskId: number) => {
+      let result = cache.get(taskId);
+      if (!result) {
+        result = blocker(pid, taskId, tasks);
+        cache.set(taskId, result);
+      }
+      return result;
+    };
+  }
+  type Snapshot = {
+    tasks: Map<number, Task>;
+    dependency: ReturnType<typeof dependencies>;
+  };
   function policy(pid: number) {
     const saved = db
       .prepare(
@@ -211,6 +230,7 @@ export function jobService(
     pid: number | null,
     jobId: number | null = null,
     at = Date.now(),
+    current?: Snapshot,
   ) {
     const transactional = db.inTransaction;
     try {
@@ -225,10 +245,11 @@ export function jobService(
       })[];
       let group: ReturnType<typeof snapshot> | undefined;
       function snapshot(project: number) {
-        const tasks = new Map(s.tasks(project).map((t) => [t.id, t]));
+        const tasks =
+          current?.tasks ?? new Map(s.tasks(project).map((t) => [t.id, t]));
         return {
           project,
-          tasks,
+          dependency: current?.dependency ?? dependencies(project, tasks),
           enabled: policy(project).enabled,
           recovering: s.capacity.recovery(),
           ...s.capacity.availability(project, tasks),
@@ -243,7 +264,7 @@ export function jobService(
           ? "paused"
           : future
             ? "scheduled"
-            : blocker(row.projectId, row.taskId, group.tasks).waiting
+            : group.dependency(row.taskId).waiting
               ? "blocked"
               : "ready";
         const resource = row.kind === "Fixture test" ? "vm" : "model";
@@ -353,32 +374,34 @@ export function jobService(
   }
   // Advance reminders and record each wake-up atomically. This path has no
   // access to a provider, credentials, preview tickets or execution methods.
-  const tick = db.transaction((pid: number | null = null) => {
-    const now = Date.now();
-    const due = db
-      .prepare(
-        `SELECT j.id,j.revision,s.local,s.zone,s.repeat FROM worker_schedules s
+  const tick = db.transaction(
+    (pid: number | null = null, current?: Snapshot) => {
+      const now = Date.now();
+      const due = db
+        .prepare(
+          `SELECT j.id,j.revision,s.local,s.zone,s.repeat FROM worker_schedules s
     JOIN worker_jobs j ON j.id=s.jobId
     LEFT JOIN worker_schedule_policy p ON p.projectId=j.projectId
     WHERE s.nextDue<=? AND j.state='Queued' AND j.paused=0 AND COALESCE(p.enabled,1)=1
     AND (? IS NULL OR j.projectId=?)`,
-      )
-      .all(now, pid, pid) as (ReminderInput & {
-      id: number;
-      revision: number;
-    })[];
-    for (const row of due) {
-      const { lastDue, nextDue } = advanceReminder(row, now);
-      db.prepare(
-        "UPDATE worker_schedules SET lastDue=?,nextDue=? WHERE jobId=?",
-      ).run(lastDue, nextDue, row.id);
-      db.prepare("UPDATE worker_jobs SET revision=revision+1 WHERE id=?").run(
-        row.id,
-      );
-      event.run(row.id, row.revision + 1, "Reminder due", "Relay", now);
-    }
-    sample(pid, null, now);
-  });
+        )
+        .all(now, pid, pid) as (ReminderInput & {
+        id: number;
+        revision: number;
+      })[];
+      for (const row of due) {
+        const { lastDue, nextDue } = advanceReminder(row, now);
+        db.prepare(
+          "UPDATE worker_schedules SET lastDue=?,nextDue=? WHERE jobId=?",
+        ).run(lastDue, nextDue, row.id);
+        db.prepare("UPDATE worker_jobs SET revision=revision+1 WHERE id=?").run(
+          row.id,
+        );
+        event.run(row.id, row.revision + 1, "Reminder due", "Relay", now);
+      }
+      sample(pid, null, now, current);
+    },
+  );
   function changePolicy(
     c: Context,
     pid: number,
@@ -434,9 +457,10 @@ export function jobService(
     }
     return input;
   }
-  const child = (id: number) =>
-    db.prepare("SELECT id FROM worker_jobs WHERE retryOf=?").pluck().get(id) as
-      number | undefined;
+  const retry = db
+    .prepare("SELECT id FROM worker_jobs WHERE retryOf=?")
+    .pluck();
+  const child = (id: number) => retry.get(id) as number | undefined;
 
   // Startup is single-server. Existing worker services reconcile attempts and
   // the VM latch. Queued intentions survive, but execution is never replayed.
@@ -669,21 +693,21 @@ export function jobService(
     transition(c, pid, row, state, attempt, outcome, state, diagnostic);
   }
 
-  function queueState(pid: number, enabled: boolean, tasks: Map<number, Task>) {
+  function queueState(
+    pid: number,
+    enabled: boolean,
+    tasks: Map<number, Task>,
+    dependency = dependencies(pid, tasks),
+  ) {
     const { capacity, wait } = s.capacity.availability(pid, tasks);
     const { recovery, recoveryResources } = s.capacity.recoveryState();
-    const blockers = new Map<number, string>();
     function details(
       row: Pick<Row, "id" | "state" | "taskId" | "kind" | "paused">,
     ) {
       const queued = row.state === "Queued";
       const when = queued ? reminder(row.id) : undefined;
       let blocked = queued ? hold(row, when, enabled) : "";
-      if (queued && !blocked) {
-        if (!blockers.has(row.taskId))
-          blockers.set(row.taskId, blocker(pid, row.taskId, tasks).reason);
-        blocked = blockers.get(row.taskId)!;
-      }
+      if (queued && !blocked) blocked = dependency(row.taskId).reason;
       return {
         paused: !!row.paused,
         blocked,
@@ -711,8 +735,9 @@ export function jobService(
     steps: { taskId: number }[],
     tasks: Map<number, Task>,
   ): GraphJob[] {
-    tick.immediate(pid);
-    const { details } = queueState(pid, policy(pid).enabled, tasks);
+    const dependency = dependencies(pid, tasks);
+    tick.immediate(pid, { tasks, dependency });
+    const { details } = queueState(pid, policy(pid).enabled, tasks, dependency);
     const ids = new Set(steps.map((step) => step.taskId));
     const rows = db
       .prepare(
@@ -738,13 +763,16 @@ export function jobService(
           kind,
           state,
           attemptId,
-          outcome,
+          outcome: publicOutcome(outcome, kind === "Fixture test"),
           status: jobStatus({ state, ...info }),
           reason: info.blocked || info.waitReason,
         };
       });
   }
 
+  const pageEvents = db.prepare(
+    'SELECT jobId,state,"by",created FROM worker_job_events WHERE jobId IN (SELECT value FROM json_each(?)) ORDER BY jobId,revision',
+  );
   function list(
     c: Context,
     pid: number,
@@ -752,16 +780,18 @@ export function jobService(
     eligible: (input: Input) => boolean,
   ): QueuePage {
     const manage = s.access(c, pid);
-    tick.immediate(pid);
+    const tasks = new Map(s.tasks(pid).map((t) => [t.id, t]));
+    const dependency = dependencies(pid, tasks);
+    tick.immediate(pid, { tasks, dependency });
     const settings = policy(pid);
     const assign = (["runAgents", "editTasks"] as const).every(
       (k) => inspect(c.org, c.me, k, String(pid)).allow,
     );
-    const tasks = new Map(s.tasks(pid).map((t) => [t.id, t]));
     const { capacity, recovery, details } = queueState(
       pid,
       settings.enabled,
       tasks,
+      dependency,
     );
     const groupSql = query.group
       ? {
@@ -781,18 +811,32 @@ export function jobService(
       : 0;
     const rows = db
       .prepare(
-        `SELECT * FROM worker_jobs WHERE projectId=@pid AND (@task IS NULL OR taskId=@task)
-    AND (@before IS NULL OR id<@before) ${groupSql} ${query.due ? (settings.enabled ? "AND " + dueSql : "AND 0") : ""} ORDER BY id DESC LIMIT 31`,
+        `SELECT j.*,
+      EXISTS(SELECT 1 FROM worker_jobs c WHERE c.retryOf=j.id) AS hasChild,
+      (SELECT r.id FROM worker_jobs r WHERE r.retryOf=j.id AND r.projectId=j.projectId AND r.runId=j.runId AND r.taskId=j.taskId) AS retryId,
+      (SELECT p.id FROM worker_jobs p WHERE p.id=j.retryOf AND p.projectId=j.projectId AND p.runId=j.runId AND p.taskId=j.taskId) AS parentId
+    FROM worker_jobs j WHERE projectId=@pid ${query.taskId ? "AND taskId=@task" : ""}
+    ${query.before ? "AND id<@before" : ""} ${groupSql} ${query.due ? (settings.enabled ? "AND " + dueSql : "AND 0") : ""} ORDER BY id DESC LIMIT 31`,
       )
       .all({
         pid,
         task: query.taskId ?? null,
         before: query.before ?? null,
-      }) as Row[];
-    const events = db.prepare(
-      'SELECT state,"by",created FROM worker_job_events WHERE jobId=? ORDER BY revision',
-    );
-    const jobs = rows.slice(0, 30).map((row): JobSummary => {
+      }) as (Row & {
+      retryId: number | null;
+      parentId: number | null;
+      hasChild: number;
+    })[];
+    const page = rows.slice(0, 30);
+    const events = new Map<number, JobSummary["events"]>();
+    for (const { jobId, ...event } of pageEvents.all(
+      JSON.stringify(page.map((row) => row.id)),
+    ) as (JobSummary["events"][number] & { jobId: number })[]) {
+      const history = events.get(jobId);
+      if (history) history.push(event);
+      else events.set(jobId, [event]);
+    }
+    const jobs = page.map((row): JobSummary => {
       const {
         id,
         taskId,
@@ -815,14 +859,15 @@ export function jobService(
         assign &&
         (manage || kind === "Research brief" || kind === "Code draft");
       const info = details(row);
-      const retryId = child(row.id);
+      const retryId = row.retryId ?? undefined;
       return {
         ...info,
-        retryOf: row.retryOf ?? undefined,
+        retryOf: row.parentId ?? undefined,
         retryId,
         canRetry:
           canRun &&
-          !retryId &&
+          // Even an out-of-scope child occupies the unique retry slot.
+          !row.hasChild &&
           !recovery &&
           retryable(row) &&
           (row.state !== "Cancelled" || !s.capacity.draining(pid, row.id)) &&
@@ -837,12 +882,12 @@ export function jobService(
         agent,
         by,
         state,
-        outcome,
+        outcome: publicOutcome(outcome, kind === "Fixture test"),
         created,
         attemptId,
         title: task ? task.key + " · " + task.title : "Unavailable subtask",
         needsText: !!row.needsText,
-        events: events.all(id) as JobSummary["events"],
+        events: events.get(id) ?? [],
         canPreview: queued && canRun && !info.blocked,
         canCancel:
           (state === "Queued" || state === "Running") &&

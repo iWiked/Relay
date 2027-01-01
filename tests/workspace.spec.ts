@@ -3187,3 +3187,24 @@ test("Activity waits · job and project show observed queue time with mobile lab
     page.getByRole("region", { name: "Queue time breakdown" }),
   ).toContainText("1 finished job");
 });
+
+test("Workspace loads editors on demand and handles a missing chunk", async ({
+  page,
+}) => {
+  let requests = 0;
+  await page.route(/\/assets\/editor-[^/]+\.js$/, (route) => {
+    requests++;
+    return route.abort();
+  });
+  await page.goto("/");
+  const create = page.getByRole("button", { name: "New project", exact: true });
+  await expect(create).toBeVisible();
+  expect(requests).toBe(0);
+  await create.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("alert")).toContainText("reload the page");
+  expect(requests).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(create).toBeVisible();
+});

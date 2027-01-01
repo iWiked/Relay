@@ -120,6 +120,8 @@ Use the [worker queue](docs/phase-4.5.1.md) to save a model or VM step for fresh
 
 The [worker activity API](docs/phase-4.6.1.md) provides read-only execution history, plan overlap and performance metrics for queued jobs. Open [Agents → Activity](docs/phase-4.6.2.md) for timelines and job details. The [job inspector](docs/phase-4.6.3.md) explains failed executions, test verdicts and current recovery requirements. [Queue timing](docs/phase-4.6.4.md) separates pauses, schedules, prerequisites, matched previews, estimated contention and unknown time.
 
+See the [Phase 4 audit and performance measurements](docs/phase-4-audit.md) for queue, client loading and optional VM profile changes.
+
 ## Verify locally
 
 Every push runs [Relay CI](.github/workflows/ci.yml) on Ubuntu 24.04 with Node 24. After a successful build, both suites run even if the API tests fail. A failed step fails the job. Check the badge above for the latest result on `main`.

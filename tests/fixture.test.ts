@@ -25,6 +25,7 @@ test("Worker fixture · non-text, oversized and forged reports are rejected", ()
   );
   assert.equal(localRunner(undefined), undefined);
   assert.equal(localRunner("unapproved"), undefined);
+  assert.equal(localRunner("a".repeat(64), "../runner"), undefined);
 });
 
 test("CSV reliability · guidance uses only known failed cases and never echoes arbitrary text", () => {

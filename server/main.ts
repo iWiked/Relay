@@ -58,7 +58,10 @@ const store = await workspace(
           return { outputs: ["Name,City", "invalid", "invalid", "invalid"] };
         },
       }
-    : localRunner(process.env.RELAY_FIXTURE_IMAGE),
+    : localRunner(
+        process.env.RELAY_FIXTURE_IMAGE,
+        process.env.RELAY_FIXTURE_PROFILE,
+      ),
 );
 if (testing) {
   seed(store);

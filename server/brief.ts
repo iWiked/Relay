@@ -1,3 +1,4 @@
+import { failureReason, publicOutcome } from "./worker-messages";
 import type { ModelFailure } from "../src/diagnostics";
 import type { Jobs, Dispatch } from "./jobs";
 import { replacement } from "./draft";
@@ -54,29 +55,6 @@ function stale(): never {
     "Worker inputs changed or expired. Refresh worker activity and preview again.",
     409,
   );
-}
-
-function failureReason(code: ModelFailure | undefined, input: BriefInput) {
-  switch (code) {
-    case undefined:
-      return "Access or context changed, or the preview expired. No result saved.";
-    case "model_timeout":
-      return "Ollama timed out. No result saved. Check the worker slot before retrying.";
-    case "model_connection_lost":
-      return "Lost the Ollama connection. No result saved. Check the worker slot before retrying.";
-    case "model_unavailable":
-      return "The model request failed. Check Ollama and the selected model.";
-    case "model_repeated_correction":
-      return "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance.";
-    case "model_invalid_response":
-      if (input.reviewTarget)
-        return "Ollama did not return a valid draft review. Check the model and preview again.";
-      if (input.correction)
-        return "Ollama did not return a valid replacement. Check the file format and size before trying again.";
-      if (input.fixtureVersion)
-        return "Ollama did not return a valid CSV file. Request one replacement under 6 KiB.";
-      return "Ollama did not return a valid brief. Check the model or shorten the request.";
-  }
 }
 
 export function briefService(
@@ -193,7 +171,7 @@ export function briefService(
       finished: r.finished,
       attempt: r.attempt,
       status: r.status,
-      reason: r.reason,
+      reason: publicOutcome(r.reason),
       retryOf: r.retryOf,
       resultId: r.resultId,
       notes: JSON.parse(r.notes),
