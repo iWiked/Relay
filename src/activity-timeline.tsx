@@ -1,3 +1,4 @@
+import { explanation } from "./activity-diagnostics";
 import {
   elapsed,
   resources,
@@ -121,6 +122,7 @@ function label(row: Row, now: number) {
           {elapsed(ms)} {row.active ? "elapsed" : "total"}
         </small>
         {row.reason && <small>{row.reason}</small>}
+        {row.state === "Failed" && <small>{explanation(row)?.[0]}</small>}
       </span>
     </>
   );

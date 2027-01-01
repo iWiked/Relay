@@ -1,3 +1,4 @@
+import { recordedDiagnostic } from "../src/diagnostics";
 import type Database from "better-sqlite3";
 import type { JobKind, JobState } from "../src/jobs";
 import { modelKinds, verdicts } from "../src/activity-options";
@@ -21,6 +22,7 @@ type RecordRow = {
   test: number | null;
   result: number | null;
   verdict: string | null;
+  diagnostic: string | null;
   started: number | null;
   ended: number | null;
   eventCount: number;
@@ -73,7 +75,7 @@ export function records(
       ${query.taskId === undefined ? "" : "AND j.taskId=@task"}
       AND (@worker IS NULL OR j.agent=@worker) AND (@kind IS NULL OR j.kind=@kind)
   ), scoped AS (
-    SELECT j.id,j.taskId,j.runId,w.step,j.kind,j.agent,j."by",j.created,j.revision,j.state,j.paused,
+    SELECT j.id,j.taskId,j.runId,w.step,j.kind,j.agent,j."by",j.created,j.revision,j.state,j.paused,j.diagnostic,
       parent.id AS retryOf,child.id AS retryId,
       b.id AS attempt,f.id AS test,f.status AS verdict,h.id AS result,c.ended
     ${binding}
@@ -175,6 +177,7 @@ function project(record: RecordRow) {
     retryId,
     resource,
     verdict,
+    diagnostic: recordedDiagnostic(state, resource, record.diagnostic, verdict),
     evidence,
     active,
     paused: !!paused,

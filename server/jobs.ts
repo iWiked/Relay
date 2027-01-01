@@ -1,4 +1,9 @@
 export { workerSlot } from "./capacity";
+import {
+  diagnosticCodes,
+  stateDiagnostic,
+  type Diagnostic,
+} from "../src/diagnostics";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -93,6 +98,16 @@ function changed(): never {
   );
 }
 
+export function restoreHandoff(input: BriefInput, activity: WorkerActivity) {
+  const ref = input.handoff;
+  if (!ref) return;
+  const source = activity.history.find((r) => r.id === ref.sourceId);
+  if (!source) changed();
+  const text = excerptText(evidence(source), ref);
+  if (!text) changed();
+  ref.text = text;
+}
+
 export function jobService(
   db: Database.Database,
   s: WorkerServices,
@@ -126,6 +141,20 @@ export function jobService(
       db.exec(`ALTER TABLE worker_jobs ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE worker_jobs ADD COLUMN retryOf INTEGER REFERENCES worker_jobs(id) ON DELETE SET NULL;
       CREATE UNIQUE INDEX jobs_retry ON worker_jobs(retryOf) WHERE retryOf IS NOT NULL;`);
+    // Leave existing outcomes unclassified. Free-form legacy reasons may
+    // contain private text and cannot identify failures reliably.
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('worker_jobs') WHERE name='diagnostic'",
+        )
+        .get()
+    ) {
+      const allowed = diagnosticCodes.map((code) => "'" + code + "'").join(",");
+      db.exec(
+        `ALTER TABLE worker_jobs ADD COLUMN diagnostic TEXT CHECK(diagnostic IN (${allowed}))`,
+      );
+    }
     db.exec(`CREATE TABLE IF NOT EXISTS worker_schedules(
       jobId INTEGER PRIMARY KEY REFERENCES worker_jobs(id) ON DELETE CASCADE,
       local TEXT NOT NULL,zone TEXT NOT NULL,repeat TEXT NOT NULL,
@@ -243,38 +272,17 @@ export function jobService(
         ["Failed", "Invalid output"].includes(row.outcome))
     );
   }
-  function canRetry(row: Row) {
-    if (!retryable(row)) return false;
-    if (row.kind === "Fixture test") return true;
-    const input = JSON.parse(row.spec) as BriefInput;
-    // Reviews and corrections share a draft's allowance with manual attempts.
-    // Correction reports may change between attempts on the same draft.
-    if (input.reviewTarget)
-      return !db
-        .prepare(
-          "SELECT 1 FROM worker_briefs WHERE reviewSource=? GROUP BY reviewSource HAVING COUNT(*)>=3",
-        )
-        .get(input.reviewTarget.sourceId);
-    if (input.correction)
-      return !db
-        .prepare(
-          `SELECT 1 FROM fixture_tests t JOIN worker_briefs a ON a.correctionTest=t.id
-        WHERE t.resultId=? AND a.attempt>=3 LIMIT 1`,
-        )
-        .get(input.correction.sourceId);
-    const prior = row.attemptId ?? input.retryOf;
-    if (!prior) return true;
-    const attempt = db
-      .prepare(
-        `SELECT attempt,status FROM worker_briefs WHERE id=?
-      AND NOT EXISTS(SELECT 1 FROM worker_briefs WHERE retryOf=?)`,
+  function retryInput(row: Row) {
+    const input = JSON.parse(row.spec) as Input;
+    if (!("harness" in input)) {
+      input.criterion = "";
+      if (
+        row.attemptId &&
+        (row.kind === "Research brief" || row.kind === "Code draft")
       )
-      .get(prior, prior) as { attempt: number; status: string } | undefined;
-    return (
-      !!attempt &&
-      attempt.attempt < 3 &&
-      ["Failed", "Cancelled", "Discarded"].includes(attempt.status)
-    );
+        input.retryOf = row.attemptId;
+    }
+    return input;
   }
   const child = (id: number) =>
     db.prepare("SELECT id FROM worker_jobs WHERE retryOf=?").pluck().get(id) as
@@ -285,7 +293,7 @@ export function jobService(
   db.transaction(() => {
     for (const row of db
       .prepare(
-        "UPDATE worker_jobs SET state='Interrupted', revision=revision+1 WHERE state IN ('Running','Stopping') RETURNING id,revision",
+        "UPDATE worker_jobs SET state='Interrupted', diagnostic='interrupted', revision=revision+1 WHERE state IN ('Running','Stopping') RETURNING id,revision",
       )
       .all() as { id: number; revision: number }[])
       event.run(row.id, row.revision, "Interrupted", "Relay", Date.now());
@@ -299,12 +307,22 @@ export function jobService(
     attemptId = row.attemptId,
     outcome = "",
     label: JobEvent = state,
+    diagnostic: Diagnostic | null = stateDiagnostic(state),
   ) {
     const write = db
       .prepare(
-        "UPDATE worker_jobs SET state=?,revision=revision+1,attemptId=?,outcome=? WHERE projectId=? AND id=? AND revision=? AND state=?",
+        "UPDATE worker_jobs SET state=?,revision=revision+1,attemptId=?,outcome=?,diagnostic=? WHERE projectId=? AND id=? AND revision=? AND state=?",
       )
-      .run(state, attemptId, outcome, pid, row.id, row.revision, row.state);
+      .run(
+        state,
+        attemptId,
+        outcome,
+        diagnostic,
+        pid,
+        row.id,
+        row.revision,
+        row.state,
+      );
     if (!write.changes) changed();
     event.run(row.id, row.revision + 1, label, c.actor.name, Date.now());
     s.audit(
@@ -336,6 +354,14 @@ export function jobService(
         child(retryOf))
     )
       changed();
+    if (
+      parent &&
+      (s.capacity.recovery() || s.capacity.draining(pid, parent.id))
+    )
+      throw new Invalid(
+        "Wait for worker recovery or cancellation to finish before creating a retry.",
+        409,
+      );
     const kind: JobKind =
       "harness" in input
         ? "Fixture test"
@@ -469,6 +495,7 @@ export function jobService(
     attempt: number,
     state: JobState,
     outcome = "",
+    diagnostic: Diagnostic | null = stateDiagnostic(state),
   ) {
     const row = read(pid, key);
     if (!row) return;
@@ -477,12 +504,12 @@ export function jobService(
       !["Running", "Stopping"].includes(row.state)
     )
       changed();
-    transition(c, pid, row, state, attempt, outcome);
+    transition(c, pid, row, state, attempt, outcome, state, diagnostic);
   }
 
   function queueState(pid: number, enabled: boolean, tasks: Map<number, Task>) {
     const { capacity, wait } = s.capacity.availability(pid, tasks);
-    const recovery = s.capacity.recovery();
+    const { recovery, recoveryResources } = s.capacity.recoveryState();
     const blockers = new Map<number, string>();
     function details(
       row: Pick<Row, "id" | "state" | "taskId" | "kind" | "paused">,
@@ -505,7 +532,13 @@ export function jobService(
           : "",
       };
     }
-    return { capacity, recovery, details, remindersEnabled: enabled };
+    return {
+      capacity,
+      recovery,
+      recoveryResources,
+      details,
+      remindersEnabled: enabled,
+    };
   }
 
   // Include every open job even when newer requests have filled the first queue page.
@@ -554,6 +587,7 @@ export function jobService(
     c: Context,
     pid: number,
     query: z.infer<typeof jobQuery>,
+    eligible: (input: Input) => boolean,
   ): QueuePage {
     const manage = s.access(c, pid);
     tick.immediate(pid);
@@ -624,7 +658,13 @@ export function jobService(
         ...info,
         retryOf: row.retryOf ?? undefined,
         retryId,
-        canRetry: canRun && !retryId && canRetry(row),
+        canRetry:
+          canRun &&
+          !retryId &&
+          !recovery &&
+          retryable(row) &&
+          (row.state !== "Cancelled" || !s.capacity.draining(pid, row.id)) &&
+          eligible(retryInput(row)),
         canPause: queued && (manage || (mine && assign && row.paused !== 2)),
         canSchedule: queued && canRun && (settings.enabled || !!info.reminder),
         id,
@@ -758,7 +798,7 @@ export function jobService(
       transition(c, pid, row, "Cancelled");
       return;
     }
-    const spec = JSON.parse(row.spec);
+    const spec = action.op === "retry" ? retryInput(row) : JSON.parse(row.spec);
     if (action.op === "retry") {
       if (!retryable(row)) changed();
       const existing = read(pid, action.requestId);
@@ -773,11 +813,6 @@ export function jobService(
           409,
         );
       spec.requestId = action.requestId;
-      if (
-        row.attemptId &&
-        (row.kind === "Research brief" || row.kind === "Code draft")
-      )
-        spec.retryOf = row.attemptId;
     } else {
       if (action.op === "preview" && row.state !== "Queued") changed();
       if (row.state === "Queued") {
@@ -793,15 +828,7 @@ export function jobService(
       if (action.op !== "retry" && row.needsText && !criterion)
         throw new Invalid("Re-enter the request before previewing.", 400);
       spec.criterion = criterion;
-      if (spec.handoff) {
-        const source = load(row.taskId).history.find(
-          (r) => r.id === spec.handoff.sourceId,
-        );
-        if (!source) changed();
-        const text = excerptText(evidence(source), spec.handoff);
-        if (!text) changed();
-        spec.handoff.text = text;
-      }
+      if (spec.handoff) restoreHandoff(spec, load(row.taskId));
     }
     if (action.op === "confirm") {
       spec.op = spec.op.replace(/^preview/, "confirm");

@@ -9,7 +9,10 @@ export type Row = ActivityRow & {
   reason?: string;
   inCohort?: boolean;
 };
-type Current = Pick<QueuePage, "capacity"> & { recovery: string | null };
+type Current = Pick<QueuePage, "capacity"> & {
+  recovery: string | null;
+  recoveryResources: ("model" | "vm")[];
+};
 export type ActivityPage = {
   now: number;
   from: number;
@@ -27,6 +30,8 @@ export type ActivityPage = {
 };
 export type Detail = Current & {
   job: Row;
+  draining: boolean;
+  lastKnown: { revision: number; created: number; state: JobEvent } | null;
   now: number;
   events: { revision: number; created: number; by: string; state: JobEvent }[];
   nextCursor: string | null;

@@ -57,8 +57,9 @@ const chat = z.object({
 const completion = chat
   .omit({ message: true })
   .extend({ response: z.string().max(48000) });
+export class InvalidModelResponse extends Invalid {}
 const badOutput = () =>
-  new Invalid(
+  new InvalidModelResponse(
     "The model returned an incomplete or invalid draft. Try a shorter task or choose local rules.",
     502,
   );
@@ -167,12 +168,13 @@ export function instructions(planning: boolean) {
       : "Give advice only. Do not return steps.")
   );
 }
+class InvalidResponseBody extends Error {}
 export async function readJSON(response: Response): Promise<unknown> {
   if (!response.ok) {
     await response.body?.cancel();
     throw Error();
   }
-  if (!response.body) throw Error();
+  if (!response.body) throw new InvalidResponseBody();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -182,7 +184,7 @@ export async function readJSON(response: Response): Promise<unknown> {
     size += value.length;
     if (size > 1024 * 1024) {
       await reader.cancel();
-      throw Error();
+      throw new InvalidResponseBody();
     }
     chunks.push(value);
   }
@@ -325,6 +327,11 @@ export function ollama(send: typeof fetch = fetch): ModelProvider {
           504,
         );
       }
+      if (
+        stage === "draft" &&
+        (error instanceof SyntaxError || error instanceof InvalidResponseBody)
+      )
+        throw badOutput();
       if (stage !== "check" && lostConnection(error))
         throw new UncertainModelCall(
           "The Ollama connection closed unexpectedly. Verify the model has stopped before releasing the worker slot.",

@@ -87,16 +87,30 @@ export function workerSlot(
     ON CONFLICT(projectId) DO UPDATE SET enabled=excluded.enabled, revision=excluded.revision`,
     ).run(pid, +enabled, revision + 1);
   }
-  function recovery() {
+  function recoveryState() {
+    const now = Date.now();
+    const resources = new Set<Resource>();
     for (const slot of rows()) {
-      if (slot.owner !== owner || slot.heartbeat < Date.now() - staleAfter)
-        return slot.resource === "model"
-          ? "A model call was interrupted. Ask the operator to verify the model has stopped and release the worker slot."
-          : "VM cleanup is unconfirmed. Ask the operator to recheck the runner.";
+      if (slot.owner !== owner || slot.heartbeat < now - staleAfter)
+        resources.add(slot.resource);
     }
-    if (db.prepare("SELECT 1 FROM fixture_lock").get())
-      return "VM cleanup is unconfirmed. Ask the operator to recheck the runner.";
-    return undefined;
+    if (db.prepare("SELECT 1 FROM fixture_lock").get()) resources.add("vm");
+    const recovery = resources.has("model")
+      ? "A model call was interrupted. Ask the operator to verify the model has stopped and release the worker slot."
+      : resources.has("vm")
+        ? "VM cleanup is unconfirmed. Ask the operator to recheck the runner."
+        : undefined;
+    return { recovery, recoveryResources: [...resources] };
+  }
+  function recovery() {
+    return recoveryState().recovery;
+  }
+  function draining(pid: number, jobId: number) {
+    return !!db
+      .prepare(
+        "SELECT 1 FROM worker_slot WHERE resource='model' AND projectId=? AND jobId=? AND owner=? AND heartbeat>=?",
+      )
+      .get(pid, jobId, owner, Date.now() - staleAfter);
   }
   // Queue rows share a snapshot. Admission always builds a new one inside the claim.
   function availability(pid: number, taskMap?: ReadonlyMap<number, Task>) {
@@ -299,6 +313,8 @@ export function workerSlot(
     setPolicy,
     availability,
     recovery,
+    recoveryState,
+    draining,
   };
 }
 export type Capacity = ReturnType<typeof workerSlot>;

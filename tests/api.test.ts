@@ -3114,6 +3114,7 @@ function recallModel(
     warm?: () => Promise<void>;
     respond?: (prompt: string, signal?: AbortSignal | null) => Promise<void>;
     response?: () => unknown;
+    envelope?: () => Response;
     digest?: () => string;
   } = {},
 ) {
@@ -3152,6 +3153,7 @@ function recallModel(
     assert.equal(body.truncate, false);
     assert.equal(body.options.num_ctx, 8192);
     await control.respond?.(body.prompt, init?.signal);
+    if (control.envelope) return control.envelope();
     return Response.json({
       done: true,
       done_reason: "stop",
@@ -5201,6 +5203,16 @@ test("Worker brief · duplicate confirmation, competing requests, cancellation a
     const cancelled = (await p.history()).attempts[0];
     assert.equal(cancelled.status, "Cancelled");
     assert.equal(cancelled.requestId, confirm.requestId);
+    assert.equal(cancelled.canRetry, false);
+    assert.equal(
+      (
+        await p.send({
+          ...p.input({ retryOf: cancelled.id }),
+          op: "previewBrief",
+        })
+      ).status,
+      409,
+    );
     assert.equal(
       (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
       429,
@@ -8280,13 +8292,28 @@ test("Worker queue · an Ollama timeout blocks a second confirmation until the o
   const page = await q.list();
   assert.equal(page.jobs[0].state, "Failed");
   assert.match(page.jobs[0].outcome, /timed out/);
+  const status = await diagnosis(p.call, ref.id);
+  assert.equal(status.job.diagnostic, "model_timeout");
+  assert.deepEqual(status.recoveryResources, ["model"]);
+  assert.equal(page.jobs[0].canRetry, false);
   assert.match(page.recovery!, /model call/);
   assert.equal(page.busy, true);
-  const retry = await q.add({
+  assert.equal((await p.history()).attempts[0].canRetry, false);
+  const linked = {
     ...p.input({ criterion: "", retryOf: page.jobs[0].attemptId! }),
     op: "previewBrief",
+  };
+  assert.equal((await q.send({ op: "enqueue", input: linked })).status, 409);
+  assert.equal((await p.send(linked)).status, 409);
+  assert.equal((await q.list()).jobs.length, 1);
+  const independent = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
   });
-  assert.equal((await q.send((await q.prepare(retry)).confirm)).status, 409);
+  assert.equal(
+    (await q.send((await q.prepare(independent)).confirm)).status,
+    409,
+  );
   assert.equal((await q.list()).jobs[0].state, "Queued");
   assert.equal((await p.read()).ai.used, 1);
   assert.equal(calls, 1);
@@ -8315,14 +8342,25 @@ test("Worker queue · a reset during generation holds the slot but a refused con
     assert.equal(page.jobs[0].state, "Failed");
     assert.equal(page.busy, uncertain);
     assert.equal(!!page.recovery, uncertain);
-    const retry = await q.add({
+    assert.equal(
+      (await diagnosis(p.call, ref.id)).job.diagnostic,
+      uncertain ? "model_connection_lost" : "model_unavailable",
+    );
+    const input = {
       ...p.input({ criterion: "", retryOf: page.jobs[0].attemptId! }),
       op: "previewBrief",
-    });
-    assert.equal(
-      (await q.send((await q.prepare(retry)).confirm)).status,
-      uncertain ? 409 : 502,
-    );
+    };
+    assert.equal((await p.history()).attempts[0].canRetry, !uncertain);
+    if (uncertain) {
+      assert.equal((await q.send({ op: "enqueue", input })).status, 409);
+      assert.equal((await q.list()).jobs.length, 1);
+    } else {
+      const retry = await q.add(input);
+      assert.equal(
+        (await q.send((await q.prepare(retry)).confirm)).status,
+        502,
+      );
+    }
     assert.equal(calls, uncertain ? 1 : 2);
     assert.equal((await p.read()).ai.used, calls);
   }
@@ -8700,6 +8738,10 @@ test("Worker scheduling · manual reviews and corrections consume the same draft
       502,
     );
     assert.equal((await q.list()).jobs[0].canRetry, true);
+    assert.equal(
+      (await diagnosis(p.call, ref.id)).job.diagnostic,
+      p === developer ? "model_repeated_correction" : "model_invalid_response",
+    );
     for (let i = 2; i <= 3; i++) {
       const next = await manual();
       assert.equal(next.shown.attempt, i);
@@ -9030,6 +9072,13 @@ test("Worker parallel · cancelling one resource holds its lease while the other
         ["Interrupted", "Interrupted"],
       );
       assert.equal(recovered.capacity.enabled, true);
+      for (const job of recovered.jobs) {
+        const snapshot = await diagnosis(restarted.request, job.id);
+        assert.equal(snapshot.job.diagnostic, "interrupted");
+        assert.equal(snapshot.lastKnown?.state, "Running");
+        assert.deepEqual(snapshot.recoveryResources.sort(), ["model", "vm"]);
+        assert.equal(job.canRetry, false);
+      }
       assert.match(recovered.recovery!, /model call/);
       const history = await memoryResult<WorkerActivity>(
         restarted.request(workerPath + "?taskId=2"),
@@ -9060,11 +9109,16 @@ test("Worker parallel · cancelling one resource holds its lease while the other
     const one = await q.list();
     assert.equal(one.capacity.vm, false);
     assert.equal(one.capacity.model, true);
+    const cancelled = await diagnosis(p.call, model.id);
+    assert.equal(cancelled.draining, true);
+    assert.equal(cancelled.job.diagnostic, "cancelled");
+    assert.equal(one.jobs.find((j) => j.id === model.id)?.canRetry, false);
   } finally {
     held.finish();
     release();
   }
   await memoryResult(generating);
+  assert.equal((await diagnosis(p.call, model.id)).draining, false);
   assert.deepEqual(
     (await q.list()).jobs.map((j) => j.state),
     ["Cancelled", "Cancelled"],
@@ -9823,6 +9877,7 @@ test("Worker activity · run lanes include clipped overlap beyond the cohort and
   assert.equal(page.lanes.vm[0].inCohort, false);
   assert.equal(page.lanes.vm[0].evidence?.type, "test");
   assert.equal(page.lanes.vm[0].verdict, "Failed");
+  assert.equal(page.lanes.vm[0].diagnostic, "vm_cases_failed");
   assert.equal(page.lanes.model[0].evidence?.type, "attempt");
   assert.equal(page.active.items[0].id, blocked.id);
   const failed = await memoryResult<ActivityData>(
@@ -9866,8 +9921,27 @@ test("Worker activity · permissions are rechecked for project, event and timeli
   ).json();
   const path = "projects/" + project.id + "/agents/work/activity";
   assert.equal((await member(path)).status, 200);
+  const access = (await (await owner("management")).json()).projects[
+    project.id
+  ];
+  const locked = { ...access, restricted: true };
+  const endpoints = [
+    path,
+    path + "/jobs/1?cursor=old",
+    path + "/runs/1",
+    path.replace("/activity", "/evidence/1"),
+  ];
+  await manage({
+    op: "project",
+    id: project.id,
+    expected: access,
+    access: locked,
+  });
+  for (const route of endpoints)
+    assert.equal((await member(route)).status, 404);
+  await manage({ op: "project", id: project.id, expected: locked, access });
   await manage({ op: "membership", id: person.id, state: "Suspended" });
-  for (const url of [path, path + "/jobs/1?cursor=old", path + "/runs/1"]) {
+  for (const url of endpoints) {
     assert.equal((await member(url)).status, 403);
   }
 });
@@ -10152,4 +10226,300 @@ test("Directory · an hourly cleanup failure is isolated and a later sweep can r
     0,
   );
   assert.equal((await a.request("workspace")).status, 200);
+});
+
+function diagnosis(call: (path: string) => Promise<Response>, id: number) {
+  return memoryResult<import("../src/activity").Detail>(
+    call(activityPath + "/jobs/" + id),
+  );
+}
+
+test("Activity diagnostics · upgrades populated history without inferring from legacy text", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-diagnostic-"));
+  const file = join(dir, "db");
+  const p = await briefFixture(
+    t,
+    { response: () => ({ invalid: "provider-private-canary" }) },
+    undefined,
+    file,
+  );
+  const q = projectQueue(p.call);
+  const job = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  const { confirm } = await q.prepare(job);
+  assert.equal((await q.send(confirm)).status, 502);
+  const detail = await diagnosis(p.call, job.id);
+  assert.equal(detail.job.diagnostic, "model_invalid_response");
+  assert.doesNotMatch(
+    JSON.stringify(detail),
+    /provider-private-canary|requestId|ticket/,
+  );
+  p.a.stop();
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  assert.equal(
+    db
+      .prepare("SELECT diagnostic FROM worker_jobs WHERE id=?")
+      .pluck()
+      .get(job.id),
+    "model_invalid_response",
+  );
+  assert.throws(
+    () => db.exec("UPDATE worker_jobs SET diagnostic='unknown-secret'"),
+    /constraint/i,
+  );
+  db.exec(
+    "ALTER TABLE worker_jobs DROP COLUMN diagnostic; UPDATE worker_jobs SET outcome='timeout legacy-private-canary'; UPDATE worker_briefs SET reason='Lost connection legacy-private-canary'",
+  );
+  const a = await start(file, false, {}, recallModel());
+  try {
+    const legacy = await diagnosis(a.request, job.id);
+    assert.equal(legacy.job.state, "Failed");
+    assert.equal(legacy.job.diagnostic, null);
+    assert.deepEqual(legacy.events, detail.events);
+    assert.doesNotMatch(
+      JSON.stringify(legacy),
+      /legacy-private-canary|timeout|requestId|ticket/,
+    );
+    assert.equal(
+      db
+        .prepare("SELECT diagnostic FROM worker_jobs WHERE id=?")
+        .pluck()
+        .get(job.id),
+      null,
+    );
+    assert.deepEqual(db.pragma("foreign_key_check"), []);
+  } finally {
+    a.stop();
+  }
+});
+
+test("Activity diagnostics · VM outcomes distinguish execution failures from graded and invalid reports", async (t) => {
+  for (const [outcome, verdict, state, diagnostic] of [
+    [{ outputs: correctCsv }, "Passed", "Completed", null],
+    [
+      { outputs: ["", "private guest canary", "", ""] },
+      "Failed",
+      "Completed",
+      "vm_cases_failed",
+    ],
+    [
+      { outputs: ["private guest canary"] },
+      "Invalid output",
+      "Completed",
+      "vm_invalid_output",
+    ],
+    [{ error: "Timeout" }, "Timeout", "Failed", "vm_timeout"],
+    [
+      { error: "Resource limit" },
+      "Resource limit",
+      "Failed",
+      "vm_resource_limit",
+    ],
+    [
+      { error: "Isolation unavailable" },
+      "Isolation unavailable",
+      "Failed",
+      "vm_isolation_unavailable",
+    ],
+    [
+      { error: "Cleanup unconfirmed" },
+      "Cleanup unconfirmed",
+      "Failed",
+      "vm_cleanup_unconfirmed",
+    ],
+  ] as const) {
+    const p = await fixtureProject(
+      t,
+      testMachine(async (_, release) => {
+        await release();
+        return outcome;
+      }),
+    );
+    const q = projectQueue(p.call);
+    const ref = await q.add(p.testInput());
+    await memoryResult(q.send((await q.prepare(ref)).confirm));
+    const detail = await diagnosis(p.call, ref.id);
+    assert.equal(detail.job.state, state);
+    assert.equal(detail.job.verdict, verdict);
+    assert.equal(detail.job.diagnostic, diagnostic);
+    assert.equal(detail.events.at(-1)?.state, state);
+    assert.doesNotMatch(
+      JSON.stringify(detail),
+      /private guest canary|serializeCsv|__relayFixtureRan|requestId|receipt|ticket|token|digest/,
+    );
+    const unsafe =
+      verdict === "Cleanup unconfirmed" || verdict === "Isolation unavailable";
+    assert.deepEqual(detail.recoveryResources, unsafe ? ["vm"] : []);
+    if (unsafe) {
+      assert.equal((await q.list()).jobs[0].canRetry, false);
+      assert.equal(
+        (
+          await q.send({
+            id: ref.id,
+            revision: detail.job.revision,
+            op: "retry",
+            requestId: randomUUID(),
+          })
+        ).status,
+        409,
+      );
+      assert.equal((await q.list()).jobs.length, 1);
+    }
+  }
+});
+
+test("Activity diagnostics · a changed binding hides the job and evidence on each read", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  await memoryResult(q.send((await q.prepare(ref)).confirm));
+  const { job } = await diagnosis(p.call, ref.id);
+  const restricted = async () => {
+    for (const path of [
+      activityPath + "/jobs/" + job.id,
+      workerPath + "/evidence/" + job.id,
+    ])
+      assert.equal((await p.call(path)).status, 404);
+    assert.equal(
+      (
+        await memoryResult<ActivityData>(
+          p.call(activityPath + "?taskId=" + job.taskId),
+        )
+      ).metrics.count,
+      0,
+    );
+  };
+  db.prepare("UPDATE tasks SET state='Archived' WHERE id=?").run(job.taskId);
+  await restricted();
+  db.prepare("UPDATE tasks SET state='Active' WHERE id=?").run(job.taskId);
+  assert.equal((await diagnosis(p.call, ref.id)).job.state, "Completed");
+  db.prepare("DELETE FROM activity WHERE taskId=?").run(job.taskId);
+  db.prepare("DELETE FROM tasks WHERE id=?").run(job.taskId);
+  await restricted();
+});
+
+test("Activity diagnostics · changes during VM execution discard the output without a failing verdict", async (t) => {
+  const held = holdFixture();
+  const p = await fixtureProject(t, held.runner);
+  const queue = projectQueue(p.call);
+  const ref = await queue.add(p.testInput());
+  const pending = queue.send((await queue.prepare(ref)).confirm);
+  try {
+    await Promise.race([
+      held.started,
+      pending.then(() => {
+        throw Error("VM did not start");
+      }),
+    ]);
+    await memoryResult(
+      p.call("tasks/2", { revision: 1, title: "Revised" }, "PATCH"),
+    );
+  } finally {
+    held.finish();
+  }
+  await memoryResult(pending);
+  const detail = await diagnosis(p.call, ref.id);
+  assert.equal(detail.job.state, "Discarded");
+  assert.equal(detail.job.diagnostic, "discarded");
+  assert.equal(detail.job.verdict, "Discarded");
+  assert.equal(detail.lastKnown?.state, "Running");
+  assert.equal(detail.draining, false);
+  assert.equal(detail.recovery, null);
+  assert.equal((await queue.list()).jobs[0].canRetry, false);
+  assert.equal((await p.latest()).tests?.[0].cases, undefined);
+});
+
+test("Activity diagnostics · missing and oversized draft bodies are invalid responses", async (t) => {
+  for (const envelope of [
+    () => new Response(null, { status: 204 }),
+    () => new Response("x".repeat(1024 * 1024 + 1)),
+  ]) {
+    const p = await briefFixture(t, { envelope });
+    const q = projectQueue(p.call);
+    const ref = await q.add({
+      ...p.input({ criterion: "" }),
+      op: "previewBrief",
+    });
+    assert.equal((await q.send((await q.prepare(ref)).confirm)).status, 502);
+    const detail = await diagnosis(p.call, ref.id);
+    assert.equal(detail.job.diagnostic, "model_invalid_response");
+    assert.deepEqual(detail.recoveryResources, []);
+    assert.equal((await p.history()).attempts[0].canRetry, true);
+  }
+});
+
+test("Activity diagnostics · model retry visibility follows the current task revision", async (t) => {
+  const p = await briefFixture(t, { response: () => ({ bad: true }) });
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  assert.equal((await q.send((await q.prepare(ref)).confirm)).status, 502);
+  const [before] = (await q.list()).jobs;
+  assert.equal(before.canRetry, true);
+  await memoryResult(
+    p.call("tasks/2", { revision: 1, title: "Revised" }, "PATCH"),
+  );
+  assert.equal((await q.list()).jobs[0].canRetry, false);
+  assert.equal(
+    (
+      await q.send({
+        op: "retry",
+        id: ref.id,
+        revision: before.revision,
+        requestId: randomUUID(),
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await q.list()).jobs.length, 1);
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Activity diagnostics · a newer running brief temporarily blocks earlier retries on the same task", async (t) => {
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => (start = resolve));
+  const wait = new Promise<void>((resolve) => (release = resolve));
+  let calls = 0;
+  const p = await briefFixture(t, {
+    respond: async () => {
+      if (++calls === 2) {
+        start();
+        await wait;
+      }
+    },
+    response: () => ({ bad: true }),
+  });
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  assert.equal((await q.send((await q.prepare(ref)).confirm)).status, 502);
+  assert.equal((await q.list()).jobs[0].canRetry, true);
+  const pending = p.send((await p.preview()).confirm);
+  try {
+    await Promise.race([
+      started,
+      pending.then(() => {
+        throw Error("Brief ended before generation");
+      }),
+    ]);
+    assert.equal((await q.list()).jobs[0].canRetry, false);
+    assert.equal((await p.history()).attempts[1].canRetry, false);
+  } finally {
+    release();
+  }
+  assert.equal((await pending).status, 502);
+  assert.equal((await q.list()).jobs[0].canRetry, true);
+  assert.equal((await p.history()).attempts[1].canRetry, true);
 });

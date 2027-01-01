@@ -1,10 +1,21 @@
 import { records as activityRecords } from "./activity-records";
 import { activityRoutes } from "./activity";
-import { jobService, jobCommand, jobQuery, type Dispatch } from "./jobs";
+import {
+  jobService,
+  jobCommand,
+  jobQuery,
+  restoreHandoff,
+  type Dispatch,
+} from "./jobs";
 import { rowCheck } from "../src/fixture";
 import { loopCommands, loopService } from "./loop";
 import { inspectDraft, suggestion } from "./code-review";
-import { correctionFeedback, fixtureService, operations } from "./fixture";
+import {
+  correctionFeedback,
+  fixtureService,
+  operations,
+  testSource,
+} from "./fixture";
 import { csv, changes } from "./draft";
 import { handoffService, handoff } from "./handoff";
 import type { WorkerTrace } from "../src/work";
@@ -630,15 +641,13 @@ export function workerRoutes(
     input: BriefInput,
     running?: number,
     enqueue = false,
+    loaded?: ReturnType<typeof load>,
   ) {
     s.access(c, pid);
     check(c, "runAgents", pid);
     check(c, "editTasks", pid);
-    const { task, activity, choices, lib, project } = load(
-      c,
-      pid,
-      input.taskId,
-    );
+    const { task, activity, choices, lib, project } =
+      loaded ?? load(c, pid, input.taskId);
     const independent =
       !input.handoff &&
       !input.retryOf &&
@@ -1275,7 +1284,47 @@ export function workerRoutes(
   activityRoutes(app, db, path + "/activity", s, jobs);
   app.get(path + "/jobs", (req, res) => {
     const pid = id.parse(Number(req.params.id));
-    res.json(jobs.list(context(res), pid, jobQuery.parse(req.query)));
+    const c = context(res);
+    // Reuse one project snapshot and at most one history per task on this page.
+    // Eligibility is advisory. Enqueue still validates against fresh data.
+    let snapshot: ReturnType<typeof projectSnapshot> | undefined;
+    const loaded = new Map<number, ReturnType<typeof load>>();
+    res.json(
+      jobs.list(c, pid, jobQuery.parse(req.query), (input) => {
+        try {
+          let current = loaded.get(input.taskId);
+          if (!current) {
+            snapshot ??= projectSnapshot(c, pid);
+            current = load(c, pid, input.taskId, snapshot);
+            loaded.set(input.taskId, current);
+          }
+          const { activity } = current;
+          if ("harness" in input) {
+            testSource(activity, input);
+          } else {
+            if (activity.attempts[0]?.status === "Running") return false;
+            if (
+              input.retryOf &&
+              !activity.attempts.some(
+                (a) => a.id === input.retryOf && a.canRetry,
+              )
+            )
+              return false;
+            restoreHandoff(input, activity);
+            briefSource(c, pid, input, undefined, true, current);
+          }
+          return true;
+        } catch (error) {
+          // Missing, restricted or superseded evidence makes only this retry unavailable.
+          if (
+            error instanceof Invalid &&
+            [403, 404, 409].includes(error.status)
+          )
+            return false;
+          throw error;
+        }
+      }),
+    );
   });
   app.post([path, path + "/jobs"], async (req, res) => {
     const pid = id.parse(Number(req.params.id)),

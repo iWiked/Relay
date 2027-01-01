@@ -1,3 +1,4 @@
+import type { ModelFailure } from "../src/diagnostics";
 import type { Jobs, Dispatch } from "./jobs";
 import { replacement } from "./draft";
 import { createHash } from "node:crypto";
@@ -7,6 +8,7 @@ import type { BriefAttempt, BriefInput, Checklist } from "../src/work";
 import type { WorkerServices } from "./work";
 import {
   UncertainModelCall,
+  InvalidModelResponse,
   draftAdvice,
   briefText,
   type ModelInput,
@@ -52,6 +54,29 @@ function stale(): never {
     "Worker inputs changed or expired. Refresh worker activity and preview again.",
     409,
   );
+}
+
+function failureReason(code: ModelFailure | undefined, input: BriefInput) {
+  switch (code) {
+    case undefined:
+      return "Access or context changed, or the preview expired. No result saved.";
+    case "model_timeout":
+      return "Ollama timed out. No result saved. Check the worker slot before retrying.";
+    case "model_connection_lost":
+      return "Lost the Ollama connection. No result saved. Check the worker slot before retrying.";
+    case "model_unavailable":
+      return "The model request failed. Check Ollama and the selected model.";
+    case "model_repeated_correction":
+      return "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance.";
+    case "model_invalid_response":
+      if (input.reviewTarget)
+        return "Ollama did not return a valid draft review. Check the model and preview again.";
+      if (input.correction)
+        return "Ollama did not return a valid replacement. Check the file format and size before trying again.";
+      if (input.fixtureVersion)
+        return "Ollama did not return a valid CSV file. Request one replacement under 6 KiB.";
+      return "Ollama did not return a valid brief. Check the model or shorten the request.";
+  }
 }
 
 export function briefService(
@@ -112,7 +137,7 @@ export function briefService(
         CREATE INDEX worker_suggestions ON worker_briefs(adviceFrom);
       `);
   }).immediate();
-  let occupied = false;
+  let activeAttempt: number | undefined;
   const used = (pid: number, key: string) =>
     db
       .prepare("SELECT * FROM worker_briefs WHERE projectId=? AND requestId=?")
@@ -139,6 +164,7 @@ export function briefService(
       )
       .all(pid, taskId) as Row[];
     const retried = new Set(rows.map((r) => r.retryOf));
+    const canStart = rows[0]?.status !== "Running" && !s.capacity.recovery();
     const manage = s.access(c, pid);
     return rows.map((r) => ({
       id: r.id,
@@ -175,6 +201,8 @@ export function briefService(
         r.status === "Running" &&
         (manage || (canAssign && r.actor === c.actor.id)),
       canRetry:
+        canStart &&
+        r.id !== activeAttempt &&
         !r.reviewSource &&
         !r.correctionTest &&
         canAssign &&
@@ -191,6 +219,7 @@ export function briefService(
     status: State,
     reason: string,
     resultId: number | null = null,
+    diagnostic?: ModelFailure,
   ) {
     const write = db
       .prepare(
@@ -199,7 +228,8 @@ export function briefService(
       .run(status, reason, Date.now(), resultId, pid, id);
     if (!write.changes) stale();
     const row = lookup(pid, id);
-    if (row) jobs.finish(c, pid, row.requestId!, id, status, reason);
+    if (row)
+      jobs.finish(c, pid, row.requestId!, id, status, reason, diagnostic);
     s.audit(
       c,
       (row?.reviewSource
@@ -291,6 +321,15 @@ export function briefService(
             .get(input.retryOf, running ?? 0))
       )
         stale();
+      if (
+        !running &&
+        attempt &&
+        (attempt.id === activeAttempt || s.capacity.recovery())
+      )
+        throw new Invalid(
+          "Wait for worker recovery or cancellation to finish before retrying this attempt.",
+          409,
+        );
       const last = db
         .prepare(
           "SELECT id,status FROM worker_briefs WHERE projectId=? AND taskId=? AND id<>? ORDER BY id DESC LIMIT 1",
@@ -503,7 +542,7 @@ export function briefService(
     if (reserved.existing) return reserved.existing;
     if (reserved.preview) return reserved.preview;
     const id = reserved.id!;
-    occupied = true;
+    activeAttempt = id;
     const lease = reserved.lease!;
     function validate(actor: Context) {
       lease.verify();
@@ -513,7 +552,7 @@ export function briefService(
       return now;
     }
     let validating = false;
-    let repeated = false;
+    let failure: ModelFailure = "model_unavailable";
     try {
       const model = await s.provider.prepare(prompt.model);
       validating = true;
@@ -528,6 +567,7 @@ export function briefService(
         stale();
       validating = false;
       const draft = await model.generate(ready.payload, prompt);
+      failure = "model_invalid_response";
       const fixture = ready.payload.exercise?.fixture;
       if (
         !!input.reviewTarget !== (draft.inspection !== undefined) ||
@@ -572,7 +612,7 @@ export function briefService(
       };
       const body = fixture ? replacement(draft.file) : undefined;
       if (input.correction && body && ready.priorFiles.has(body.trim())) {
-        repeated = true;
+        failure = "model_repeated_correction";
         throw Error("Repeated correction");
       }
       const result = JSON.stringify({
@@ -625,33 +665,38 @@ export function briefService(
     } catch (error) {
       const live = lookup(pid, id);
       if (live?.status === "Cancelled") return { id, status: "Cancelled" };
-      const reason =
-        error instanceof UncertainModelCall
-          ? error.status === 504
-            ? "Ollama timed out. No result saved. Check the worker slot before retrying."
-            : "Lost the Ollama connection. No result saved. Check the worker slot before retrying."
-          : validating
-            ? "Access or context changed, or the preview expired. No result saved."
-            : input.reviewTarget
-              ? "Ollama did not return a valid draft review. Check the model and preview again."
-              : input.correction
-                ? repeated
-                  ? "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance."
-                  : "Ollama did not return a valid replacement. Check the file format and size before trying again."
-                : input.fixtureVersion
-                  ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
-                  : "Ollama did not return a valid brief. Check the model or shorten the request.";
+      if (error instanceof UncertainModelCall)
+        failure =
+          error.status === 504 ? "model_timeout" : "model_connection_lost";
+      else if (error instanceof InvalidModelResponse)
+        failure = "model_invalid_response";
+      const code = validating ? undefined : failure;
+      const reason = failureReason(code, input);
       if (live?.status === "Running")
         db.transaction(() => {
           lease.verify();
-          finish(c, pid, id, validating ? "Discarded" : "Failed", reason);
+          finish(
+            c,
+            pid,
+            id,
+            validating ? "Discarded" : "Failed",
+            reason,
+            null,
+            code,
+          );
           lease.release();
         }).immediate();
       throw new Invalid(reason, validating ? 409 : 502);
     } finally {
-      occupied = false;
+      activeAttempt = undefined;
       lease.release();
     }
   }
-  return { history, cancel, used, run, occupied: () => occupied };
+  return {
+    history,
+    cancel,
+    used,
+    run,
+    occupied: () => activeAttempt !== undefined,
+  };
 }

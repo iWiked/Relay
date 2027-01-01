@@ -103,10 +103,11 @@ export function activityRoutes(
   const cursor = cursors();
 
   function live(pid: number, rows: ActivityRow[]) {
-    const { capacity, recovery, details, remindersEnabled } = jobs.queueState(
-      pid,
-      rows.some((r) => r.state === "Queued"),
-    );
+    const { capacity, recovery, recoveryResources, details, remindersEnabled } =
+      jobs.queueState(
+        pid,
+        rows.some((r) => r.state === "Queued"),
+      );
     const items = rows.map((row) => {
       const info = details({ ...row, paused: +row.paused });
       // Never advance the schedule on an analytics read. Reflect an already due reminder even before the next scheduler tick.
@@ -127,6 +128,7 @@ export function activityRoutes(
     return {
       capacity,
       recovery: recovery ?? null,
+      recoveryResources,
       items,
       counts: {
         Queued: items.filter((r) => r.state === "Queued").length,
@@ -262,10 +264,26 @@ export function activityRoutes(
     }[];
     const more = events.length > query.limit;
     if (more) events.pop();
-    const { capacity, recovery, items } = live(pid, row.active ? [row] : []);
+    const { capacity, recovery, recoveryResources, items } = live(
+      pid,
+      row.active ? [row] : [],
+    );
     return {
       now: Date.now(),
       job: items[0] ?? row,
+      lastKnown:
+        row.valid && (row.state === "Interrupted" || row.state === "Discarded")
+          ? (db
+              .prepare(
+                "SELECT revision,state,created FROM worker_job_events WHERE jobId=? AND revision<? ORDER BY revision DESC LIMIT 1",
+              )
+              .get(jobId, row.revision) ?? null)
+          : null,
+      draining:
+        row.state === "Cancelled" &&
+        row.resource === "model" &&
+        s.capacity.draining(pid, row.id),
+      recoveryResources,
       capacity,
       recovery,
       events,

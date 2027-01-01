@@ -1,6 +1,6 @@
 # Phase 4.6 · Agent observability
 
-**Status.** [Phase 4.6.1](phase-4.6.1.md) implements the read-only API. [Phase 4.6.2](phase-4.6.2.md) adds the dashboard. Diagnostics and additional measurements remain planned.
+**Status.** [Phase 4.6.1](phase-4.6.1.md) implements the read-only API. [Phase 4.6.2](phase-4.6.2.md) adds the dashboard. [Phase 4.6.3](phase-4.6.3.md) adds job diagnostics and recovery guidance. Additional wait measurements remain planned.
 
 **Design proposal.** Add a read-only **Activity** view to a project's Agents screen. Start with jobs submitted through the [worker queue](phase-4.5.1.md). Keep the [plan graph](phase-4.5.4.md) for dependencies and decisions. Use Activity to answer three questions.
 
@@ -90,7 +90,7 @@ Read the source tables directly for the first release. Avoid invoking the queue 
 
 ### Activity API
 
-All routes are relative to `/api/projects/:id/agents/work/activity`. See the [API guide](phase-4.6.1.md) for available fields. Typed failure diagnostics arrive in 4.6.3.
+All routes are relative to `/api/projects/:id/agents/work/activity`. See the [API guide](phase-4.6.1.md) for available fields. See the [diagnostics guide](phase-4.6.3.md) for typed outcomes and current recovery.
 
 | Request | Result |
 | --- | --- |

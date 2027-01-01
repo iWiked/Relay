@@ -1,3 +1,4 @@
+import { Diagnosis, Recovery } from "./activity-diagnostics";
 import { useState } from "react";
 import { AttemptHistory, BriefResult } from "./agent-brief";
 import { ReviewResults } from "./agent-code-review";
@@ -149,6 +150,7 @@ export function JobInspector({ id, space, path, queue, plan, close }: Props) {
                   Worker {job.agent} · Requested by {job.by}
                 </p>
               </div>
+              <Diagnosis data={data} />
               <div className="activityStats">
                 {(
                   [
@@ -179,12 +181,16 @@ export function JobInspector({ id, space, path, queue, plan, close }: Props) {
                 )}
               </div>
               {cursor ? (
-                <p>Updates paused on older snapshots.</p>
+                <p>
+                  Updates paused on older snapshots. Return to the first events
+                  to check current recovery.
+                </p>
               ) : (
                 <div className="activityNow">
                   <strong>Now</strong>
                   {job.reason && <p>{job.reason}</p>}
-                  <p>{capacityText(data)}</p>
+                  {!data.recovery && <p>{capacityText(data)}</p>}
+                  <Recovery data={data} />
                 </div>
               )}
               <div className="agentRow">

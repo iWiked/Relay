@@ -3084,3 +3084,69 @@ test("Activity dashboard · active lanes, stable older pages and a filter change
   await page.keyboard.press("Escape");
   await expect(btn("Activity")).toBeFocused();
 });
+
+test("Activity diagnostics · completed VM verdict, operator recovery and legacy fallback on mobile", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  const { btn, dialog } = await draftPage(
+    page,
+    "Diagnostic history",
+    true,
+    true,
+  );
+  await btn("Run fixture tests").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  await queue.getByRole("button", { name: /Prepare job/ }).click();
+  await btn("Preview queued step").click();
+  await btn("Confirm queued test").click();
+  await expect(queue.getByRole("article")).toContainText("Completed");
+  await queue.getByText("Job history").click();
+  const inspect = queue.getByRole("button", { name: /Inspect job #/ });
+  await inspect.click();
+  const job = page.getByRole("dialog", { name: /^Job #/ });
+  const note = job.getByRole("region", { name: "Job diagnosis" });
+  await expect(note).toContainText("CSV checks failed");
+  await expect(job).toContainText("Completed");
+  const current = job.getByRole("region", { name: "Current recovery" });
+  await expect(current).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 360, height: 800 });
+  let locked = true;
+  await page.route("**/work/activity/jobs/*", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    Object.assign(data.job, {
+      state: "Failed",
+      kind: "Research brief",
+      resource: "model",
+      diagnostic: locked ? "model_timeout" : null,
+      verdict: null,
+      evidence: null,
+    });
+    data.recovery = locked ? "Operator required" : null;
+    data.recoveryResources = locked ? ["model", "vm"] : [];
+    await route.fulfill({ response, json: data });
+  });
+  await inspect.click();
+  await expect(note).toContainText("Model timed out");
+  await expect(current).toContainText("Operator verification required");
+  await expect(
+    current.getByRole("link", { name: "VM recovery procedure" }),
+  ).toHaveAttribute("href", /fixture-runner.md#boundaries-and-recovery/);
+  await expect(
+    current.getByRole("link", { name: "Model recovery procedure" }),
+  ).toHaveAttribute("href", /phase-4.5.1.md#controls-and-recovery/);
+  expect(
+    await job
+      .locator(".activityPanel")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  locked = false;
+  await inspect.click();
+  await expect(note).toContainText("No specific cause was recorded");
+  await expect(current).toHaveCount(0);
+  await expect(job).not.toContainText("Model timed out");
+});

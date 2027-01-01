@@ -1,6 +1,6 @@
 # Phase 4.6.1 · Worker activity API
 
-Use this read service for the [Activity design](phase-4.6.md). It covers queued jobs only. The [dashboard](phase-4.6.2.md) uses this API. Typed failure diagnostics are planned. No migration, provider, worker or new background process is required.
+Use this read service for the [Activity design](phase-4.6.md). It covers queued jobs only. The [dashboard](phase-4.6.2.md) uses this API. [Phase 4.6.3](phase-4.6.3.md) adds typed failure diagnostics. Relay adds a nullable diagnostic column automatically on startup. The read service requires no new provider, worker or background process.
 
 ## Requests
 

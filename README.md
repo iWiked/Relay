@@ -118,7 +118,7 @@ The [agent architecture guide](docs/phase-3.md) explains project supervisors, re
 
 Use the [worker queue](docs/phase-4.5.1.md) to save a model or VM step for fresh approval later. [Schedule reminders, pause work and retry jobs](docs/phase-4.5.2.md) in the project or task queue. An owner can [enable parallel execution](docs/phase-4.5.3.md) for independent local model and verified VM work. [Follow jobs in the plan graph](docs/phase-4.5.4.md) to see wait reasons, open evidence or filter the queue on mobile.
 
-The [worker activity API](docs/phase-4.6.1.md) provides read-only execution history, plan overlap and performance metrics for queued jobs. Open [Agents → Activity](docs/phase-4.6.2.md) for timelines and job details. The [Phase 4.6 design](docs/phase-4.6.md) covers planned diagnostics and wait measurements.
+The [worker activity API](docs/phase-4.6.1.md) provides read-only execution history, plan overlap and performance metrics for queued jobs. Open [Agents → Activity](docs/phase-4.6.2.md) for timelines and job details. The [job inspector](docs/phase-4.6.3.md) explains failed executions, test verdicts and current recovery requirements. See the [Phase 4.6 design](docs/phase-4.6.md) for planned wait measurements.
 
 ## Verify locally
 

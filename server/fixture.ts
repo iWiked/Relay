@@ -1,3 +1,4 @@
+import { vmDiagnostic } from "../src/diagnostics";
 import type { Jobs, Dispatch } from "./jobs";
 import type { Request } from "express";
 import type Database from "better-sqlite3";
@@ -86,6 +87,35 @@ const stale = (): never => {
     409,
   );
 };
+// Used for both retry visibility and the transactional reservation recheck.
+export function testSource(
+  data: WorkerActivity,
+  input: { id: number; revision: number; fixture: string; harness: string },
+  ignore?: number,
+) {
+  const item = data.history.find((h) => h.id === input.id);
+  if (
+    data.attempts.some(
+      (a) => (a.correction || a.review) && a.status === "Running",
+    ) ||
+    !data.testing.canTest ||
+    !data.testing.enabled ||
+    data.testing.reason ||
+    !data.testing.image ||
+    input.harness !== harness ||
+    !item?.draft ||
+    item.decision ||
+    item.stale ||
+    item.revision !== input.revision ||
+    item.draft.fixture.version !== input.fixture
+  )
+    return stale();
+  const reports = item.tests?.filter((r) => r.id !== ignore) ?? [];
+  if (reports.some((r) => ["Running", "Stopping"].includes(r.status)))
+    return stale();
+  return { item, reports, draft: item.draft };
+}
+
 type RecordRow = Omit<TestReport, "canCancel" | "cases"> & {
   requester: string;
   receipt: string;
@@ -276,7 +306,8 @@ export function fixtureService(
   ) {
     if (input.op === "cancelTest") return cancel(c, pid, input);
     rights(c, pid);
-    const { taskId, requestId, revision, fixture } = input;
+    const spec = input;
+    const { taskId, requestId } = spec;
     const session = c.actor.session,
       receipt = hash(dispatch ? [session, input, dispatch] : [session, input]);
     if (dispatch === "enqueue") {
@@ -319,25 +350,9 @@ export function fixtureService(
         return stale();
       rights(actor, pid);
       const data = activity(actor, pid, taskId);
-      const item = data.history.find((h) => h.id === input.id);
-      if (
-        data.attempts.some(
-          (a) => (a.correction || a.review) && a.status === "Running",
-        ) ||
-        !data.testing.enabled ||
-        data.testing.reason ||
-        data.testing.image !== image ||
-        !item?.draft ||
-        item.decision ||
-        item.stale ||
-        item.revision !== revision ||
-        item.draft.fixture.version !== fixture
-      )
-        return stale();
-      const reports = item.tests?.filter((r) => r.id !== ignore) ?? [];
-      if (reports.some((r) => ["Running", "Stopping"].includes(r.status)))
-        return stale();
-      const body = item.draft.body,
+      if (data.testing.image !== image) return stale();
+      const { item, reports, draft } = testSource(data, spec, ignore);
+      const body = draft.body,
         digest = hash(body);
       const anchor = hash([
         "test",
@@ -347,7 +362,7 @@ export function fixtureService(
         item.id,
         item.revision,
         item.inputs,
-        item.draft.fixture,
+        draft.fixture,
         image,
         harness,
         reports[0]?.id,
@@ -563,7 +578,15 @@ export function fixtureService(
                   status === "Invalid output"
                 ? "Completed"
                 : "Failed";
-          jobs.finish(c, pid, requestId, id, state, status);
+          jobs.finish(
+            c,
+            pid,
+            requestId,
+            id,
+            state,
+            status,
+            vmDiagnostic(status),
+          );
           s.audit(
             c,
             "Fixture test finished",
