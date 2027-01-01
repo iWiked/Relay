@@ -791,3 +791,24 @@
 .loopGuide .agentRow {
   flex-wrap: wrap;
 }
+
+.jobQueue {
+  margin: 10px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.jobQueue .agentRow {
+  flex-wrap: wrap;
+}
+.queueJob > .agentRow:first-child {
+  justify-content: space-between;
+}
+.queueJob > .agentRow:first-child b {
+  font-size: 13px;
+}
+.queueJob details {
+  margin-top: 10px;
+}
+.queueJob small {
+  display: block;
+}

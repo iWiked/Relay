@@ -1,6 +1,6 @@
 # Phase 4.5 · Job queue, scheduling and parallel work
 
-**Proposed design only.** Build on the [guided feedback loop](phase-4.4.md). Keep the local SQLite deployment, existing permissions and levels 0–2. A job represents one operation on one approved subtask. A guide still describes the next step and never grants authority.
+**Status** · [Phase 4.5.1](phase-4.5.1.md) implements the single-slot queue. Scheduling and parallel execution remain proposals. Build on the [guided feedback loop](phase-4.4.md). Keep the local SQLite deployment, existing permissions and levels 0–2. A job represents one operation on one approved subtask. A guide still describes the next step and never grants authority.
 
 ## What changes for a user
 

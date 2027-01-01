@@ -1,3 +1,5 @@
+import { Modal } from "./ui";
+import { JobQueue } from "./agent-jobs";
 import type { WorkerTrace } from "./work";
 import { WorkerSettings, WorkerDialog } from "./agent-work";
 import { useEffect, useRef, useState } from "react";
@@ -306,6 +308,7 @@ export function Agents({
     graphId !== undefined,
   );
   const [workerSettings, showWorkers] = useState(false);
+  const [queue, showQueue] = useState(false);
   const [workerTask, viewWorkers] = useState<number>();
   const [workTrace, setWorkTrace] = useState<{
     run: Run;
@@ -483,6 +486,13 @@ export function Agents({
               ? "Ollama configured · Local only"
               : "Local rules · No API costs"}
         </span>
+        <button
+          className="outline"
+          disabled={locked}
+          onClick={() => showQueue(true)}
+        >
+          Queue
+        </button>
         <button
           className="icon"
           aria-label="Refresh agents"
@@ -1029,6 +1039,25 @@ export function Agents({
             review(undefined);
           }}
         />
+      )}
+      {queue && (
+        <Modal title="Project queue" close={() => showQueue(false)}>
+          <JobQueue
+            key={project.id}
+            path={path + "/work"}
+            space={space}
+            activity={(id) => {
+              showQueue(false);
+              viewWorkers(id);
+            }}
+            trace={(id) => {
+              showQueue(false);
+              link(id);
+              select(id);
+              graph(id);
+            }}
+          />
+        </Modal>
       )}
       {workerTask && (
         <WorkerDialog

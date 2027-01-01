@@ -1,3 +1,4 @@
+import type { Jobs, Dispatch } from "./jobs";
 import type { Request } from "express";
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
@@ -136,6 +137,7 @@ export function fixtureService(
   db: Database.Database,
   s: WorkerServices,
   activity: (c: Context, pid: number, taskId: number) => WorkerActivity,
+  jobs: Jobs,
 ) {
   db.exec(`
  CREATE TABLE IF NOT EXISTS fixture_tests(
@@ -159,6 +161,10 @@ export function fixtureService(
     );
   };
   db.transaction(() => {
+    // A deleted task may have cascaded its report while the guest was live.
+    const stranded = db
+      .prepare("DELETE FROM worker_slot WHERE resource='vm'")
+      .run().changes;
     if (s.runner?.verifiedAt)
       db.prepare("DELETE FROM fixture_lock WHERE since<?").run(
         s.runner.verifiedAt,
@@ -168,7 +174,8 @@ export function fixtureService(
         .prepare(
           "UPDATE fixture_tests SET status='Interrupted',finished=? WHERE status IN ('Running','Stopping')",
         )
-        .run(Date.now()).changes
+        .run(Date.now()).changes ||
+      stranded
     )
       lock();
   }).immediate();
@@ -207,7 +214,7 @@ export function fixtureService(
   const find = (pid: number, id: number) =>
     db
       .prepare("SELECT * FROM fixture_tests WHERE projectId=? AND id=?")
-      .get(pid, id) as RecordRow | undefined;
+      .get(pid, id) as (RecordRow & { requestId: string }) | undefined;
   function rights(c: Context, pid: number) {
     s.access(c, pid);
     check(c, "manageAgents", pid);
@@ -246,6 +253,7 @@ export function fixtureService(
           .run(input.id).changes
       )
         return stale();
+      jobs.finish(c, pid, row.requestId, row.id, "Stopping");
       s.audit(
         c,
         "Fixture test cancelled",
@@ -258,12 +266,22 @@ export function fixtureService(
     active.abort.abort();
     return { id: input.id, status: "Stopping" };
   }
-  async function run(req: Request, c: Context, pid: number, input: Command) {
+  async function run(
+    req: Request,
+    c: Context,
+    pid: number,
+    input: Command,
+    dispatch?: Dispatch,
+  ) {
     if (input.op === "cancelTest") return cancel(c, pid, input);
     rights(c, pid);
     const { taskId, requestId, revision, fixture } = input;
     const session = c.actor.session,
-      receipt = hash([session, input]);
+      receipt = hash(dispatch ? [session, input, dispatch] : [session, input]);
+    if (dispatch === "enqueue") {
+      const queued = jobs.duplicate(c, pid, input);
+      if (queued) return queued;
+    }
     const runner = s.runner;
     const prior = db
       .prepare("SELECT * FROM fixture_tests WHERE projectId=? AND requestId=?")
@@ -313,7 +331,7 @@ export function fixtureService(
         return stale();
       const body = item.draft.body,
         digest = hash(body);
-      const scope = hash([
+      const anchor = hash([
         "test",
         pid,
         taskId,
@@ -327,13 +345,33 @@ export function fixtureService(
         reports[0]?.id,
         cases,
       ]);
+      if (!ignore && dispatch !== "enqueue")
+        jobs.verify(actor, pid, requestId, dispatch, anchor);
+      const scope = dispatch ? hash([anchor, dispatch]) : anchor;
       return {
+        anchor,
+        runId: item.inputs.planId,
+        agent: item.agent,
         scope,
         digest,
         body,
         prompt: { content: body, digest, model: harness },
       };
     }
+    if (dispatch === "enqueue")
+      return db
+        .transaction(() => {
+          const next = resolve(c);
+          return jobs.enqueue(
+            c,
+            pid,
+            input,
+            next.runId,
+            next.agent,
+            next.anchor,
+          );
+        })
+        .immediate();
     const before = resolve(c);
     const { scope, body, digest, prompt } = before;
     if (input.op === "previewTest") {
@@ -342,8 +380,10 @@ export function fixtureService(
     }
     const { id, expires } = db
       .transaction(() => {
-        s.checkIdle();
+        if (!dispatch) s.checkIdle();
+        resolve(c);
         const expires = s.tickets.confirm(session, scope, prompt, input.ticket);
+        if (dispatch) s.checkIdle();
         const id = Number(
           db
             .prepare(
@@ -366,6 +406,7 @@ export function fixtureService(
               Date.now(),
             ).lastInsertRowid,
         );
+        jobs.claim(c, pid, requestId, id);
         s.audit(
           c,
           "Fixture test requested",
@@ -379,7 +420,7 @@ export function fixtureService(
       .immediate();
     const abort = new AbortController();
     active = { id, abort };
-    s.busy(true);
+    s.busy(true, "vm");
     let released = false,
       invalid = false,
       expired = false;
@@ -479,6 +520,15 @@ export function fixtureService(
           db.prepare(
             "UPDATE fixture_tests SET status=?,finished=?,checks=? WHERE id=? AND status IN ('Running','Stopping')",
           ).run(status, Date.now(), checks ?? null, id);
+          const state =
+            status === "Cancelled" || status === "Discarded"
+              ? status
+              : status === "Passed" ||
+                  status === "Failed" ||
+                  status === "Invalid output"
+                ? "Completed"
+                : "Failed";
+          jobs.finish(c, pid, requestId, id, state, status);
           s.audit(
             c,
             "Fixture test finished",
@@ -499,7 +549,7 @@ export function fixtureService(
       clearTimeout(deadline);
       clearTimeout(timer);
       active = undefined;
-      s.busy(false);
+      s.busy(false, "vm");
     }
   }
   return { run, history, config, occupied: () => !!active };

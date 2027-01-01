@@ -259,6 +259,32 @@ const loaded = z.object({
   done_reason: z.literal("load").optional(),
 });
 
+// The socket can close after Ollama accepted the request. Losing the response
+// is different from receiving an explicit error or rejecting a completed draft.
+export class UncertainModelCall extends Invalid {}
+function lostConnection(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const code =
+    (error.cause as NodeJS.ErrnoException | undefined)?.code ??
+    (error as NodeJS.ErrnoException).code;
+  if (code === "ECONNREFUSED" || code === "UND_ERR_CONNECT_TIMEOUT")
+    return false;
+  return (
+    error instanceof TypeError ||
+    error.name === "AbortError" ||
+    error.name === "TimeoutError" ||
+    (!!code &&
+      [
+        "ECONNRESET",
+        "ETIMEDOUT",
+        "EPIPE",
+        "UND_ERR_SOCKET",
+        "UND_ERR_HEADERS_TIMEOUT",
+        "UND_ERR_BODY_TIMEOUT",
+      ].includes(code))
+  );
+}
+
 // Local inference only. There is no configurable URL, redirect, pull or cloud fallback.
 export function ollama(send: typeof fetch = fetch): ModelProvider {
   let lastReady: string | undefined;
@@ -278,15 +304,16 @@ export function ollama(send: typeof fetch = fetch): ModelProvider {
         body: body ? JSON.stringify(body) : undefined,
       });
       return await readJSON(response);
-    } catch {
+    } catch (error) {
       if (signal.aborted) {
+        const Failure = stage === "check" ? Invalid : UncertainModelCall;
         const operation =
           stage === "load"
             ? "Ollama warm-up"
             : stage === "draft"
               ? "Local drafting"
               : "Ollama status check";
-        throw new Invalid(
+        throw new Failure(
           operation +
             " timed out after " +
             timeout / 1000 +
@@ -294,6 +321,11 @@ export function ollama(send: typeof fetch = fetch): ModelProvider {
           504,
         );
       }
+      if (stage !== "check" && lostConnection(error))
+        throw new UncertainModelCall(
+          "The Ollama connection closed unexpectedly. Verify the model has stopped before releasing the worker slot.",
+          503,
+        );
       if (stage === "load")
         throw new Invalid(
           "Ollama could not load the model. Check available memory or choose a smaller model.",

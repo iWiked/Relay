@@ -1,3 +1,4 @@
+import { workerSlot } from "./jobs";
 import { workerRoutes } from "./work";
 import { reviewRoutes } from "./reviews";
 import type { ReviewRequest } from "../src/reviews";
@@ -672,27 +673,22 @@ export function agentService(
     );
   }
   // Warm-ups and generations share a single slot. Never hold SQLite open while waiting for a model.
-  let generating = false;
-  function checkIdle() {
-    if (generating)
-      throw new Invalid(
-        "A model is busy. Try again after its run finishes.",
-        429,
-      );
-  }
+  const slot = workerSlot(db);
+  const { checkIdle, busy } = slot;
+  const provider = slot.guardProvider(service.provider);
   async function warmup(c: Context, pid: number, revision: number) {
     requireOwner(c, pid);
     check(c, "runAgents", pid);
     checkIdle();
     const ai = settings(pid);
     if (!ai.model || ai.revision !== revision) conflict();
-    generating = true;
+    busy(true);
     try {
-      await service.provider.prepare(ai.model);
+      await provider.prepare(ai.model);
       if (settings(pid).revision !== revision) conflict();
       return { ok: true };
     } finally {
-      generating = false;
+      busy(false);
     }
   }
   // Only tag and tokenizer metadata are requested before explicit consent.
@@ -780,13 +776,13 @@ export function agentService(
       if (updated.ready.context !== ready.context) conflict();
       return updated;
     }
-    generating = true;
+    busy(true);
     try {
       let draft: Draft;
       if (reservation) {
         draft = await cloud.generate(payload(ready), reservation);
       } else {
-        const model = await service.provider.prepare(ai.model);
+        const model = await provider.prepare(ai.model);
         if (checked) {
           const latest = await service.provider.inspectContext(
             ai.model,
@@ -820,7 +816,7 @@ export function agentService(
         return saved;
       })();
     } finally {
-      generating = false;
+      busy(false);
     }
   }
 
@@ -1239,26 +1235,21 @@ export function agentService(
     tasks: service.tasks,
     audit: service.audit,
     tickets: recall,
-    provider: service.provider,
+    provider,
     refresh: service.refresh,
     settings,
     reserve: reserveLocal,
-    checkIdle,
-    busy: (running) => {
-      generating = running;
-    },
+    ...slot,
   });
   reviewRoutes(app, db, path, {
     authorize: access,
     load: loadReview,
     settings,
     refresh: service.refresh,
-    provider: service.provider,
+    provider,
     tickets: recall,
     checkIdle,
-    busy: (running) => {
-      generating = running;
-    },
+    busy,
     reserve: reserveLocal,
     audit: service.audit,
   });

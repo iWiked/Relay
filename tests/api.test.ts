@@ -1,4 +1,6 @@
 import { nextStep } from "../src/loop";
+import { workerSlot } from "../server/jobs";
+import type { QueuePage } from "../src/jobs";
 import type { Runner, Outcome } from "../server/runner";
 import { harness, type TestPreview } from "../src/fixture";
 import { trace as workerGraph } from "../src/agent-graph";
@@ -6598,6 +6600,22 @@ test("Worker fixture · visible managers can stop a running test even with task 
     (await manager(work, { op: "previewTest", ...input })).status,
     403,
   );
+  const queued = await memoryResult<{ id: number }>(
+    owner(work + "/jobs", {
+      op: "enqueue",
+      input: { ...input, op: "previewTest", requestId: randomUUID() },
+    }),
+  );
+  const ref = { id: queued.id, revision: 1 };
+  assert.equal(
+    (await manager(work + "/jobs", { ...ref, op: "preview" })).status,
+    403,
+  );
+  await memoryResult(manager(work + "/jobs", { ...ref, op: "cancel" }));
+  assert.equal(
+    (await owner(work + "/jobs", { ...ref, op: "preview" })).status,
+    409,
+  );
   const { ticket } = await memoryResult<TestPreview>(
     owner(work, { op: "previewTest", ...input }),
   );
@@ -7837,4 +7855,425 @@ test("CSV reliability · the same row check reaches the exact review and correct
   assert.match(check, /headers.join bypasses/);
   assert.equal(payload((await p.fix()).shown).exercise.rowCheck, check);
   assert.equal(p.bodies.length, 1);
+});
+
+const jobsPath = workerPath + "/jobs";
+function projectQueue(
+  call: (path: string, body?: object) => Promise<Response>,
+) {
+  const send = (body: object) => call(jobsPath, body);
+  const list = () => memoryResult<QueuePage>(call(jobsPath));
+  const add = async (input: object) => {
+    const { id } = await memoryResult<{ id: number }>(
+      send({ op: "enqueue", input }),
+    );
+    return { id, revision: 1 };
+  };
+  async function prepare(
+    ref: { id: number; revision: number },
+    criterion = "",
+  ) {
+    const shown = await memoryResult<BriefPreview | TestPreview>(
+      send({ ...ref, op: "preview", criterion }),
+    );
+    return {
+      shown,
+      confirm: { ...ref, op: "confirm", criterion, ticket: shown.ticket },
+    };
+  }
+  return { send, list, add, prepare };
+}
+test("Worker queue · enqueue is idempotent and a fresh confirmed preview runs exactly once", async (t) => {
+  let calls = 0;
+  const p = await briefFixture(t, {
+    respond: async () => {
+      calls++;
+    },
+  });
+  const q = projectQueue(p.call);
+  const input = { op: "previewBrief", ...p.input() };
+  const initial = await memoryResult<BriefPreview>(p.send(input));
+  const [ref, again] = await Promise.all([q.add(input), q.add(input)]);
+  assert.deepEqual(ref, again);
+  assert.equal(
+    (
+      await q.send({
+        op: "enqueue",
+        input: { ...input, criterion: "Another request" },
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await p.send({ ...input, op: "confirmBrief", ticket: initial.ticket }))
+      .status,
+    409,
+  );
+  const { jobs } = await q.list();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].state, "Queued");
+  assert.equal(jobs[0].canPreview, true);
+  assert.equal((await q.send({ ...ref, op: "preview" })).status, 400);
+  assert.equal((await p.read()).ai.used, 0);
+  const { shown, confirm } = await q.prepare(ref, "Research commas");
+  assert.ok("content" in shown && shown.content.includes("Research commas"));
+  assert.equal(calls, 0);
+  assert.equal(
+    (await q.send({ ...confirm, criterion: "changed" })).status,
+    409,
+  );
+  const receipt = await memoryResult(q.send(confirm));
+  assert.deepEqual(await memoryResult(q.send(confirm)), receipt);
+  assert.equal(calls, 1);
+  assert.equal((await p.read()).ai.used, 1);
+  const [job] = (await q.list()).jobs;
+  assert.deepEqual(
+    job.events.map((e) => e.state),
+    ["Queued", "Running", "Completed"],
+  );
+  assert.equal(job.attemptId, (await p.history()).attempts[0].id);
+  assert.equal((await p.history()).history[0].decision, null);
+});
+test("Worker queue · queued VM work is free, cancellable and references the exact file", async (t) => {
+  let releases = 0;
+  const p = await fixtureProject(
+    t,
+    testMachine(async (_, release) => {
+      await release();
+      releases++;
+      return { outputs: ["", "secret guest text", "", ""] };
+    }),
+  );
+  const q = projectQueue(p.call);
+  const ref = await q.add(p.testInput());
+  const { shown, confirm } = await q.prepare(ref);
+  assert.ok("body" in shown && shown.body === codeFile.body);
+  assert.equal(releases, 0);
+  await memoryResult(q.send({ ...ref, op: "cancel" }));
+  assert.equal((await q.send(confirm)).status, 409);
+  assert.equal(releases, 0);
+  const second = await q.add(p.testInput());
+  await memoryResult(q.send((await q.prepare(second)).confirm));
+  const page = await q.list();
+  assert.deepEqual(
+    page.jobs.map((j) => [j.state, j.outcome]),
+    [
+      ["Completed", "Failed"],
+      ["Cancelled", ""],
+    ],
+  );
+  assert.equal(releases, 1);
+  assert.equal(page.jobs[0].attemptId, (await p.latest()).tests![0].id);
+  assert.doesNotMatch(
+    JSON.stringify(page),
+    /secret guest text|__relayFixtureRan|ticket|requestId/,
+  );
+});
+test("Worker queue · active cancellation drains the single slot and late VM output stays cancelled", async (t) => {
+  const held = holdFixture();
+  const p = await fixtureProject(t, held.runner);
+  const q = projectQueue(p.call);
+  const ref = await q.add(p.testInput());
+  const sending = q.send((await q.prepare(ref)).confirm);
+  await held.started;
+  try {
+    const page = await q.list();
+    assert.equal(page.busy, true);
+    assert.equal(page.jobs[0].state, "Running");
+    assert.equal((await q.send({ ...ref, op: "cancel" })).status, 409);
+    await memoryResult(q.send({ ...ref, op: "cancel", revision: 2 }));
+    const stopping = await q.list();
+    assert.equal(stopping.jobs[0].state, "Stopping");
+    assert.equal(stopping.busy, true);
+  } finally {
+    held.finish();
+  }
+  await memoryResult(sending);
+  assert.deepEqual(
+    (await q.list()).jobs[0].events.map((e) => e.state),
+    ["Queued", "Running", "Stopping", "Cancelled"],
+  );
+  assert.equal((await p.latest()).tests![0].cases, undefined);
+});
+test("Worker queue · stale grants and newer VM reports block queued work before disclosure", async (t) => {
+  const p = await reviewProject(t);
+  const q = projectQueue(p.call);
+  const review = await q.add({ ...p.input(), op: "previewReview" });
+  const fix = await q.add({
+    ...p.draftInput({ correction: { ...p.target, testId: p.report!.id } }),
+    op: "previewDraft",
+  });
+  const { confirm } = await q.prepare(review, "Check header");
+  await p.revoke();
+  assert.equal((await q.send(confirm)).status, 409);
+  assert.equal(
+    (await q.list()).jobs.find((j) => j.id === review.id)?.state,
+    "Queued",
+  );
+  assert.equal(p.prompts.length, 1);
+  await p.runTest();
+  assert.equal(
+    (await q.send({ ...fix, op: "preview", criterion: "Preserve commas" }))
+      .status,
+    409,
+  );
+  assert.equal(p.prompts.length, 1);
+});
+test("Worker queue · restart preserves waiting references and drops old tickets", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-jobs-")),
+    file = join(dir, "db");
+  const p = await draftFixture(t, {}, file);
+  const q = projectQueue(p.call);
+  const original = {
+    op: "previewDraft",
+    ...p.draftInput({ criterion: "DO_NOT_STORE_THIS", notes: [p.shared] }),
+  };
+  const first = await q.add(original);
+  const { confirm } = await q.prepare(first, "A fresh request");
+  p.a.stop();
+  const db = new Database(file);
+  const rows = JSON.stringify(db.prepare("SELECT * FROM worker_jobs").all());
+  assert.ok(
+    !rows.includes("DO_NOT_STORE_THIS") &&
+      !rows.includes(confirm.ticket) &&
+      !rows.includes("A fresh request"),
+  );
+  const a = await start(
+    file,
+    false,
+    {},
+    recallModel({ response: () => codeFile }),
+  );
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  const now = projectQueue(a.request);
+  const { jobs } = await now.list();
+  assert.deepEqual(
+    jobs.map((j) => j.state),
+    ["Queued"],
+  );
+  assert.equal((await now.send(confirm)).status, 409);
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_briefs").pluck().get(),
+    0,
+  );
+  await memoryResult(
+    now.send((await now.prepare(first, "A fresh request")).confirm),
+  );
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_briefs").pluck().get(),
+    1,
+  );
+  db.pragma("foreign_keys=ON");
+  db.exec("DELETE FROM activity;DELETE FROM tasks WHERE id>=2");
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_job_events").pluck().get(),
+    0,
+  );
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+});
+
+test("Worker queue · a busy confirmation consumes the ticket without reserving an attempt", async (t) => {
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>((r) => (started = r)),
+    gate = new Promise<void>((r) => (release = r));
+  const p = await briefFixture(t, {
+    warm: async () => {
+      started();
+      await gate;
+    },
+  });
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  const { confirm } = await q.prepare(ref);
+  const warming = p.agents({ op: "warmup", settingsRevision: 1 });
+  try {
+    await entered;
+    assert.equal((await q.send(confirm)).status, 429);
+  } finally {
+    release();
+  }
+  await memoryResult(warming);
+  assert.equal((await q.send(confirm)).status, 409);
+  assert.equal((await q.list()).jobs[0].state, "Queued");
+  assert.equal((await p.read()).ai.used, 0);
+  await memoryResult(q.send((await q.prepare(ref)).confirm));
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Worker queue · a snapshot taken during generation stays locked across restarts until acknowledged", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-job-crash-"));
+  const file = join(dir, "db"),
+    snapshot = join(dir, "snapshot");
+  let calls = 0;
+  const p = await briefFixture(
+    t,
+    {
+      respond: async () => {
+        calls++;
+        const live = new Database(file, { readonly: true });
+        try {
+          await live.backup(snapshot);
+        } finally {
+          live.close();
+        }
+      },
+    },
+    undefined,
+    file,
+  );
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  const { confirm } = await q.prepare(ref);
+  await memoryResult(q.send(confirm));
+  p.a.stop();
+  const provider = recallModel({
+    respond: async () => {
+      calls++;
+    },
+  });
+  const original = process.env.RELAY_MODEL_RECOVERED_AT;
+  const warm = { op: "warmup", settingsRevision: 1 };
+  try {
+    process.env.RELAY_MODEL_RECOVERED_AT = "1";
+    const a = await start(snapshot, false, {}, provider);
+    try {
+      const now = projectQueue(a.request);
+      const page = await now.list();
+      const [job] = page.jobs;
+      assert.deepEqual(
+        job.events.map((e) => e.state),
+        ["Queued", "Running", "Interrupted"],
+      );
+      const data = await memoryResult<WorkerActivity>(
+        a.request(workerPath + "?taskId=2"),
+      );
+      assert.equal(job.attemptId, data.attempts[0].id);
+      assert.equal(data.attempts[0].status, "Failed");
+      assert.equal((await now.send(confirm)).status, 409);
+      assert.equal(page.busy, true);
+      assert.match(page.recovery!, /model call/);
+      assert.equal((await a.request("projects/1/agents", warm)).status, 409);
+      assert.equal(calls, 1);
+    } finally {
+      a.stop();
+    }
+    // Inspect subsequent slot initialization without creating extra sign-in sessions.
+    const db = new Database(snapshot);
+    try {
+      process.env.RELAY_MODEL_RECOVERED_AT = String(Date.now() + 3600000);
+      assert.throws(() => workerSlot(db).checkIdle(), /model call/);
+      process.env.RELAY_MODEL_RECOVERED_AT = String(Date.now());
+      workerSlot(db).checkIdle();
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (original === undefined) delete process.env.RELAY_MODEL_RECOVERED_AT;
+    else process.env.RELAY_MODEL_RECOVERED_AT = original;
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("Worker queue · unverified guest cleanup also blocks new model calls", async (t) => {
+  const p = await fixtureProject(
+    t,
+    testMachine(async () => ({ error: "Cleanup unconfirmed" })),
+  );
+  const q = projectQueue(p.call);
+  const ref = await q.add(p.testInput());
+  await memoryResult(q.send((await q.prepare(ref)).confirm));
+  const page = await q.list();
+  assert.equal(page.jobs[0].state, "Failed");
+  assert.equal(page.busy, true);
+  assert.match(page.recovery!, /VM cleanup/);
+  assert.equal(
+    (await p.agents({ op: "warmup", settingsRevision: 1 })).status,
+    409,
+  );
+});
+
+test("Worker queue · an Ollama timeout blocks a second confirmation until the operator verifies shutdown", async (t) => {
+  const abort = new AbortController();
+  let calls = 0;
+  const p = await briefFixture(t, {
+    respond: async (_, signal) => {
+      calls++;
+      assert.equal(signal, abort.signal);
+      abort.abort();
+      throw Error("connection terminated");
+    },
+  });
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  const { confirm } = await q.prepare(ref);
+  const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
+    ms === 180000 ? abort.signal : new AbortController().signal,
+  );
+  try {
+    assert.equal((await q.send(confirm)).status, 502);
+  } finally {
+    timeout.mock.restore();
+  }
+  const page = await q.list();
+  assert.equal(page.jobs[0].state, "Failed");
+  assert.match(page.jobs[0].outcome, /timed out/);
+  assert.match(page.recovery!, /model call/);
+  assert.equal(page.busy, true);
+  const retry = await q.add({
+    ...p.input({ criterion: "", retryOf: page.jobs[0].attemptId! }),
+    op: "previewBrief",
+  });
+  assert.equal((await q.send((await q.prepare(retry)).confirm)).status, 409);
+  assert.equal((await q.list()).jobs[0].state, "Queued");
+  assert.equal((await p.read()).ai.used, 1);
+  assert.equal(calls, 1);
+});
+
+test("Worker queue · a reset during generation holds the slot but a refused connection does not", async (t) => {
+  for (const code of ["ECONNREFUSED", "UND_ERR_SOCKET"]) {
+    let calls = 0;
+    const p = await briefFixture(t, {
+      respond: async (_, signal) => {
+        assert.equal(signal?.aborted, false);
+        calls++;
+        throw new TypeError("fetch failed", {
+          cause: Object.assign(new Error("transport"), { code }),
+        });
+      },
+    });
+    const q = projectQueue(p.call);
+    const ref = await q.add({
+      ...p.input({ criterion: "" }),
+      op: "previewBrief",
+    });
+    assert.equal((await q.send((await q.prepare(ref)).confirm)).status, 502);
+    const page = await q.list();
+    const uncertain = code === "UND_ERR_SOCKET";
+    assert.equal(page.jobs[0].state, "Failed");
+    assert.equal(page.busy, uncertain);
+    assert.equal(!!page.recovery, uncertain);
+    const retry = await q.add({
+      ...p.input({ criterion: "", retryOf: page.jobs[0].attemptId! }),
+      op: "previewBrief",
+    });
+    assert.equal(
+      (await q.send((await q.prepare(retry)).confirm)).status,
+      uncertain ? 409 : 502,
+    );
+    assert.equal(calls, uncertain ? 1 : 2);
+    assert.equal((await p.read()).ai.used, calls);
+  }
 });

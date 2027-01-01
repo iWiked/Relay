@@ -2557,3 +2557,128 @@ test("Feedback loop · mobile guide prepares exact prompts and waits for every h
   await expect(btn("Run fixture tests")).toBeEnabled();
   await expect(btn("Accept code draft")).toBeEnabled();
 });
+
+test("Worker queue · mobile request waits for a fresh project preview and records a decision separately", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn, dialog } = await briefPage(page, "Queued research");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("Original text is private");
+  await btn("Preview brief").click();
+  await btn("Queue this step").click();
+  const taskQueue = dialog.getByRole("region", { name: "Worker jobs" });
+  await expect(taskQueue).toContainText("Queued");
+  await expect(taskQueue).not.toContainText("Original text is private");
+  await expect(btn("Accept brief")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await page.keyboard.press("Escape");
+  await btn("Queue").click();
+  const queue = page.getByRole("dialog", { name: "Project queue" });
+  await queue.getByRole("button", { name: /Prepare job #/ }).click();
+  await expect(btn("Preview queued step")).toBeDisabled();
+  await queue
+    .getByLabel("Request for this run")
+    .fill("Which fields need quotes?");
+  await btn("Preview queued step").press("Enter");
+  await expect(queue).toContainText("Ready for review");
+  await expect(queue.getByLabel("Queued prompt")).toContainText(
+    "Which fields need quotes?",
+  );
+  await expect(queue.getByLabel("Queued prompt")).not.toContainText(
+    "Original text is private",
+  );
+  expect(
+    await queue.evaluate((d) => d.scrollWidth <= d.clientWidth),
+  ).toBeTruthy();
+  await btn("Confirm queued request").click();
+  await expect(queue).toContainText("Completed");
+  await queue.getByText("Job history").click();
+  await expect(queue).toContainText("Running");
+  await queue.getByRole("button", { name: "Worker activity" }).click();
+  await expect(btn("Accept brief")).toBeEnabled();
+});
+test("Worker queue · queue and confirm an offline test without accepting the draft", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn, dialog } = await draftPage(page, "Queued tests", true, true);
+  await btn("Run fixture tests").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  await expect(queue).toContainText("Queued");
+  await expect(
+    dialog.getByRole("region", { name: "Fixture testing" }),
+  ).toContainText("Untested");
+  await queue.getByRole("button", { name: /Prepare job #/ }).click();
+  await btn("Preview queued step").click();
+  await expect(queue.getByLabel("Queued file")).toContainText("serializeCsv");
+  await btn("Confirm queued test").click();
+  await expect(
+    queue
+      .getByRole("status")
+      .filter({ hasText: /Job #\d+ · VM test result · Failed/ }),
+  ).toBeVisible();
+  await expect(queue.getByRole("article")).toContainText("Completed");
+  await expect(queue.getByRole("article")).toContainText("Failed");
+  await expect(btn("Accept code draft")).toBeEnabled();
+});
+
+test("Worker queue · cancellation remains accessible while confirmation is in flight", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn, dialog } = await briefPage(page, "Queue controls");
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("Research headers");
+  await btn("Preview brief").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  await queue.getByRole("button", { name: /Prepare job #/ }).click();
+  await queue.getByLabel("Request for this run").fill("Check headers");
+  await btn("Preview queued step").click();
+  await expect(btn("Confirm queued request")).toBeVisible();
+  let finish!: () => void;
+  const pending = new Promise<void>((r) => (finish = r));
+  let started = false,
+    cancelled = false;
+  await page.route(/\/agents\/work\/jobs(\?.*)?$/, async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      const response = await route.fetch();
+      const data = await response.json();
+      if (started) {
+        data.busy = !cancelled;
+        Object.assign(data.jobs[0], {
+          state: cancelled ? "Cancelled" : "Running",
+          revision: 2,
+          canPreview: false,
+          canCancel: !cancelled,
+        });
+      }
+      return route.fulfill({ response, json: data });
+    }
+    const body = req.postDataJSON();
+    if (body.op === "confirm") {
+      started = true;
+      await pending;
+      return route.fulfill({ json: { id: 1, status: "Cancelled" } });
+    }
+    if (body.op === "cancel" && body.revision === 2) {
+      cancelled = true;
+      return route.fulfill({ json: { id: 1, status: "Stopping" } });
+    }
+    return route.continue();
+  });
+  try {
+    await btn("Confirm queued request").click();
+    await expect(queue).toContainText("Running");
+    await queue.getByRole("button", { name: /Cancel job #/ }).click();
+    await expect(queue).toContainText("Cancelled");
+    expect(cancelled).toBe(true);
+  } finally {
+    finish();
+  }
+});

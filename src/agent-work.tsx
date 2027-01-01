@@ -1,3 +1,4 @@
+import { JobQueue } from "./agent-jobs";
 import { FeedbackLoop, type Control } from "./agent-loop";
 import type { NextStep, LoopTeam } from "./loop";
 import { ReviewRequest, ReviewResults } from "./agent-code-review";
@@ -285,6 +286,7 @@ export function WorkerDialog({
     [trigger],
   );
   const [data, setData] = useState<WorkerActivity>();
+  const [queueOpen, openQueue] = useState(false);
   const [refresh, reload] = useState(0);
   const [busy, wait] = useState(false);
   const [error, report] = useState("");
@@ -660,6 +662,35 @@ export function WorkerDialog({
       if (!sendingBrief) wait(false);
     }
   }
+  function testQueued(id: number) {
+    openQueue(true);
+    announce("Queued job #" + id + ". No VM started.");
+  }
+  async function enqueue() {
+    if (!preview || busy) return;
+    const input = preview.input;
+    const op = input.reviewTarget
+      ? "previewReview"
+      : input.fixtureVersion
+        ? "previewDraft"
+        : "previewBrief";
+    wait(true);
+    report("");
+    try {
+      const job = await request<{ id: number }>(
+        path + "/jobs",
+        { op: "enqueue", input: { ...input, op } },
+        space,
+      );
+      show(undefined);
+      openQueue(true);
+      announce("Queued job #" + job.id + ". Nothing has run.");
+    } catch (e) {
+      report(message(e));
+    } finally {
+      wait(false);
+    }
+  }
   async function controlLoop(input: Control) {
     if (!data || busy) return;
     wait(true);
@@ -795,6 +826,26 @@ export function WorkerDialog({
               )}
             </div>
             {!preview && !sending && (
+              <div>
+                <button
+                  className="text"
+                  aria-expanded={queueOpen}
+                  disabled={busy}
+                  onClick={() => openQueue(!queueOpen)}
+                >
+                  Task queue
+                </button>
+                {queueOpen && (
+                  <JobQueue
+                    path={path}
+                    space={space}
+                    taskId={taskId}
+                    changed={() => reload((n) => n + 1)}
+                  />
+                )}
+              </div>
+            )}
+            {!preview && !sending && (
               <FeedbackLoop
                 data={data}
                 busy={busy || testingNow}
@@ -923,6 +974,21 @@ export function WorkerDialog({
                     </p>
                   </>
                 )}
+                {"content" in preview.value && (
+                  <>
+                    <small>
+                      Queue this step to run later. You will re-enter any free
+                      text and confirm a fresh preview.
+                    </small>
+                    <button
+                      className="outline"
+                      disabled={busy}
+                      onClick={enqueue}
+                    >
+                      Queue this step
+                    </button>
+                  </>
+                )}
                 <div className="agentRow">
                   <button
                     className="outline"
@@ -973,6 +1039,7 @@ export function WorkerDialog({
                 {pending.draft && (
                   <FixtureActions
                     key={pending.id}
+                    queued={testQueued}
                     correction={{
                       guidance,
                       edit: setGuidance,
@@ -1219,6 +1286,7 @@ export function WorkerDialog({
             )}
             {activeTest && activeTest !== pending && (
               <FixtureActions
+                queued={testQueued}
                 item={activeTest}
                 data={data}
                 path={path}

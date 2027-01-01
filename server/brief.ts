@@ -1,10 +1,16 @@
+import type { Jobs, Dispatch } from "./jobs";
 import { replacement } from "./draft";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { Request } from "express";
 import type { BriefAttempt, BriefInput, Checklist } from "../src/work";
 import type { WorkerServices } from "./work";
-import { draftAdvice, briefText, type ModelInput } from "./ai";
+import {
+  UncertainModelCall,
+  draftAdvice,
+  briefText,
+  type ModelInput,
+} from "./ai";
 import { check, type Context } from "./directory";
 import { Invalid } from "./identity";
 
@@ -62,6 +68,7 @@ export function briefService(
     input: BriefInput,
     agent: string,
   ) => void,
+  jobs: Jobs,
 ) {
   db.exec(`
  CREATE TABLE IF NOT EXISTS worker_briefs(
@@ -190,6 +197,7 @@ export function briefService(
       .run(status, reason, Date.now(), resultId, pid, id);
     if (!write.changes) stale();
     const row = lookup(pid, id);
+    if (row) jobs.finish(c, pid, row.requestId!, id, status, reason);
     s.audit(
       c,
       (row?.reviewSource
@@ -222,9 +230,17 @@ export function briefService(
     // the HTTP client would not confirm that generation had stopped.
     return { id, status: "Cancelled" };
   }
-  async function run(req: Request, c: Context, pid: number, input: Command) {
+  async function run(
+    req: Request,
+    c: Context,
+    pid: number,
+    input: Command,
+    dispatch?: Dispatch,
+  ) {
     const session = c.actor.session;
-    const receipt = hash([session, input]);
+    const receipt = hash(
+      dispatch ? [session, input, dispatch] : [session, input],
+    );
     function authorize(fresh: Context) {
       if (
         fresh.id !== c.id ||
@@ -287,7 +303,19 @@ export function briefService(
           .get(pid, input.requestId, pid, input.requestId)
       )
         stale();
+      const anchor = hash([
+        data.snapshot,
+        data.modelAttempt,
+        data.latest,
+        data.base.noteSourceRevisions,
+        last,
+        ai.revision,
+        ai.model,
+      ]);
+      if (!running && dispatch !== "enqueue")
+        jobs.verify(actor, pid, input.requestId, dispatch, anchor);
       const scope = hash([
+        dispatch,
         input.reviewTarget
           ? "review"
           : input.fixtureVersion
@@ -314,12 +342,30 @@ export function briefService(
       ]);
       return {
         ...data,
+        anchor,
         scope,
         ai,
         attempt: data.modelAttempt ?? (attempt?.attempt ?? 0) + 1,
       };
     }
     authorize(c);
+    if (dispatch === "enqueue")
+      return db
+        .transaction(() => {
+          const queued = jobs.duplicate(c, pid, input);
+          if (queued) return queued;
+          if (used(pid, input.requestId)) stale();
+          const next = build(c);
+          return jobs.enqueue(
+            c,
+            pid,
+            input,
+            next.base.inputs.planId,
+            next.base.agent,
+            next.anchor,
+          );
+        })
+        .immediate();
     const duplicate = replay();
     if (duplicate) return duplicate;
     const before = build(c);
@@ -359,13 +405,14 @@ export function briefService(
             },
           };
         }
-        s.checkIdle();
+        if (!dispatch) s.checkIdle();
         const expires = s.tickets.confirm(
           session,
           next.scope,
           prompt,
           input.ticket,
         );
+        if (dispatch) s.checkIdle();
         reserveHandoff(fresh, pid, input, next.base.agent);
         s.reserve(fresh, pid, next.ai);
         const id = Number(
@@ -404,6 +451,7 @@ export function briefService(
               input.correction?.reviewId ?? null,
             ).lastInsertRowid,
         );
+        jobs.claim(fresh, pid, input.requestId, id);
         s.audit(
           fresh,
           input.reviewTarget
@@ -555,20 +603,25 @@ export function briefService(
           return { id, status: "Completed", resultId };
         })
         .immediate();
-    } catch {
+    } catch (error) {
       const live = lookup(pid, id);
       if (live?.status === "Cancelled") return { id, status: "Cancelled" };
-      const reason = validating
-        ? "Access or context changed, or the preview expired. No result saved."
-        : input.reviewTarget
-          ? "Ollama did not return a valid draft review. Check the model and preview again."
-          : input.correction
-            ? repeated
-              ? "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance."
-              : "Ollama did not return a valid replacement. Check the file format and size before trying again."
-            : input.fixtureVersion
-              ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
-              : "Ollama did not return a valid brief. Check the model or shorten the request.";
+      const reason =
+        error instanceof UncertainModelCall
+          ? error.status === 504
+            ? "Ollama timed out. No result saved. Check the worker slot before retrying."
+            : "Lost the Ollama connection. No result saved. Check the worker slot before retrying."
+          : validating
+            ? "Access or context changed, or the preview expired. No result saved."
+            : input.reviewTarget
+              ? "Ollama did not return a valid draft review. Check the model and preview again."
+              : input.correction
+                ? repeated
+                  ? "Ollama repeated an earlier file in this correction chain. The draft is unchanged. Check the failed cases and revise the guidance."
+                  : "Ollama did not return a valid replacement. Check the file format and size before trying again."
+                : input.fixtureVersion
+                  ? "Ollama did not return a valid CSV file. Request one replacement under 6 KiB."
+                  : "Ollama did not return a valid brief. Check the model or shorten the request.";
       if (live?.status === "Running")
         db.transaction(() =>
           finish(c, pid, id, validating ? "Discarded" : "Failed", reason),

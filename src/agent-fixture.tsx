@@ -58,8 +58,10 @@ export function FixtureActions({
   waiting,
   setWaiting,
   correction,
+  queued,
   blocked,
 }: {
+  queued: (id: number) => void;
   correction?: {
     initialReviewId?: number;
     guidance: string;
@@ -122,7 +124,9 @@ export function FixtureActions({
       : !testing.canTest
         ? "Testing requires Manage agents, Run agents and Edit tasks."
         : "");
-  async function send(op: "previewTest" | "confirmTest" | "cancelTest") {
+  async function send(
+    op: "previewTest" | "confirmTest" | "cancelTest" | "enqueue",
+  ) {
     report("");
     const requestId = preview?.requestId ?? crypto.randomUUID();
     const input = {
@@ -139,7 +143,15 @@ export function FixtureActions({
       setWaiting(true);
     } else lock(true);
     try {
-      if (op === "previewTest") {
+      if (op === "enqueue") {
+        const job = await request<{ id: number }>(
+          path + "/jobs",
+          { op, input: { ...input, op: "previewTest" } },
+          space,
+        );
+        show(undefined);
+        queued(job.id);
+      } else if (op === "previewTest") {
         const next = await request<TestPreview>(path, input, space);
         show({ ...next, requestId });
       } else {
@@ -232,10 +244,25 @@ export function FixtureActions({
             seconds total. Confirm within two minutes.
           </small>
           <div className="agentRow">
-            <button className="outline" onClick={() => show(undefined)}>
+            <button
+              className="outline"
+              disabled={busy || blocked}
+              onClick={() => send("enqueue")}
+            >
+              Queue this step
+            </button>
+            <button
+              className="outline"
+              disabled={busy || blocked}
+              onClick={() => show(undefined)}
+            >
               Back to draft
             </button>
-            <button className="primary" onClick={() => send("confirmTest")}>
+            <button
+              className="primary"
+              disabled={busy || blocked}
+              onClick={() => send("confirmTest")}
+            >
               Confirm fixture test
             </button>
           </div>

@@ -1,3 +1,4 @@
+import { jobService, jobCommand, jobQuery, type Dispatch } from "./jobs";
 import { rowCheck } from "../src/fixture";
 import { loopCommands, loopService } from "./loop";
 import { inspectDraft, suggestion } from "./code-review";
@@ -125,7 +126,9 @@ export type WorkerServices = {
   refresh: (req: Request, space: number) => Promise<Context>;
   reserve: (c: Context, pid: number, ai: AISettings) => void;
   checkIdle: () => void;
-  busy: (running: boolean) => void;
+  occupied: () => boolean;
+  recovery: () => string | undefined;
+  busy: (running: boolean, resource?: "model" | "vm") => void;
   access: (c: Context, pid: number) => boolean;
   library: (space: number, pid: number) => Library;
   route: (lib: Library, a: Agent, org: Org, t: Task) => Agent[];
@@ -754,11 +757,13 @@ export function workerRoutes(
       pid,
     );
   }
-  const briefs = briefService(db, s, briefSource, reserveHandoff);
+  const jobs = jobService(db, s);
+  const briefs = briefService(db, s, briefSource, reserveHandoff, jobs);
   const fixtures = fixtureService(
     db,
     s,
     (c, pid, taskId) => load(c, pid, taskId).activity,
+    jobs,
   );
   const handoffs = handoffService(db);
   // Removing a source/test must also remove any dependent attempts and files.
@@ -1065,6 +1070,7 @@ export function workerRoutes(
       );
       return { id: item.id };
     }
+    if (jobs.read(pid, input.requestId)) changed();
     const receipt = digest([c.actor.session, input]);
     if (input.op === "confirm") {
       const prior = db
@@ -1175,10 +1181,63 @@ export function workerRoutes(
     );
     return { id: Number(lastInsertRowid) };
   }
-  app.post(path, async (req, res) => {
+  app.get(path + "/jobs", (req, res) => {
+    const pid = id.parse(Number(req.params.id));
+    res.json(jobs.list(context(res), pid, jobQuery.parse(req.query)));
+  });
+  app.post([path, path + "/jobs"], async (req, res) => {
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
-    const input = commands.parse(req.body);
+    let dispatch: Dispatch | undefined;
+    let body: unknown = req.body;
+    if (req.path.replace(/\/$/, "").endsWith("/jobs")) {
+      s.access(c, pid);
+      const action = jobCommand.parse(req.body);
+      if (action.op === "enqueue") {
+        body = action.input;
+        dispatch = "enqueue";
+      } else {
+        body = db
+          .transaction(() =>
+            jobs.resolve(c, pid, action, (task) => load(c, pid, task).activity),
+          )
+          .immediate();
+        if (action.op === "cancel") {
+          if (!body) {
+            res.json({ id: action.id });
+            return;
+          }
+          const cancel = commands.parse(body);
+          if (cancel.op === "cancelTest")
+            res.json(await fixtures.run(req, c, pid, cancel));
+          else if (cancel.op === "cancel")
+            res.json(
+              db
+                .transaction(() =>
+                  briefs.cancel(c, pid, cancel.taskId, cancel.id),
+                )
+                .immediate(),
+            );
+          else changed();
+          return;
+        }
+        dispatch = { id: action.id, revision: action.revision };
+      }
+    }
+    const input = commands.parse(body);
+    if (
+      dispatch &&
+      ![
+        "previewBrief",
+        "previewDraft",
+        "previewReview",
+        "previewTest",
+        ...(dispatch === "enqueue"
+          ? []
+          : ["confirmBrief", "confirmDraft", "confirmReview", "confirmTest"]),
+      ].includes(input.op)
+    )
+      throw new Invalid("Queue a model request or a fixture test.", 400);
     if (
       "requestId" in input &&
       input.op !== "previewTest" &&
@@ -1199,7 +1258,7 @@ export function workerRoutes(
       input.op === "confirmTest" ||
       input.op === "cancelTest"
     ) {
-      res.json(await fixtures.run(req, c, pid, input));
+      res.json(await fixtures.run(req, c, pid, input, dispatch));
       return;
     }
     if (
@@ -1210,7 +1269,7 @@ export function workerRoutes(
       input.op === "previewBrief" ||
       input.op === "confirmBrief"
     ) {
-      res.json(await briefs.run(req, c, pid, input));
+      res.json(await briefs.run(req, c, pid, input, dispatch));
       return;
     }
     res.json(db.transaction(() => submit(c, pid, input)).immediate());

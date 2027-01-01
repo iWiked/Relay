@@ -116,7 +116,7 @@ The [agent architecture guide](docs/phase-3.md) explains project supervisors, re
 
 [Start a guided feedback loop](docs/phase-4.4.md) to coordinate a Researcher, Developer and Reviewer around the offline VM. The guide remembers the team, follows the latest evidence and waits for your confirmation at each step.
 
-The [Phase 4.5 design](docs/phase-4.5.md) proposes a durable job queue, scheduled reminders and parallel local model and VM work.
+Use the [worker queue](docs/phase-4.5.1.md) to save a model or VM step for fresh approval later. The [Phase 4.5 design](docs/phase-4.5.md) covers proposed scheduling and parallel execution.
 
 ## Verify locally
 
