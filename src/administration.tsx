@@ -285,6 +285,7 @@ export function Administration({ s, data, close }: Props) {
                               void save({
                                 op: "membership",
                                 id: u.id,
+                                expected: { role: u.role, state: u.state },
                                 role: value(f, "role"),
                                 state: value(f, "state"),
                                 reassign: value(f, "reassign"),
@@ -554,6 +555,7 @@ export function Administration({ s, data, close }: Props) {
                     onSubmit={submit((f) =>
                       save({
                         op: "team",
+                        expected: selected,
                         team: {
                           id: teamId,
                           name: value(f, "name"),
@@ -630,6 +632,7 @@ export function Administration({ s, data, close }: Props) {
                     onSubmit={submit((f) =>
                       save({
                         op: "project",
+                        expected: project,
                         id: Number(pid),
                         access: {
                           visibility: value(f, "visibility"),
@@ -693,6 +696,7 @@ export function Administration({ s, data, close }: Props) {
                         onSubmit={submit((f) =>
                           save({
                             op: "section",
+                            expected: section,
                             section: {
                               id,
                               name: value(f, "name"),
@@ -738,6 +742,7 @@ export function Administration({ s, data, close }: Props) {
                         onSubmit={submit((f) =>
                           save({
                             op: "role",
+                            expected: role,
                             role: {
                               name: value(f, "name"),
                               rules: Object.fromEntries(
@@ -858,6 +863,7 @@ export function Administration({ s, data, close }: Props) {
                       return;
                     void save({
                       op: "settings",
+                      expected: settings,
                       confirm: confirmPublic,
                       settings: {
                         ...Object.fromEntries(

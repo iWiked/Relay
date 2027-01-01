@@ -31,11 +31,11 @@ import { once } from "node:events";
 import { snapshot, emptyFilters, type Task } from "../src/model";
 import { fromTemplate, type AgentPanel } from "../src/agents";
 import { openAIConfig, type OpenAIConfig } from "../server/openai";
-import { ollama, type ModelProvider } from "../server/ai";
+import { readJSON, ollama, type ModelProvider } from "../server/ai";
 import { validateGraph } from "../server/planner";
 import { workspace } from "../server/api";
 
-import { providerConfig } from "../server/providers";
+import { smtpSettings, providerConfig } from "../server/providers";
 import type { Config } from "../server/identity";
 
 async function start(
@@ -406,8 +406,13 @@ test("invitations distinguish direct roles from links and report stale revocatio
   const settings = (await read()).settings;
   const manage = (body: object) => owner("manage", body);
   assert.equal(
-    (await manage({ op: "settings", settings: { ...settings, links: true } }))
-      .status,
+    (
+      await manage({
+        op: "settings",
+        expected: settings,
+        settings: { ...settings, links: true },
+      })
+    ).status,
     200,
   );
   assert.equal(
@@ -660,7 +665,14 @@ test("verified accounts, single-use invitations, access restrictions and suspens
   const o = await (await owner("management")).json();
   const access = { ...o.projects[project.id], restricted: true };
   assert.equal(
-    (await owner("manage", { op: "project", id: project.id, access })).status,
+    (
+      await owner("manage", {
+        op: "project",
+        id: project.id,
+        expected: o.projects[project.id],
+        access,
+      })
+    ).status,
     200,
   );
   assert.equal((await other("projects/" + project.id + "/agents")).status, 404);
@@ -816,6 +828,7 @@ test("role inheritance uses scoped deny precedence, including mandatory section 
   const o = await (await owner("management")).json();
   await manage({
     op: "project",
+    expected: o.projects[p.id],
     id: p.id,
     access: { ...o.projects[p.id], section: o.sections[0].id, grants: [m.id] },
   });
@@ -895,26 +908,44 @@ test("team access follows membership and primary transfer requires an active own
   const o = await (await owner("management")).json();
   await manage({
     op: "project",
+    expected: o.projects[p.id],
     id: p.id,
     access: { ...o.projects[p.id], teams: [o.teams[0].id] },
   });
   assert.equal((await (await peer("workspace")).json()).projects.length, 1);
   await manage({ op: "membership", id: m.id, state: "Suspended" });
+  const edit = { op: "membership", id: m.id, role: "Viewer", state: "Active" };
+  await manage({ ...edit, expected: { role: "Member", state: "Active" } }, 409);
+  await manage(edit, 409);
+  assert.equal((await peer("workspace")).status, 403);
   await manage({
     op: "team",
+    expected: o.teams[0],
     team: { ...o.teams[0], description: "New description", users: [] },
   });
-  await manage({ op: "membership", id: m.id, state: "Active" });
+  await manage({
+    op: "membership",
+    id: m.id,
+    role: "Member",
+    state: "Active",
+    expected: { role: "Member", state: "Suspended" },
+  });
   assert.equal(
     (await (await peer("workspace")).json()).projects.length,
     1,
     "Suspension must preserve team access across edits",
   );
-  await manage({ op: "team", team: { ...o.teams[0], users: [] } });
+  const currentOrg = await (await owner("management")).json();
+  await manage({
+    op: "team",
+    expected: currentOrg.teams[0],
+    team: { ...o.teams[0], users: [] },
+  });
   assert.equal((await (await peer("workspace")).json()).projects.length, 0);
   await manage({
     op: "project",
     id: p.id,
+    expected: currentOrg.projects[p.id],
     access: {
       ...o.projects[p.id],
       visibility: "Organization",
@@ -1082,6 +1113,10 @@ test("administrators can suspend and restore custom roles without replacing them
         await admin.call("manage", {
           op: "membership",
           id: reader.id,
+          expected: {
+            role: "Reader",
+            state: state === "Active" ? "Suspended" : "Active",
+          },
           state,
           role: "Reader",
         })
@@ -1096,6 +1131,7 @@ test("administrators can suspend and restore custom roles without replacing them
     (
       await owner("manage", {
         op: "settings",
+        expected: o.settings,
         settings: { ...o.settings, domains: ["example.org"] },
       })
     ).status,
@@ -9518,6 +9554,11 @@ test("Worker activity · read-only current jobs leave an overdue reminder, quota
       "worker_slot",
     ].map((table) => db.prepare("SELECT * FROM " + table).all());
   const before = snapshot();
+  for (const days of [1, 7, 30]) {
+    const range = await get("?days=" + days);
+    assert.equal(range.to, now);
+    assert.equal(range.from, now - days * 86400000);
+  }
   const page = await get("?state=Failed");
   assert.equal(page.metrics.count, 0);
   assert.equal(page.active.counts.Queued, 2);
@@ -9564,6 +9605,26 @@ test("Worker activity · confirmed model job has private, scoped, paged history 
     nextCursor: string | null;
   };
   const first = await memoryResult<Detail>(p.call(detail + "?limit=2"));
+  const evidence = workerPath + "/evidence/" + job.id;
+  const evidenceData = await memoryResult<WorkerActivity>(p.call(evidence));
+  assert.deepEqual(
+    evidenceData.attempts.map((a) => a.id),
+    [first.job.evidence?.id],
+  );
+  assert.deepEqual(
+    evidenceData.history.map((h) => h.id),
+    [first.job.evidence?.resultId],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(evidenceData),
+    /requestId|private instructions/,
+  );
+  const detach = db.prepare(
+    "UPDATE tasks SET fields=json_set(fields,'$.parentId',?) WHERE id=?",
+  );
+  detach.run(null, first.job.taskId);
+  assert.equal((await p.call(evidence)).status, 404);
+  detach.run(1, first.job.taskId);
   assert.deepEqual(
     first.events.map((e) => e.state),
     ["Queued", "Running"],
@@ -9604,6 +9665,7 @@ test("Worker activity · confirmed model job has private, scoped, paged history 
   assert.equal(incomplete.incomplete, 1);
   assert.equal(incomplete.metrics.count, 0);
   db.exec("UPDATE worker_jobs SET requestId='other'");
+  assert.equal((await p.call(evidence)).status, 404);
   assert.equal((await memoryResult<Detail>(p.call(detail))).job.evidence, null);
   const other = await p.call("projects", { name: "Other activity" });
   const foreign =
@@ -9695,6 +9757,10 @@ test("Worker activity · stable pagination after filtering, linked retries acros
   for (const query of [
     "?unknown=1",
     "?limit=101",
+    "?days=31",
+    "?days=7&from=1",
+    "?days=1&to=1",
+    "?days=1&cursor=" + cursor + "&resource=model",
     "?from=1&to=1",
     "?to=2592000001&from=0",
     "?runId=4.5",
@@ -9804,4 +9870,286 @@ test("Worker activity · permissions are rechecked for project, event and timeli
   for (const url of [path, path + "/jobs/1?cursor=old", path + "/runs/1"]) {
     assert.equal((await member(url)).status, 403);
   }
+});
+
+test("Directory · stale settings, role, team and access edits cannot replace newer decisions", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Concurrent", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const read = async () => (await owner("management")).json();
+  const save = async (body: object, code = 200) => {
+    const res = await owner("manage", body);
+    assert.equal(res.status, code, await res.text());
+  };
+  const project = await (
+    await owner("projects", { name: "Private work" })
+  ).json();
+  const team = {
+    name: "Design",
+    department: "",
+    description: "",
+    users: [],
+    managers: [],
+  };
+  await save({ op: "team", team });
+  await save({
+    op: "section",
+    section: { name: "Review", restricted: false, grants: [] },
+  });
+  await save({
+    op: "role",
+    role: { name: "Reader", rules: { view: "Allow" } },
+  });
+  const prior = await read();
+  const access = prior.projects[project.id],
+    section = prior.sections[0],
+    role = prior.roles[0],
+    settings = prior.settings;
+  const grant = prior.teams[0].id;
+  const changes = [
+    {
+      op: "project",
+      id: project.id,
+      expected: access,
+      access: { ...access, restricted: true, grants: [grant] },
+    },
+    {
+      op: "section",
+      expected: section,
+      section: { ...section, restricted: true },
+    },
+    {
+      op: "settings",
+      expected: settings,
+      settings: { ...settings, description: "Updated" },
+    },
+    { op: "role", expected: role, role: { ...role, rules: { view: "Deny" } } },
+    {
+      op: "team",
+      expected: prior.teams[0],
+      team: { ...prior.teams[0], description: "Updated" },
+    },
+  ];
+  for (const body of changes) {
+    await save(body);
+    await save(body, 409);
+  }
+  await save({ op: "project", id: project.id, access }, 409);
+  assert.equal((await read()).projects[project.id].restricted, true);
+  const current = (await read()).teams[0];
+  const membership = {
+    op: "team",
+    expected: current,
+    team: { ...current, users: [prior.me.id] },
+  };
+  const invite = {
+    op: "invite",
+    role: "Member",
+    email: "fresh@example.org",
+    team: grant,
+  };
+  const time = Date.now();
+  const clock = t.mock.method(Date, "now", () => time + 601000);
+  await save(membership, 403);
+  await save(invite, 403);
+  clock.mock.restore();
+  await save(membership);
+  const promotion = {
+    op: "team",
+    expected: membership.team,
+    team: { ...membership.team, managers: [prior.me.id] },
+  };
+  const older = t.mock.method(Date, "now", () => time + 601000);
+  await save(promotion, 403);
+  older.mock.restore();
+  await save(promotion);
+  await save(invite);
+});
+test("Directory · team rename updates saved filters only in the matching workspace", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const make = async (name: string) => {
+    const { id } = await (
+      await a.request("organizations", { name, kind: "Standard" })
+    ).json();
+    const request = client(a, a.cookie, id);
+    const project = await (await request("projects", { name })).json();
+    assert.equal(
+      (
+        await request("manage", {
+          op: "team",
+          team: {
+            name: "Design",
+            department: "",
+            description: "",
+            users: [],
+            managers: [],
+          },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await request("views", {
+          projectId: project.id,
+          mode: "List",
+          name: "Team view",
+          filters: { ...emptyFilters, team: "Design" },
+        })
+      ).status,
+      200,
+    );
+    return request;
+  };
+  const first = await make("One"),
+    second = await make("Two");
+  const old = (await (await first("management")).json()).teams[0];
+  assert.equal(
+    (
+      await first("manage", {
+        op: "team",
+        team: { ...old, name: "Studio" },
+        expected: old,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await (await first("workspace")).json()).views[0].filters.team,
+    "Studio",
+  );
+  assert.equal(
+    (await (await second("workspace")).json()).views[0].filters.team,
+    "Design",
+  );
+});
+test("Directory · background agent reads cannot extend an unattended workspace session", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await (
+    await a.request("organizations", { name: "Idle", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const prior = (await (await owner("management")).json()).settings;
+  assert.equal(
+    (
+      await owner("manage", {
+        op: "settings",
+        expected: prior,
+        settings: { ...prior, timeout: 1 },
+      })
+    ).status,
+    200,
+  );
+  const project = await (await owner("projects", { name: "Queue" })).json();
+  const now = Date.now();
+  const path = "projects/" + project.id + "/agents/work/";
+  const clock = t.mock.method(Date, "now", () => now + 45000);
+  for (const route of ["jobs", "activity"])
+    assert.equal((await owner(path + route)).status, 200);
+  clock.mock.mockImplementation(() => now + 61000);
+  for (const route of ["activity", "jobs"])
+    assert.equal((await owner(path + route)).status, 403);
+  clock.mock.restore();
+});
+test("Agents · oversized generated descriptions never become unapprovable pending plans", async (t) => {
+  const { agents, create, run, read, tasks } = await agentProject(t);
+  const description = "- [ ] " + "a".repeat(9994);
+  assert.equal((await create("Long", { description })).status, 201);
+  const rejected = await agents(run);
+  assert.equal(rejected.status, 400);
+  assert.match(await rejected.text(), /description limit/);
+  assert.equal((await read()).runs.length, 0);
+  assert.equal(
+    (
+      await agents({
+        op: "agent",
+        id: "planner",
+        version: 1,
+        body: { ...fromTemplate(0), onCreate: true },
+      })
+    ).status,
+    200,
+  );
+  await create("Automatic", { description });
+  const panel = await read();
+  assert.match(panel.triggerErrors.planner, /description limit/);
+  assert.equal(panel.runs.length, 0);
+  assert.equal((await tasks()).length, 2);
+  const step = {
+    phase: "Verify" as const,
+    title: "Test",
+    description: "a".repeat(10000),
+    needs: [],
+  };
+  assert.doesNotThrow(() => validateGraph([step]));
+  assert.throws(
+    () => validateGraph([{ ...step, description: step.description + "a" }]),
+    /description limit/,
+  );
+});
+test("Providers · reject partial SMTP configuration and release rejected AI response streams", async () => {
+  assert.throws(
+    () => smtpSettings({ MAIL_FROM: "relay@example.org" }),
+    /SMTP_URL/,
+  );
+  assert.throws(
+    () => smtpSettings({ SMTP_URL: "smtp://localhost" }),
+    /MAIL_FROM/,
+  );
+  assert.equal(
+    smtpSettings({
+      SMTP_URL: "smtp://localhost",
+      MAIL_FROM: "relay@example.org",
+    }).from,
+    "relay@example.org",
+  );
+  let cancelled = false;
+  const response = new Response(
+    new ReadableStream({
+      cancel() {
+        cancelled = true;
+      },
+    }),
+    { status: 503 },
+  );
+  await assert.rejects(readJSON(response));
+  assert.ok(cancelled);
+});
+
+test("Directory · an hourly cleanup failure is isolated and a later sweep can recover", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-maintenance-"));
+  const file = join(dir, "db");
+  const timers = t.mock.method(globalThis, "setInterval");
+  const a = await start(file);
+  const callbacks = timers.mock.calls
+    .filter(({ arguments: args }) => args[1] === 3600000)
+    .map(({ arguments: args }) => args[0] as () => void);
+  timers.mock.restore();
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    a.stop();
+    rmSync(dir, { recursive: true });
+  });
+  await a.request("me");
+  db.exec(
+    "UPDATE audit SET time=0;CREATE TRIGGER pause_prune BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'sensitive cleanup detail'); END",
+  );
+  const errors = t.mock.method(console, "error", () => {});
+  for (const sweep of callbacks) sweep();
+  const logs = errors.mock.calls.map((c) => c.arguments.join(" ")).join(" ");
+  assert.match(logs, /directory cleanup failed/);
+  assert.doesNotMatch(logs, /sensitive cleanup detail/);
+  db.exec("DROP TRIGGER pause_prune");
+  for (const sweep of callbacks) sweep();
+  assert.equal(
+    db.prepare("SELECT count(*) FROM audit WHERE time=0").pluck().get(),
+    0,
+  );
+  assert.equal((await a.request("workspace")).status, 200);
 });

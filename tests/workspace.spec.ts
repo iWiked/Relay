@@ -2830,3 +2830,257 @@ test("Worker overlay · mobile queue filters, live plan status and round trip to
   await details.getByRole("button", { name: "View worker activity" }).click();
   await expect(btn("Accept brief")).toBeEnabled();
 });
+
+test("Activity dashboard · queue to exact attempt, plan timeline and mobile focus", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  const { btn, dialog } = await briefPage(page, "Activity history");
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await btn("Preview brief").click();
+  await btn("Queue this step").click();
+  await expect(
+    dialog.getByRole("region", { name: "Worker jobs" }),
+  ).toContainText("Queued");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await page.keyboard.press("Escape");
+  await btn("Queue").click();
+  const queue = page.getByRole("dialog", { name: "Project queue" });
+  await queue.getByRole("button", { name: /Prepare job/ }).click();
+  await btn("Preview queued step").click();
+  await btn("Confirm queued request").click();
+  await expect(queue.getByRole("article")).toContainText("Completed");
+  await queue.getByText("Job history").click();
+  await queue.getByRole("button", { name: /Inspect job #/ }).click();
+  const job = page.getByRole("dialog", { name: /^Job #/ });
+  await expect(job.getByRole("region", { name: "Job events" })).toContainText(
+    "Running",
+  );
+  await btn("Open plan step").click();
+  const step = page.getByRole("region", { name: "Step execution" });
+  await step.getByRole("button", { name: "Step timeline" }).click();
+  const view = page.getByRole("dialog", { name: "Activity", exact: true });
+  await expect(view).toContainText(/Plan #\d+ · Task #\d+/);
+  await expect(view).toContainText("1 of 1");
+  const chart = view.getByRole("region", { name: "Plan timeline" });
+  const bar = chart.getByRole("button").first();
+  // Simulate completion after opening an inspector that still knows only
+  // the running attempt. Evidence must resolve its newly published result.
+  await page.route(
+    "**/work/activity/jobs/*",
+    async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.job.evidence.resultId = null;
+      await route.fulfill({ response, json: data });
+    },
+    { times: 1 },
+  );
+  await bar.press("Enter");
+  const attempt = job.getByRole("button", { name: /View attempt #/ });
+  await attempt.click();
+  await expect(page.getByRole("dialog", { name: /^Attempt #/ })).toContainText(
+    "Brief attempts",
+  );
+  await page.keyboard.press("Escape");
+  await expect(attempt).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(bar).toBeFocused();
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(chart).toBeHidden();
+  const row = view
+    .getByRole("region", { name: "Job list" })
+    .getByRole("button")
+    .first();
+  await row.click();
+  await expect(job).toContainText("Requested by");
+  expect(
+    await job
+      .locator(".activityPanel")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  await expect(row).toBeFocused();
+  await view.getByText("Filters", { exact: true }).click();
+  expect(
+    await view
+      .locator(".activityPanel")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await row.click();
+  await job.getByRole("button", { name: "View task queue" }).click();
+  await expect(page.getByRole("dialog", { name: "Task queue" })).toContainText(
+    "Completed",
+  );
+});
+
+test("Activity dashboard · exact VM evidence and unavailable report", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  const { btn, dialog } = await draftPage(page, "Report history", true, true);
+  await btn("Run fixture tests").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  await queue.getByRole("button", { name: /Prepare job/ }).click();
+  await btn("Preview queued step").click();
+  await btn("Confirm queued test").click();
+  await expect(queue.getByRole("article")).toContainText("Completed");
+  await queue.getByText("Job history").click();
+  await queue.getByRole("button", { name: /Inspect job #/ }).click();
+  const button = page.getByRole("button", { name: /View report #/ });
+  await button.click();
+  const report = page.getByRole("dialog", { name: /^Report #/ });
+  await expect(
+    report.getByRole("region", { name: "Fixture reports" }),
+  ).toContainText("Failed");
+  await page.keyboard.press("Escape");
+  await expect(button).toBeFocused();
+  await page.route("**/agents/work/evidence/*", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    for (const item of data.history)
+      for (const test of item.tests ?? []) test.id += 1000;
+    await route.fulfill({ response, json: data });
+  });
+  await button.click();
+  await expect(report).toContainText("Evidence unavailable");
+  await expect(
+    report.getByRole("region", { name: "Fixture reports" }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await btn("Open plan step").click();
+  await expect(
+    page.getByRole("region", { name: "Step execution" }),
+  ).toContainText("Completed");
+});
+
+test("Activity dashboard · active lanes, stable older pages and a filter change during polling", async ({
+  page,
+}) => {
+  test.setTimeout(75000);
+  const { btn } = await recallPage(page, "Activity filters");
+  await btn("Activity").click();
+  const view = page.getByRole("dialog", { name: "Activity", exact: true });
+  await expect(view).toContainText("No queued activity");
+  await expect(btn("Open queue")).toBeVisible();
+  const empty = page.waitForResponse((r) =>
+    r.url().includes("/work/activity?"),
+  );
+  await btn("Refresh").click();
+  const data = await (await empty).json();
+  const now = data.now;
+  const row = (id: number, resource = "model", state = "Completed") => ({
+    id,
+    taskId: id,
+    runId: 7,
+    step: 0,
+    agent: resource === "vm" ? "CSV" : "Researcher",
+    resource,
+    state,
+    kind: resource === "vm" ? "Fixture test" : "Research brief",
+    created: now - 5000 - id * 20,
+    started: now - 4000,
+    ended: now - 3000 + id,
+    endToEndMs: 2000 + id * 21,
+    valid: true,
+  });
+  const items = [
+    { ...row(32, "model", "Running"), active: true, ended: null },
+    { ...row(33, "vm", "Running"), active: true, ended: null },
+    {
+      ...row(34, "model", "Queued"),
+      active: true,
+      status: "Blocked",
+      reason: "Waiting for prerequisites",
+      started: null,
+      ended: null,
+    },
+  ];
+  const active = {
+    ...data.active,
+    items,
+    counts: { Running: 2, Queued: 1, Stopping: 0 },
+  };
+  const metrics = {
+    ...data.metrics,
+    count: 31,
+    completion: { numerator: 31, denominator: 31, ratio: 1 },
+  };
+  let reads = 0,
+    filtered = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/work/activity**", async (route) => {
+    const url = new URL(route.request().url());
+    const params = url.searchParams;
+    if (params.has("state")) {
+      filtered++;
+      if (filtered === 1) return route.fulfill({ json: data });
+      return route.fulfill({
+        status: 403,
+        json: { message: "Access revoked" },
+      });
+    }
+    const plan = url.pathname.endsWith("/runs/7");
+    const older = params.has("cursor");
+    const jobs = older
+      ? [row(1)]
+      : Array.from({ length: 30 }, (_, i) => row(31 - i));
+    if (plan && ++reads === 2) await pending;
+    await route.fulfill({
+      json: {
+        ...data,
+        metrics,
+        active,
+        nextCursor: older ? null : "page-two",
+        ...(plan
+          ? {
+              jobs: undefined,
+              lanes: { model: jobs, vm: [], unclassified: [] },
+              overlapMs: 1200,
+            }
+          : { jobs }),
+      },
+    });
+  });
+  const windowChoice = view.getByLabel("Activity window");
+  await windowChoice.focus();
+  await windowChoice.press("ArrowDown");
+  await expect(windowChoice).toBeFocused();
+  await expect(windowChoice).toHaveValue("7");
+  await expect(view).toContainText("31 of 31");
+  await expect(view).toContainText("Waiting for prerequisites");
+  await btn("Older jobs").click();
+  await expect(view).toContainText("updates paused");
+  await expect(view).toContainText("#1 · Research brief");
+  await expect(view).toContainText("31 of 31");
+  await view.getByRole("button", { name: /Latest jobs/ }).click();
+  await view.getByRole("button", { name: "Timeline #7" }).first().click();
+  const chart = view.getByRole("region", { name: "Plan timeline" });
+  await expect(chart).toContainText("#31 · Completed");
+  await expect(
+    view.getByRole("region", { name: "Job list" }).getByRole("button").nth(3),
+  ).toContainText("#31 · Research brief");
+  await expect(chart).toContainText("#32 · Running");
+  await expect(chart).toContainText("#33 · Running");
+  await expect(chart).toContainText("#34 · Blocked");
+  await expect(view).toContainText("Completed overlap · 1.2 s");
+  await view.getByText("Filters", { exact: true }).click();
+  await view.getByLabel("Final state").selectOption("Failed");
+  await expect.poll(() => reads, { timeout: 10000 }).toBe(2);
+  await btn("Apply filters").click();
+  await expect(view).toContainText("No queued activity");
+  release();
+  await expect(view).not.toContainText("Researcher");
+  await btn("Refresh").click();
+  await expect(view).toContainText("Access revoked");
+  await expect(view).not.toContainText("Server capacity");
+  await page.unroute("**/work/activity**");
+  await view.getByText("Filters", { exact: true }).click();
+  await view.getByRole("button", { name: "Reset" }).click();
+  await expect(view).toContainText("No queued activity");
+  await page.keyboard.press("Escape");
+  await expect(btn("Activity")).toBeFocused();
+});

@@ -1,5 +1,5 @@
 import { phases, type Step, type Skill, type Agent } from "../src/agents";
-import type { Project, Task } from "../src/model";
+import { taskFields, type Project, type Task } from "../src/model";
 import { Invalid } from "./identity";
 
 // The local provider consumes structured skills. It has no tools, credentials or network.
@@ -96,6 +96,15 @@ export function propose(
 
 // Each edge points to an earlier node. This also rejects cycles and unresolved IDs.
 export function validateGraph(steps: Step[]) {
+  if (
+    steps.some(
+      (step) =>
+        !taskFields.shape.description.safeParse(step.description).success,
+    )
+  )
+    throw new Invalid(
+      "A proposed step exceeds the task description limit. Split long checklist items into smaller tasks.",
+    );
   if (
     !steps.length ||
     steps.length > 20 ||

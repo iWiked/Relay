@@ -168,7 +168,11 @@ export function instructions(planning: boolean) {
   );
 }
 export async function readJSON(response: Response): Promise<unknown> {
-  if (!response.ok || !response.body) throw Error();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error();
+  }
+  if (!response.body) throw Error();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;

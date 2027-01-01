@@ -1,3 +1,4 @@
+import { Activity, type Scope } from "./agent-activity";
 import { Modal } from "./ui";
 import { JobQueue } from "./agent-jobs";
 import type { GraphJob } from "./jobs";
@@ -309,9 +310,12 @@ export function Agents({
     graphId !== undefined,
   );
   const [workerSettings, showWorkers] = useState(false);
+  const [activity, showActivity] = useState<Scope>();
   const [queue, showQueue] = useState<boolean | number>(false);
   const [traceRevision, refreshTrace] = useState(0);
-  const [focusStep, focus] = useState<{ run: number; task: number }>();
+  const [focusStep, focus] = useState<
+    { run: number; task: number } | undefined
+  >(traceId && taskId ? { run: traceId, task: taskId } : undefined);
   const [workerTask, viewWorkers] = useState<number>();
   const [workTrace, setWorkTrace] = useState<{
     run: Run;
@@ -327,6 +331,7 @@ export function Agents({
       !displayedRun ||
       displayedRun.state !== "Approved" ||
       workerTask ||
+      activity ||
       queue
     )
       return;
@@ -365,7 +370,7 @@ export function Agents({
       active = false;
       clearTimeout(timer);
     };
-  }, [displayedRun, workerTask, queue, space, path, traceRevision]);
+  }, [displayedRun, workerTask, queue, activity, space, path, traceRevision]);
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -436,6 +441,15 @@ export function Agents({
   // A workspace refresh can render before the effect starts the library request.
   // Keep writes locked until this exact snapshot has matching agent data.
   const locked = busy || loaded.workspace !== data;
+  function showPlan(id: number, task: number) {
+    showActivity(undefined);
+    showQueue(false);
+    viewWorkers(undefined);
+    focus({ run: id, task });
+    link(id);
+    select(id);
+    graph(id);
+  }
   function edit(d?: AgentDialog) {
     clear();
     show(d);
@@ -514,6 +528,13 @@ export function Agents({
               ? "Ollama configured · Local only"
               : "Local rules · No API costs"}
         </span>
+        <button
+          className="outline"
+          disabled={locked}
+          onClick={() => showActivity({})}
+        >
+          Activity
+        </button>
         <button
           className="outline"
           disabled={locked}
@@ -636,6 +657,7 @@ export function Agents({
             }
             focusStep={focusStep}
             viewQueue={showQueue}
+            viewActivity={(runId, taskId) => showActivity({ runId, taskId })}
             viewWorker={viewWorkers}
             key={displayedRun?.id ?? 0}
             panel={panel}
@@ -1093,6 +1115,21 @@ export function Agents({
           }}
         />
       )}
+      {activity && (
+        <Activity
+          key={space + "-" + project.id}
+          path={path + "/work"}
+          project={project.name}
+          initial={activity}
+          space={space}
+          close={() => showActivity(undefined)}
+          queue={(task) => {
+            showActivity(undefined);
+            showQueue(task ?? true);
+          }}
+          plan={showPlan}
+        />
+      )}
       {queue && (
         <Modal
           title={typeof queue === "number" ? "Task queue" : "Project queue"}
@@ -1110,13 +1147,8 @@ export function Agents({
               showQueue(false);
               viewWorkers(id);
             }}
-            trace={(id, task) => {
-              showQueue(false);
-              focus({ run: id, task });
-              link(id);
-              select(id);
-              graph(id);
-            }}
+            trace={showPlan}
+            taskQueue={showQueue}
           />
         </Modal>
       )}
@@ -1125,6 +1157,7 @@ export function Agents({
           projectId={project.id}
           space={space}
           taskId={workerTask}
+          trace={(id) => showPlan(id, workerTask)}
           close={() => viewWorkers(undefined)}
         />
       )}

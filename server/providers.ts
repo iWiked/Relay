@@ -47,6 +47,12 @@ export function savedProviders(): Settings {
   }
 }
 
+export function smtpSettings(env: NodeJS.ProcessEnv) {
+  const url = env.SMTP_URL?.trim(),
+    from = env.MAIL_FROM?.trim();
+  if (!!url !== !!from) throw Error("Supply both SMTP_URL and MAIL_FROM.");
+  return { url, from };
+}
 export function providerConfig(settings: Settings, send = fetch) {
   const providers: NonNullable<Config["providers"]> = {};
   for (const name of ["google", "github"] as const) {

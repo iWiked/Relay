@@ -30,7 +30,7 @@ export function DraftResult({
   follow,
 }: {
   item: WorkerRecord;
-  follow: (id: number) => void;
+  follow?: (id: number) => void;
 }) {
   const [view, setView] = useState<(typeof views)[number]>("Changes");
   if (!item.draft || !item.changes) return null;
@@ -43,7 +43,9 @@ export function DraftResult({
         <strong>
           {fixture.file} · {fixture.version}
         </strong>
-        <b className="untested">{testLabel(item.tests)}</b>
+        {(follow || !!item.tests?.length) && (
+          <b className="untested">{testLabel(item.tests)}</b>
+        )}
       </div>
       <small>
         {item.route.join(" → ")} · v{item.version}
@@ -63,13 +65,15 @@ export function DraftResult({
             {correction.reviewId && " · Review #" + correction.reviewId}
           </strong>
           <small>Changes compare this proposal with the previous draft.</small>
-          <button
-            type="button"
-            className="text"
-            onClick={() => follow(correction.sourceId)}
-          >
-            View draft #{correction.sourceId} and report
-          </button>
+          {follow && (
+            <button
+              type="button"
+              className="text"
+              onClick={() => follow(correction.sourceId)}
+            >
+              View draft #{correction.sourceId} and report
+            </button>
+          )}
         </div>
       )}
       <Reports item={item} />

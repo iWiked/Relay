@@ -1,3 +1,4 @@
+import { records as activityRecords } from "./activity-records";
 import { activityRoutes } from "./activity";
 import { jobService, jobCommand, jobQuery, type Dispatch } from "./jobs";
 import { rowCheck } from "../src/fixture";
@@ -831,8 +832,9 @@ export function workerRoutes(
       );
     }
   }).immediate();
+  const queryId = z.string().regex(/^\d+$/).transform(Number).pipe(id);
   const taskQuery = z.strictObject({
-    taskId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
+    taskId: queryId,
   });
   // Keep a detached child's history reachable without fetching any checklist text.
   app.get(path + "/source", (req, res) => {
@@ -980,6 +982,48 @@ export function workerRoutes(
     s.access(c, pid);
     const { taskId } = taskQuery.parse(req.query);
     res.json(load(c, pid, taskId).activity);
+  });
+  // Evidence can outlive the original step binding. Re-resolve it at click
+  // time and select only the attempt, review source or report for this job.
+  app.get(path + "/evidence/:jobId", (req, res) => {
+    const pid = id.parse(Number(req.params.id)),
+      c = context(res);
+    const jobId = queryId.parse(req.params.jobId);
+    const evidence = db.transaction(() => {
+      s.access(c, pid);
+      const job = activityRecords(db, pid, { jobId })[0];
+      if (!job?.evidence) throw new Invalid("Evidence unavailable", 404);
+      const ref = job.evidence;
+      const { activity } = load(c, pid, job.taskId);
+      const attempts =
+        ref.type === "attempt"
+          ? activity.attempts.filter(
+              (a) => a.id === ref.id && a.resultId === ref.resultId,
+            )
+          : [];
+      const source = attempts[0]?.review?.sourceId;
+      const history = activity.history
+        .filter(
+          (h) =>
+            (h.id === ref.resultId || h.id === source) &&
+            h.inputs.planId === job.runId &&
+            h.inputs.task.id === job.taskId,
+        )
+        .map((h) => ({
+          ...h,
+          tests: h.tests?.filter((t) => ref.type === "test" && t.id === ref.id),
+        }));
+      return {
+        reference: ref,
+        attempts: attempts.map(
+          ({ requestId: _private, ...attempt }) => attempt,
+        ),
+        history,
+        runId: job.runId,
+        taskId: job.taskId,
+      };
+    })();
+    res.json(evidence);
   });
   function submit(
     c: Context,

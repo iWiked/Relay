@@ -1,6 +1,6 @@
 # Phase 4.6.1 · Worker activity API
 
-Use this read service for the [Activity design](phase-4.6.md). It covers queued jobs only. The dashboard and typed failure diagnostics are later phases. No migration, provider, worker or new background process is required.
+Use this read service for the [Activity design](phase-4.6.md). It covers queued jobs only. The [dashboard](phase-4.6.2.md) uses this API. Typed failure diagnostics are planned. No migration, provider, worker or new background process is required.
 
 ## Requests
 
@@ -16,7 +16,7 @@ For example, `GET /api/projects/1/agents/work/activity?resource=vm&limit=10` ret
 
 ### Parameters
 
-- `from` and `to` are UTC epoch milliseconds. The window includes its start and excludes its end. The default is the last 24 hours. The maximum width is 30 days.
+- `from` and `to` are UTC epoch milliseconds. The window includes its start and excludes its end. The default is the last 24 hours. The maximum width is 30 days. Since Phase 4.6.2 you can also request a rolling window with `days=1`, `7` or `30` based on server time. Omit `days` when using explicit bounds or following a cursor.
 - `runId`, `taskId`, exact saved `worker` label, `kind` and `resource` apply to active and historical jobs. Resource accepts `model`, `vm` or `unclassified`. Use the stored job kind, for example `Research brief`. The saved label can refer to more than one worker.
 - `state` takes a terminal state and `verdict` takes a terminal VM verdict. Both affect history only. A completed VM job with a Failed report contributes to completion and reduces the VM pass rate.
 - `limit` defaults to 30 and accepts 1 through 100. Send `nextCursor` as `cursor` with the same filters to continue. The cursor fixes the absolute window and last timestamp and job ID. Event cursors belong to one job and use the last revision. A restart invalidates cursors. Start over after a 400 response. Job details accept only pagination parameters.

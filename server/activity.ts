@@ -4,14 +4,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { jobStatus, type JobEvent } from "../src/jobs";
 import { metrics, overlapMs } from "./activity-metrics";
-import {
-  modelKinds,
-  terminalStates,
-  verdicts,
-  visibleRun,
-  records,
-  type ActivityRow,
-} from "./activity-records";
+import { modelKinds, terminalStates, verdicts } from "../src/activity-options";
+import { visibleRun, records, type ActivityRow } from "./activity-records";
 import { context } from "./directory";
 import { Invalid } from "./identity";
 import type { WorkerServices } from "./work";
@@ -35,6 +29,7 @@ const paging = z.strictObject({
   cursor: z.string().max(256).optional(),
 });
 const filters = z.strictObject({
+  days: z.enum(["1", "7", "30"]).optional(),
   from: bound.optional(),
   to: bound.optional(),
   runId: id.optional(),
@@ -143,7 +138,14 @@ export function activityRoutes(
 
   function history(pid: number, query: Query, plan?: number) {
     const now = Date.now();
-    const { from: lower, to: upper, limit, cursor: token, ...filter } = query;
+    const {
+      days,
+      from: lower,
+      to: upper,
+      limit,
+      cursor: token,
+      ...filter
+    } = query;
     if (plan !== undefined) {
       if (filter.runId !== undefined && filter.runId !== plan) invalid();
       filter.runId = plan;
@@ -158,7 +160,8 @@ export function activityRoutes(
             .tuple([time, time, time, positive])
             .parse(cursor.read(scope, token));
     const to = upper ?? page?.[1] ?? now;
-    const from = lower ?? page?.[0] ?? to - day;
+    if (days && (lower !== undefined || upper !== undefined || page)) invalid();
+    const from = lower ?? page?.[0] ?? to - day * Number(days ?? 1);
     if (
       from < 0 ||
       from >= to ||

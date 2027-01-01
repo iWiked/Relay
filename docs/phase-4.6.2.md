@@ -1,0 +1,13 @@
+# Phase 4.6.2 · Activity dashboard
+
+Open **Agents → Activity** to see jobs submitted through this project's queue. The default window covers the last 24 hours on the server clock. Choose 7 or 30 days or expand **Filters**. Worker labels match exactly as recorded at submission. A rename can split a worker's history, and two workers may share a label. Times display in your local time zone.
+
+- **Now** shows matching active work. Capacity covers the whole server. A busy slot can belong to another project.
+- **Totals** count all jobs that finished in the window, including those on later pages. Final state and VM verdict filter finished jobs only. Completion means execution finished. A completed job can still have a failed VM report. Acceptance and task status are separate decisions.
+- **Timings and outcomes** breaks down samples and exclusions by resource. Before start includes time awaiting approvals, pauses and scheduling. Unreliable durations appear as unknown. A retry counts as a separate job.
+- **Timeline** opens a plan on one shared axis for the visible jobs. Stripes show time before execution, solid bars show execution. Intervals are clipped to the window. The inspector preserves full durations. Completed overlap covers the full matching plan window, including completed jobs crossing its right edge. It includes setup time and does not establish speedup. Narrow screens use the chronological job list.
+- **Job history → Inspect job** opens the same details from Queue. Select a job to see its requester, events, linked retries and exact attempt or report. Opening evidence rechecks access. The separate worker endpoint `GET /api/projects/:id/agents/work/evidence/:jobId` checks the current step binding and resolves evidence in one read transaction. A missing reference displays **Evidence unavailable**. Close evidence to return to the same selection. Open the task queue for controls or the plan step for dependencies. **Step timeline** in the graph filters by both plan and task.
+
+Activity uses the [read-only API](phase-4.6.1.md). First pages refresh every five seconds with active jobs and every 30 seconds when idle. Paging pauses updates. Hidden tabs and covered views suspend their reads. A failed refresh clears its results and stops polling. Retry or return to the latest jobs after a server restart. No new storage, provider, or runner configuration is required.
+
+Run `npm run check` to include the browser scenarios. The tests use an isolated workspace with simulated providers. The pagination and polling scenario uses controlled responses alongside the server suite's database-backed window and cursor tests.

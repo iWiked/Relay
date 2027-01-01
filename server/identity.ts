@@ -1,6 +1,6 @@
 import { betterAuth } from "better-auth";
 import { googlePrompt } from "./google";
-import { providerConfig, savedProviders } from "./providers";
+import { smtpSettings, providerConfig, savedProviders } from "./providers";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { getMigrations } from "better-auth/db/migration";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
@@ -52,9 +52,10 @@ export function localConfig(baseURL: string): Config {
     ...savedProviders(),
     ...env,
   });
-  if (deliver && env.SMTP_URL)
+  const { url: smtpUrl, from } = smtpSettings(env);
+  if (deliver && smtpUrl)
     throw Error("Choose Resend or SMTP for email delivery.");
-  const smtp = env.SMTP_URL && nodemailer.createTransport(env.SMTP_URL);
+  const smtp = smtpUrl && nodemailer.createTransport(smtpUrl);
   return {
     baseURL,
     secret: key(".data/auth.key"),
@@ -68,7 +69,7 @@ export function localConfig(baseURL: string): Config {
         const text = subject + "\n\n" + url;
         if (smtp)
           await smtp.sendMail({
-            from: env.MAIL_FROM,
+            from,
             to: email,
             subject,
             text,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Express, Response } from "express";
 import type Database from "better-sqlite3";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
@@ -208,7 +209,15 @@ export function directory(
     );
   }
   prune();
-  const timer = setInterval(prune, 3600000);
+  const timer = setInterval(() => {
+    try {
+      prune();
+    } catch {
+      console.error(
+        "Relay directory cleanup failed. Retrying at the next hourly sweep.",
+      );
+    }
+  }, 3600000);
   timer.unref();
   const create = db.transaction((actor: Actor, body: Org) => {
     const id = Number(
@@ -241,7 +250,7 @@ export function directory(
     save(c);
     audit(c, "Local projects claimed", String(projects.length));
   }
-  function current(actor: Actor, id: number) {
+  function current(actor: Actor, id: number, touch = true) {
     const o = read(id);
     const me = o.members.find((m) => m.id === actor.id && m.state === "Active");
     requireAccess(me, "Workspace membership required");
@@ -261,11 +270,12 @@ export function directory(
       Date.now() - Number(last ?? actor.created) < o.settings.timeout * 60000,
       "Session inactive. Sign in again.",
     );
-    db.prepare("INSERT OR REPLACE INTO usage VALUES(?,?,?)").run(
-      actor.session,
-      id,
-      Date.now(),
-    );
+    if (touch)
+      db.prepare("INSERT OR REPLACE INTO usage VALUES(?,?,?)").run(
+        actor.session,
+        id,
+        Date.now(),
+      );
     return { actor, id, org: o, me };
   }
   app.use("/api", async (req, res, next) => {
@@ -456,7 +466,12 @@ export function directory(
           res.locals.personal,
       ),
     );
-    res.locals.access = current(res.locals.actor, id);
+    // These endpoints refresh automatically, even at an unattended desk.
+    // Recheck the session on each read without extending its idle lifetime.
+    const passive =
+      (req.method === "GET" || req.method === "HEAD") &&
+      /^\/projects\/\d+\/agents\/(work|memory|reviews)(\/|$)/i.test(req.path);
+    res.locals.access = current(res.locals.actor, id, !passive);
     next();
   });
   app.post("/api/claim", (req, res) => {
@@ -608,10 +623,25 @@ export function directory(
         after = "",
         pid: number | undefined,
         event = op;
+      // Form edits replace a whole record. Compare the exact snapshot the
+      // editor loaded, without invalidating unrelated administration forms.
+      function unchanged(current: unknown) {
+        requireAccess(
+          isDeepStrictEqual(body.expected, current),
+          "Settings changed. Reload Relay before saving again.",
+          409,
+        );
+      }
+      const restrictedTeam = (id: string) =>
+        o.sections.some((s) => s.restricted && s.grants.includes(id)) ||
+        Object.values(o.projects).some(
+          (p) => p.restricted && p.grants.includes(id),
+        );
       switch (op) {
         case "settings": {
           owner();
           fresh(a);
+          unchanged(o.settings);
           const next = settings.parse(body.settings);
           if (!o.settings.discoverable && next.discoverable)
             requireAccess(
@@ -674,6 +704,7 @@ export function directory(
               isOwner(m) && o.teams.some((t) => t.id === input.team),
               "Only owners can preassign teams.",
             );
+          if (input.team && restrictedTeam(input.team)) fresh(a);
           const token = randomBytes(32).toString("hex");
           link = config.baseURL + "/#join=" + c.id + "." + token;
           o.invites.push({
@@ -807,6 +838,11 @@ export function directory(
               domainAllowed(o, u.email),
               "This email domain is not permitted.",
             );
+          if (
+            body.expected !== undefined ||
+            (body.state !== undefined && body.role !== undefined)
+          )
+            unchanged({ role: u.role, state: u.state });
           if (state === "Active" && requiresMfa(o, { ...u, role }))
             requireAccess(
               hasMfa(u.id),
@@ -860,7 +896,9 @@ export function directory(
             400,
           );
           target = r.name;
-          before = JSON.stringify(o.roles.find((x) => x.name === r.name) ?? {});
+          const old = o.roles.find((x) => x.name === r.name);
+          unchanged(old);
+          before = JSON.stringify(old ?? {});
           after = JSON.stringify(r);
           o.roles = o.roles.filter((x) => x.name !== r.name).concat(r);
           break;
@@ -911,6 +949,7 @@ export function directory(
         case "team": {
           const old = o.teams.find((t) => t.id === body.team?.id);
           if (!old?.managers.includes(m.id)) check(c, "manageTeams");
+          unchanged(old);
           const t = team.parse({ ...body.team, id: old?.id ?? randomUUID() });
           requireAccess(
             !t.department || o.departments.some((d) => d.id === t.department),
@@ -947,6 +986,13 @@ export function directory(
             "Choose a unique team name.",
             400,
           );
+          if (
+            old &&
+            restrictedTeam(t.id) &&
+            (!isDeepStrictEqual(new Set(t.users), new Set(old.users)) ||
+              !isDeepStrictEqual(new Set(t.managers), new Set(old.managers)))
+          )
+            fresh(a);
           if (old && old.name !== t.name) {
             requireAccess(isOwner(m), "Only owners can rename teams.");
             const updated = db
@@ -955,6 +1001,9 @@ export function directory(
               )
               .pluck()
               .all(t.name, c.id, old.name);
+            db.prepare(
+              "UPDATE savedViews SET filters=json_set(filters,'$.team',?) WHERE projectId IN (SELECT id FROM projects WHERE space=?) AND json_extract(filters,'$.team')=?",
+            ).run(t.name, c.id, old.name);
             for (const taskId of updated)
               onReassignment(c, Number(taskId), "team", old.name);
           }
@@ -968,6 +1017,7 @@ export function directory(
           owner();
           fresh(a);
           const old = o.sections.find((s) => s.id === body.section?.id);
+          unchanged(old);
           const s = section.parse({
             ...body.section,
             id: old?.id ?? randomUUID(),
@@ -991,6 +1041,7 @@ export function directory(
           pid = positive.parse(body.id);
           const old = o.projects[pid];
           requireAccess(old, "Unknown project", 404);
+          unchanged(old);
           const p = projectAccess.parse({
             ...body.access,
             creator: old.creator,

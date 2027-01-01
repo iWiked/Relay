@@ -1,0 +1,214 @@
+.activityPanel {
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px 26px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.activityPanel > * {
+  flex: none;
+  min-width: 0;
+}
+.activityPanel :is(button, input, select, summary),
+dialog:has(> .activityPanel) > .modalTitle .icon {
+  min-height: 44px;
+}
+.activityPanel :is(input, select) {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: white;
+}
+.activityPanel .agentRow h2 {
+  margin-right: auto;
+}
+.activityPanel :is(p, small) {
+  display: block;
+  color: #555e75;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.activityPanel summary {
+  cursor: pointer;
+  align-content: center;
+  font-weight: 550;
+}
+.activityFilters summary svg {
+  vertical-align: middle;
+  margin: 0 4px;
+}
+.activityFilters form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(183px, 100%), 1fr));
+  gap: 12px;
+  padding: 10px 0;
+}
+.activityFilters label {
+  display: grid;
+  gap: 5px;
+  color: #444e64;
+  font-size: 13px;
+}
+.activityFilters .agentRow {
+  align-self: end;
+}
+.activityFilters,
+.activityEvent,
+.activityJob {
+  border-bottom: 1px solid var(--line);
+}
+.activityEvent {
+  padding: 10px 0;
+}
+.activityNow {
+  border-left: 3px solid var(--brand);
+  background: #f6f5ff;
+  border-radius: 4px 10px 10px 4px;
+  padding: 10px 14px;
+}
+.activityStats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.activityStats > div {
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 14px;
+  color: #505975;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.activityStats strong {
+  font-size: 18px;
+  color: #222943;
+  display: block;
+  margin-top: 6px;
+}
+.activityState {
+  background: var(--lav);
+  color: #4633b4;
+  padding: 3px 8px;
+  border-radius: 7px;
+  display: inline-block;
+  font-size: 12px;
+}
+.activityState[data-state="Completed"] {
+  background: #e1f6ed;
+  color: #096044;
+}
+.activityState:is([data-state="Blocked"], [data-state="Failed"]) {
+  color: #a33229;
+  background: #fbecea;
+}
+.activityJob,
+.activityJob > button:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.activityJob > button:first-child {
+  padding: 12px 4px;
+  flex: 1;
+  min-width: 0;
+}
+.activityJob > button > span:last-child {
+  text-align: right;
+  max-width: 48%;
+}
+.activityJob button:hover,
+.activityChart button:hover {
+  background: var(--soft);
+}
+.activityChart {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+}
+.activityKey {
+  font-size: 12px;
+}
+.activityKey:before,
+.activityTrack i {
+  background: repeating-linear-gradient(120deg, #afa6e7 0 3px, #efedff 3px 6px);
+}
+.activityKey:before {
+  content: "";
+  display: inline-block;
+  width: 18px;
+  height: 10px;
+  margin-right: 6px;
+}
+.activityKey.solid:before,
+.activityTrack .activityExecution {
+  background: var(--brand);
+}
+.activityAxis {
+  display: flex;
+  justify-content: space-between;
+  margin-left: 175px;
+}
+.activityChart button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 167px 1fr;
+  font-size: 13px;
+}
+.activityTrack {
+  position: relative;
+  background: var(--soft);
+  height: 16px;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.activityTrack i {
+  position: absolute;
+  height: 100%;
+  top: 0;
+  min-width: 2px;
+  max-width: 100%;
+}
+@media (max-width: 680px) {
+  .activityPanel {
+    padding: 14px;
+    gap: 12px;
+  }
+  .activityChart {
+    display: none;
+  }
+  .activityStats {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .activityStats > div {
+    flex-direction: row;
+    align-items: center;
+    padding: 10px;
+  }
+  .activityStats strong {
+    font-size: 15px;
+    margin: 0;
+  }
+  .activityJob {
+    display: block;
+    padding: 8px 0;
+  }
+  .activityJob > button:first-child {
+    width: 100%;
+    gap: 6px;
+  }
+  .activityPanel .agentRow h2 {
+    width: 100%;
+  }
+}

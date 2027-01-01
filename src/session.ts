@@ -56,8 +56,10 @@ export async function request<T = unknown>(
   path: string,
   body?: object,
   space?: number,
+  signal?: AbortSignal,
 ): Promise<T> {
   const response = await fetch("/api/" + path, {
+    signal,
     method: body ? "POST" : "GET",
     headers: {
       ...(body ? { "content-type": "application/json" } : {}),

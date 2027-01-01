@@ -1,6 +1,6 @@
 # Phase 4.6 · Agent observability
 
-**Status.** [Phase 4.6.1](phase-4.6.1.md) implements the read-only API. The dashboard, diagnostics and additional measurements remain planned.
+**Status.** [Phase 4.6.1](phase-4.6.1.md) implements the read-only API. [Phase 4.6.2](phase-4.6.2.md) adds the dashboard. Diagnostics and additional measurements remain planned.
 
 **Design proposal.** Add a read-only **Activity** view to a project's Agents screen. Start with jobs submitted through the [worker queue](phase-4.5.1.md). Keep the [plan graph](phase-4.5.4.md) for dependencies and decisions. Use Activity to answer three questions.
 

@@ -1,4 +1,9 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import {
+  useSyncExternalStore,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+} from "react";
 import {
   Orbit,
   Globe,
@@ -94,6 +99,14 @@ export function shortDate(date: string) {
       })
     : "—";
 }
+function listenForVisibility(update: () => void) {
+  document.addEventListener("visibilitychange", update);
+  return () => document.removeEventListener("visibilitychange", update);
+}
+export function usePageVisible() {
+  return useSyncExternalStore(listenForVisibility, () => !document.hidden);
+}
+
 export function Modal({
   title,
   close,
@@ -106,7 +119,7 @@ export function Modal({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     return () => dialog.close();
@@ -118,6 +131,7 @@ export function Modal({
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         close?.();
       }}
     >

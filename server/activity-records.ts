@@ -1,33 +1,7 @@
 import type Database from "better-sqlite3";
 import type { JobKind, JobState } from "../src/jobs";
-import type { Verdict } from "../src/fixture";
+import { modelKinds, verdicts } from "../src/activity-options";
 import { durations, type Resource } from "./activity-metrics";
-
-export const modelKinds = [
-  "Research brief",
-  "Code draft",
-  "Draft review",
-  "Correction",
-] as const satisfies readonly JobKind[];
-export const verdicts = [
-  "Passed",
-  "Failed",
-  "Cancelled",
-  "Interrupted",
-  "Timeout",
-  "Resource limit",
-  "Invalid output",
-  "Isolation unavailable",
-  "Cleanup unconfirmed",
-  "Discarded",
-] as const satisfies readonly Verdict[];
-export const terminalStates = [
-  "Completed",
-  "Failed",
-  "Cancelled",
-  "Discarded",
-  "Interrupted",
-] as const satisfies readonly JobState[];
 
 type RecordRow = {
   id: number;

@@ -12,7 +12,7 @@ import { BriefResult, WorkerNotes, AttemptHistory } from "./agent-brief";
 import type { NoteRef } from "./memory";
 import type { BriefInput, BriefPreview, BriefAttempt } from "./work";
 import { ClipboardList, RefreshCw } from "lucide-react";
-import { Modal } from "./ui";
+import { Modal, usePageVisible } from "./ui";
 import { message, request } from "./session";
 import type {
   Checklist,
@@ -287,6 +287,8 @@ export function WorkerDialog({
   );
   const [data, setData] = useState<WorkerActivity>();
   const [queueOpen, openQueue] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const visible = usePageVisible() && !inspecting;
   const [refresh, reload] = useState(0);
   const [busy, wait] = useState(false);
   const [error, report] = useState("");
@@ -379,6 +381,7 @@ export function WorkerDialog({
       : "checklist";
   const prior = data?.history.filter((h) => h !== pending) ?? [];
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     request<WorkerActivity>(path + "?taskId=" + taskId, undefined, space)
       .then((d) => {
@@ -415,14 +418,15 @@ export function WorkerDialog({
     return () => {
       active = false;
     };
-  }, [path, taskId, space, refresh]);
+  }, [path, taskId, space, refresh, visible]);
   useEffect(() => {
     // Each completed read supplies fresh data and starts the next timer.
     // Starting a read must not invalidate a slower pending response.
-    if (!data || (!running && !sending && !testingNow) || error) return;
+    if (!visible || !data || (!running && !sending && !testingNow) || error)
+      return;
     const timer = setTimeout(() => reload((n) => n + 1), 1000);
     return () => clearTimeout(timer);
-  }, [running, sending, testingNow, data, error]);
+  }, [running, sending, testingNow, data, error, visible]);
   useEffect(() => {
     title.current?.focus();
   }, [preview, !!data, pending?.id, running?.id, error, retry]);
@@ -874,6 +878,8 @@ export function WorkerDialog({
                     path={path}
                     space={space}
                     taskId={taskId}
+                    onInspect={setInspecting}
+                    trace={trace}
                     changed={() => reload((n) => n + 1)}
                   />
                 )}

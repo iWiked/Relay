@@ -39,6 +39,7 @@ type Props = {
   jobs: GraphJob[];
   focusStep?: { run: number; task: number };
   liveState: "loading" | "loaded" | "unavailable";
+  viewActivity: (run: number, task: number) => void;
   viewQueue: (id: number) => void;
   viewWorker: (id: number) => void;
   panel: AgentPanel;
@@ -262,6 +263,7 @@ export function AgentMap({
   focusStep,
   liveState,
   viewQueue,
+  viewActivity,
   work,
   viewWorker,
   panel,
@@ -387,6 +389,14 @@ export function AgentMap({
                   </div>
                 ))}
               </div>
+              {run?.state === "Approved" && (
+                <button
+                  className="outline"
+                  onClick={() => viewActivity(run.id, task.id)}
+                >
+                  Step timeline
+                </button>
+              )}
               <button className="outline" onClick={() => viewQueue(task.id)}>
                 View task queue
               </button>

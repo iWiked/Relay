@@ -1,3 +1,5 @@
+import { JobInspector } from "./activity-detail";
+import { usePageVisible } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import {
   jobStatus,
@@ -18,6 +20,8 @@ type Props = {
   taskId?: number;
   activity?: (task: number) => void;
   trace?: (run: number, task: number) => void;
+  onInspect?: (open: boolean) => void;
+  taskQueue?: (task: number) => void;
   allTasks?: () => void;
   changed?: () => void;
 };
@@ -119,8 +123,16 @@ export function JobQueue({
   activity,
   trace,
   allTasks,
+  taskQueue,
+  onInspect,
   changed,
 }: Props) {
+  const visible = usePageVisible();
+  const [inspector, setInspector] = useState<number>();
+  function inspect(id?: number) {
+    setInspector(id);
+    onInspect?.(id !== undefined);
+  }
   const [page, setPage] = useState<QueuePage>();
   const [dueOnly, setDueOnly] = useState(false);
   const [group, filter] = useState<QueueGroup>();
@@ -136,6 +148,7 @@ export function JobQueue({
   const heading = useRef<HTMLHeadingElement>(null);
   const endpoint = path + "/jobs";
   useEffect(() => {
+    if (inspector || !visible) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const params = new URLSearchParams();
@@ -166,6 +179,8 @@ export function JobQueue({
       clearTimeout(timer);
     };
   }, [
+    inspector,
+    visible,
     endpoint,
     space,
     taskId,
@@ -445,6 +460,13 @@ export function JobQueue({
         )}
         <details>
           <summary>Job history</summary>
+          <button
+            className="text"
+            disabled={busy}
+            onClick={() => inspect(job.id)}
+          >
+            Inspect job #{job.id}
+          </button>
           {job.events.map((e, i) => (
             <small key={i}>
               {e.state} · {e.by} · {new Date(e.created).toLocaleString()}
@@ -460,6 +482,23 @@ export function JobQueue({
       aria-label="Worker jobs"
       aria-busy={busy}
     >
+      {inspector && (
+        <JobInspector
+          id={inspector}
+          path={path}
+          space={space}
+          close={() => inspect(undefined)}
+          plan={trace}
+          queue={
+            taskQueue
+              ? (task) => {
+                  inspect(undefined);
+                  taskQueue(task);
+                }
+              : undefined
+          }
+        />
+      )}
       <div className="agentRow">
         <h3 tabIndex={-1} ref={heading}>
           {selected
