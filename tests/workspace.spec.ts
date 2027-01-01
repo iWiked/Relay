@@ -2767,3 +2767,66 @@ test("Worker parallel · project owner opts in and rolls back from the mobile qu
     await queue.evaluate((el) => el.scrollWidth <= el.clientWidth),
   ).toBeTruthy();
 });
+
+test("Worker overlay · mobile queue filters, live plan status and round trip to evidence", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  const { btn, dialog } = await briefPage(page, "Live plan");
+  await page.setViewportSize({ width: 360, height: 800 });
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await btn("Preview brief").click();
+  await btn("Queue this step").click();
+  await expect(
+    dialog.getByRole("region", { name: "Worker jobs" }),
+  ).toContainText("Queued");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await page.keyboard.press("Escape");
+  await btn("Queue").click();
+  const queue = page.getByRole("dialog", { name: "Project queue" });
+  const filters = queue.getByRole("group", { name: "Filter jobs" });
+  await filters.getByRole("button", { name: "Running" }).click();
+  await expect(queue).toContainText("No matching jobs");
+  await filters.getByRole("button", { name: "Queued" }).click();
+  const job = queue.getByRole("article");
+  await expect(job).toContainText("Queued");
+  expect(
+    await queue.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  const response = page.waitForResponse(
+    (r) =>
+      r.url().includes("/agents/work/trace?") && r.url().includes("view=live"),
+  );
+  await job.getByRole("button", { name: /Plan #/ }).click();
+  const trace = await response;
+  const current = (await trace.json()).jobs[0];
+  const endpoint = trace.url().split("/trace?")[0] + "/jobs";
+  const details = page.getByRole("region", { name: "Step execution" });
+  await expect(details).toContainText("#" + current.id + " · Queued");
+  const step = page.locator(".mapNode.step[aria-pressed=true]");
+  await expect(step).toContainText("Queued");
+  const ws = trace.request().headers()["x-workspace"];
+  const pause = await page.request.post(endpoint, {
+    headers: ws ? { "x-workspace": ws } : {},
+    data: { op: "pause", id: current.id, revision: 1 },
+  });
+  expect(pause.ok()).toBeTruthy();
+  await expect(step).toContainText("Paused", { timeout: 12000 });
+  await expect(details).toContainText("This job is paused");
+  await details.getByRole("button", { name: "View task queue" }).click();
+  const task = page.getByRole("dialog", { name: "Task queue" });
+  await task.getByRole("button", { name: /Resume job/ }).click();
+  await task.getByRole("button", { name: /Prepare job/ }).click();
+  await btn("Preview queued step").click();
+  await btn("Confirm queued request").click();
+  await expect(task.getByRole("article")).toContainText("Completed");
+  await page.keyboard.press("Escape");
+  await expect(details).toContainText("Completed");
+  await expect(details).toContainText("Attempt #");
+  expect(
+    await details.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await details.getByRole("button", { name: "View worker activity" }).click();
+  await expect(btn("Accept brief")).toBeEnabled();
+});

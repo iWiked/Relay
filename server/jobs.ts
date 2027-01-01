@@ -2,6 +2,7 @@ export { workerSlot } from "./capacity";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { jobStatus, type GraphJob } from "../src/jobs";
 import type { JobState, JobKind, JobSummary, QueuePage } from "../src/jobs";
 import type { BriefInput, WorkerActivity } from "../src/work";
 import { evidence, excerptText } from "../src/handoff";
@@ -45,6 +46,7 @@ export const jobQuery = z.strictObject({
   taskId: queryId,
   before: queryId,
   due: z.literal("1").optional(),
+  group: z.enum(["queued", "running", "history"]).optional(),
 });
 type JobCommand = z.infer<typeof jobCommand>;
 type Row = Pick<
@@ -108,6 +110,7 @@ export function jobService(
  kind TEXT NOT NULL,agent TEXT NOT NULL,spec TEXT NOT NULL,anchor TEXT NOT NULL,needsText INTEGER NOT NULL,
  created INTEGER NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,
  attemptId INTEGER,outcome TEXT NOT NULL DEFAULT '',UNIQUE(projectId,requestId));
+ CREATE INDEX IF NOT EXISTS jobs_run ON worker_jobs(projectId,runId,taskId,id);
  CREATE INDEX IF NOT EXISTS jobs_project ON worker_jobs(projectId,state,id);
  CREATE TABLE IF NOT EXISTS worker_job_events(
  jobId INTEGER NOT NULL REFERENCES worker_jobs(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
@@ -159,7 +162,11 @@ export function jobService(
       revision: saved?.revision ?? 0,
     };
   }
-  function hold(row: Row, when: Reminder | undefined, enabled: boolean) {
+  function hold(
+    row: Pick<Row, "paused">,
+    when: Reminder | undefined,
+    enabled: boolean,
+  ) {
     if (row.paused) return "This job is paused.";
     if (when && !enabled) return "An owner suspended project reminders.";
     if (when && Date.now() < when.firstDue)
@@ -473,6 +480,76 @@ export function jobService(
     transition(c, pid, row, state, attempt, outcome);
   }
 
+  function queueState(pid: number, enabled: boolean, tasks: Map<number, Task>) {
+    const { capacity, wait } = s.capacity.availability(pid, tasks);
+    const recovery = s.capacity.recovery();
+    const blockers = new Map<number, string>();
+    function details(
+      row: Pick<Row, "id" | "state" | "taskId" | "kind" | "paused">,
+    ) {
+      const queued = row.state === "Queued";
+      const when = queued ? reminder(row.id) : undefined;
+      let blocked = queued ? hold(row, when, enabled) : "";
+      if (queued && !blocked) {
+        if (!blockers.has(row.taskId))
+          blockers.set(row.taskId, blocker(pid, row.taskId, tasks).reason);
+        blocked = blockers.get(row.taskId)!;
+      }
+      return {
+        paused: !!row.paused,
+        blocked,
+        reminder: when,
+        waitReason: queued
+          ? recovery ||
+            wait(row.kind === "Fixture test" ? "vm" : "model", row.taskId)
+          : "",
+      };
+    }
+    return { capacity, recovery, details };
+  }
+
+  // Include every open job even when newer requests have filled the first queue page.
+  // Keep one recent result per step. Full history remains in the task queue.
+  function overlay(
+    pid: number,
+    runId: number,
+    steps: { taskId: number }[],
+    tasks: Map<number, Task>,
+  ): GraphJob[] {
+    tick.immediate(pid);
+    const { details } = queueState(pid, policy(pid).enabled, tasks);
+    const ids = new Set(steps.map((step) => step.taskId));
+    const rows = db
+      .prepare(
+        `SELECT id,taskId,kind,state,attemptId,outcome,paused FROM worker_jobs
+      WHERE projectId=@pid AND runId=@runId AND
+      (state IN ('Queued','Running','Stopping') OR id IN (
+        SELECT max(id) FROM worker_jobs WHERE projectId=@pid AND runId=@runId
+        AND state NOT IN ('Queued','Running','Stopping') GROUP BY taskId))
+      ORDER BY CASE WHEN state IN ('Running','Stopping') THEN 0 WHEN state='Queued' THEN 1 ELSE 2 END, id DESC`,
+      )
+      .all({ pid, runId }) as Pick<
+      Row,
+      "id" | "taskId" | "kind" | "state" | "attemptId" | "outcome" | "paused"
+    >[];
+    return rows
+      .filter((row) => ids.has(row.taskId))
+      .map((row) => {
+        const { id, taskId, kind, state, attemptId, outcome } = row;
+        const info = details(row);
+        return {
+          id,
+          taskId,
+          kind,
+          state,
+          attemptId,
+          outcome,
+          status: jobStatus({ state, ...info }),
+          reason: info.blocked || info.waitReason,
+        };
+      });
+  }
+
   function list(
     c: Context,
     pid: number,
@@ -485,7 +562,18 @@ export function jobService(
       (k) => inspect(c.org, c.me, k, String(pid)).allow,
     );
     const tasks = new Map(s.tasks(pid).map((t) => [t.id, t]));
-    const { capacity, wait } = s.capacity.availability(pid, tasks);
+    const { capacity, recovery, details } = queueState(
+      pid,
+      settings.enabled,
+      tasks,
+    );
+    const groupSql = query.group
+      ? {
+          queued: " AND state='Queued'",
+          running: " AND state IN ('Running','Stopping')",
+          history: " AND state NOT IN ('Queued','Running','Stopping')",
+        }[query.group]
+      : "";
     const dueSql = `state='Queued' AND paused=0 AND id IN (SELECT jobId FROM worker_schedules WHERE lastDue IS NOT NULL)`;
     const due = settings.enabled
       ? (db
@@ -498,7 +586,7 @@ export function jobService(
     const rows = db
       .prepare(
         `SELECT * FROM worker_jobs WHERE projectId=@pid AND (@task IS NULL OR taskId=@task)
-    AND (@before IS NULL OR id<@before) ${query.due ? (settings.enabled ? "AND " + dueSql : "AND 0") : ""} ORDER BY id DESC LIMIT 31`,
+    AND (@before IS NULL OR id<@before) ${groupSql} ${query.due ? (settings.enabled ? "AND " + dueSql : "AND 0") : ""} ORDER BY id DESC LIMIT 31`,
       )
       .all({
         pid,
@@ -530,24 +618,15 @@ export function jobService(
         mine &&
         assign &&
         (manage || kind === "Research brief" || kind === "Code draft");
-      const when = queued ? reminder(id) : undefined;
-      const blocked = queued
-        ? hold(row, when, settings.enabled) ||
-          blocker(pid, taskId, tasks).reason
-        : "";
+      const info = details(row);
       const retryId = child(row.id);
       return {
-        waitReason: queued
-          ? wait(kind === "Fixture test" ? "vm" : "model", taskId)
-          : "",
-        paused: !!row.paused,
-        blocked,
-        reminder: when,
+        ...info,
         retryOf: row.retryOf ?? undefined,
         retryId,
         canRetry: canRun && !retryId && canRetry(row),
         canPause: queued && (manage || (mine && assign && row.paused !== 2)),
-        canSchedule: queued && canRun && (settings.enabled || !!when),
+        canSchedule: queued && canRun && (settings.enabled || !!info.reminder),
         id,
         taskId,
         runId,
@@ -562,13 +641,12 @@ export function jobService(
         title: task ? task.key + " · " + task.title : "Unavailable subtask",
         needsText: !!row.needsText,
         events: events.all(id) as JobSummary["events"],
-        canPreview: queued && canRun && !blocked,
+        canPreview: queued && canRun && !info.blocked,
         canCancel:
           (state === "Queued" || state === "Running") &&
           (manage || (mine && assign)),
       };
     });
-    const recovery = s.capacity.recovery();
     return {
       jobs,
       due,
@@ -737,6 +815,7 @@ export function jobService(
     claim,
     finish,
     list,
+    overlay,
     resolve,
     duplicate,
     enqueue,

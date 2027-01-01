@@ -1,5 +1,6 @@
 import { Modal } from "./ui";
 import { JobQueue } from "./agent-jobs";
+import type { GraphJob } from "./jobs";
 import type { WorkerTrace } from "./work";
 import { WorkerSettings, WorkerDialog } from "./agent-work";
 import { useEffect, useRef, useState } from "react";
@@ -308,36 +309,63 @@ export function Agents({
     graphId !== undefined,
   );
   const [workerSettings, showWorkers] = useState(false);
-  const [queue, showQueue] = useState(false);
+  const [queue, showQueue] = useState<boolean | number>(false);
+  const [traceRevision, refreshTrace] = useState(0);
+  const [focusStep, focus] = useState<{ run: number; task: number }>();
   const [workerTask, viewWorkers] = useState<number>();
   const [workTrace, setWorkTrace] = useState<{
     run: Run;
     rows: WorkerTrace[];
+    jobs: GraphJob[];
     error?: string;
   }>();
   useEffect(() => {
     setWorkTrace((previous) =>
       previous?.run === displayedRun ? previous : undefined,
     );
-    if (!displayedRun || displayedRun.state !== "Approved" || workerTask)
-      return;
-    let active = true;
-    request<WorkerTrace[]>(
-      path + "/work/trace?runId=" + displayedRun.id,
-      undefined,
-      space,
+    if (
+      !displayedRun ||
+      displayedRun.state !== "Approved" ||
+      workerTask ||
+      queue
     )
-      .then((rows) => {
-        if (active) setWorkTrace({ run: displayedRun, rows });
-      })
-      .catch((e) => {
+      return;
+    const run = displayedRun;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      if (!active) return;
+      if (document.hidden) {
+        timer = setTimeout(load, 4000);
+        return;
+      }
+      try {
+        const result = await request<{ rows: WorkerTrace[]; jobs: GraphJob[] }>(
+          path + "/work/trace?runId=" + run.id + "&view=live",
+          undefined,
+          space,
+        );
+        if (!active) return;
+        setWorkTrace({ run, ...result });
+        timer = setTimeout(
+          load,
+          result.jobs.some(
+            (j) => j.state === "Running" || j.state === "Stopping",
+          )
+            ? 1500
+            : 4000,
+        );
+      } catch (e) {
         if (active)
-          setWorkTrace({ run: displayedRun, rows: [], error: message(e) });
-      });
+          setWorkTrace({ run, rows: [], jobs: [], error: message(e) });
+      }
+    }
+    void load();
     return () => {
       active = false;
+      clearTimeout(timer);
     };
-  }, [displayedRun, workerTask, space, path]);
+  }, [displayedRun, workerTask, queue, space, path, traceRevision]);
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
   const [dialog, show] = useState<AgentDialog>();
@@ -581,11 +609,33 @@ export function Agents({
               })}
             </section>
           )}
-          {workTrace?.error && <p role="alert">{workTrace.error}</p>}
+          {workTrace?.error && (
+            <p role="alert">
+              {workTrace.error}{" "}
+              <button
+                className="outline"
+                onClick={() => refreshTrace((n) => n + 1)}
+              >
+                Retry graph update
+              </button>
+            </p>
+          )}
           <AgentMap
             work={
               workTrace && workTrace.run === displayedRun ? workTrace.rows : []
             }
+            jobs={
+              workTrace && workTrace.run === displayedRun ? workTrace.jobs : []
+            }
+            liveState={
+              workTrace && workTrace.run === displayedRun
+                ? workTrace.error
+                  ? "unavailable"
+                  : "loaded"
+                : "loading"
+            }
+            focusStep={focusStep}
+            viewQueue={showQueue}
             viewWorker={viewWorkers}
             key={displayedRun?.id ?? 0}
             panel={panel}
@@ -594,7 +644,10 @@ export function Agents({
             sources={sources}
             tasks={tasks}
             open={open}
-            showRun={graph}
+            showRun={(id) => {
+              focus(undefined);
+              graph(id);
+            }}
             library={(id) => {
               if (id) pick(id);
               if (displayedRun) {
@@ -1041,17 +1094,25 @@ export function Agents({
         />
       )}
       {queue && (
-        <Modal title="Project queue" close={() => showQueue(false)}>
+        <Modal
+          title={typeof queue === "number" ? "Task queue" : "Project queue"}
+          close={() => showQueue(false)}
+        >
           <JobQueue
-            key={project.id}
+            key={project.id + "-" + queue}
+            taskId={typeof queue === "number" ? queue : undefined}
+            allTasks={
+              typeof queue === "number" ? () => showQueue(true) : undefined
+            }
             path={path + "/work"}
             space={space}
             activity={(id) => {
               showQueue(false);
               viewWorkers(id);
             }}
-            trace={(id) => {
+            trace={(id, task) => {
               showQueue(false);
+              focus({ run: id, task });
               link(id);
               select(id);
               graph(id);

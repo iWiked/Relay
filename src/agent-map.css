@@ -257,3 +257,46 @@
     height: 34px;
   }
 }
+
+.mapExecution {
+  font-size: 13px;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.mapExecution h3 {
+  margin: 0;
+  font-size: 13px;
+}
+.mapExecution [role="status"] > div {
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+}
+.mapJob {
+  color: #5342c0;
+  font-weight: 650;
+  font-size: 12px;
+  line-height: 16px;
+}
+.mapJob[data-status="Running"] {
+  color: #16539f;
+}
+.mapJob[data-status="Completed"] {
+  color: #12644e;
+}
+.mapJob:is(
+  [data-status="Blocked"],
+  [data-status="Paused"],
+  [data-status="Waiting"],
+  [data-status="Stopping"]
+) {
+  color: #885006;
+}
+.mapJob:is(
+  [data-status="Failed"],
+  [data-status="Interrupted"],
+  [data-status="Discarded"]
+) {
+  color: #9b283e;
+}

@@ -77,3 +77,25 @@ export type QueuePage = {
   recovery?: string;
   before?: number;
 };
+
+export type QueueGroup = "queued" | "running" | "history";
+export type GraphJob = Pick<
+  JobSummary,
+  "id" | "taskId" | "state" | "kind" | "attemptId" | "outcome"
+> & {
+  status: string;
+  reason: string;
+};
+export function jobStatus(
+  job: Pick<
+    JobSummary,
+    "state" | "paused" | "reminder" | "blocked" | "waitReason"
+  >,
+) {
+  if (job.state !== "Queued") return job.state;
+  if (job.paused) return "Paused";
+  if (job.reminder && !job.reminder.lastDue) return "Scheduled";
+  if (job.blocked) return "Blocked";
+  if (job.waitReason) return "Waiting";
+  return job.reminder?.lastDue ? "Reminder due" : job.state;
+}

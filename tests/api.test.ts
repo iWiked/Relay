@@ -9096,3 +9096,360 @@ test("Worker parallel · a stale model response cannot publish evidence or clear
   assert.equal((await q.list()).jobs[0].state, "Running");
   assert.match((await q.list()).recovery!, /model call/);
 });
+
+type LiveTrace = {
+  rows: import("../src/work").WorkerTrace[];
+  jobs: import("../src/jobs").GraphJob[];
+};
+async function executionPlan(p: Awaited<ReturnType<typeof draftFixture>>) {
+  const parent = await p.create("CSV delivery", {
+    description: "- [ ] Serialize CSV rows\n- [ ] Research import rules",
+  });
+  assert.equal(parent.status, 201);
+  const { id: runId } = await memoryResult<{ id: number }>(
+    p.agents({ ...p.run, taskId: (await parent.json()).id, version: 2 }),
+  );
+  const {
+    created: [setup, draft, research, dependent],
+  } = await memoryResult<{ created: number[] }>(
+    p.agents({ op: "decide", runId, approve: true }),
+  );
+  const finish = (id: number) =>
+    memoryResult(
+      p.call("tasks/" + id, { revision: 1, stage: "Done" }, "PATCH"),
+    );
+  await finish(setup);
+  const q = projectQueue(p.call);
+  await memoryResult(q.send(overlap()));
+  const activity = (id: number) =>
+    memoryResult<WorkerActivity>(p.call(workerPath + "?taskId=" + id));
+  const tracePath = workerPath + "/trace?runId=" + runId + "&view=live";
+  const graph = () => memoryResult<LiveTrace>(p.call(tracePath));
+  const request = await p.previewDraft({
+    taskId: draft,
+    criterion:
+      "Use a pure helper named encode inside serializeCsv. Use field.includes to check each delimiter and double embedded quotes with replaceAll. Use row.map(encode) for both headers and rows. Return one string.",
+  });
+  await memoryResult(p.send(request.confirm));
+  const source = (await activity(draft)).history[0];
+  const blocked = await q.add({
+    op: "previewBrief",
+    ...p.input({ taskId: dependent, criterion: "" }),
+  });
+  const vm = await q.add({
+    op: "previewTest",
+    taskId: draft,
+    id: source.id,
+    revision: 1,
+    fixture: "csv-v1",
+    harness,
+    requestId: randomUUID(),
+  });
+  const model = await q.add({
+    op: "previewBrief",
+    ...p.input({ taskId: research }),
+  });
+  const check = await q.prepare(vm);
+  assert.ok("body" in check.shown && check.shown.body === source.draft!.body);
+  const ask = async () => {
+    const preview = await q.prepare(
+      model,
+      "Explain how to parse quoted CSV fields and empty fields.",
+    );
+    assert.ok("content" in preview.shown);
+    return preview.confirm;
+  };
+  assert.match(
+    (await graph()).jobs.find((j) => j.id === blocked.id)!.reason,
+    /prerequisites/,
+  );
+  assert.equal((await q.send({ ...blocked, op: "preview" })).status, 409);
+  return {
+    q,
+    finish,
+    draft,
+    research,
+    dependent,
+    graph,
+    tracePath,
+    activity,
+    blocked,
+    model,
+    vm,
+    ask,
+    check,
+  };
+}
+
+test("Worker overlay · independent steps, cancellation, restart and separate decisions before dependent work", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-overlay-")),
+    file = join(dir, "relay"),
+    copy = join(dir, "snapshot");
+  const held = holdFixture();
+  let calls = 0;
+  const p = await draftFixture(
+    t,
+    { response: () => (++calls === 1 ? codeFile : briefExample) },
+    file,
+    undefined,
+    held.runner,
+  );
+  t.after(() => rmSync(dir, { recursive: true }));
+  const {
+    q,
+    draft,
+    research,
+    graph,
+    activity,
+    blocked,
+    vm,
+    model,
+    ask,
+    check,
+    finish,
+    tracePath,
+  } = await executionPlan(p);
+  const running = q.send(check.confirm);
+  try {
+    await Promise.race([
+      held.started,
+      running.then(() => {
+        throw Error("Guest never started");
+      }),
+    ]);
+    const started = (await graph()).jobs.find((j) => j.id === vm.id)!;
+    assert.equal(started.state, "Running");
+    assert.ok(started.attemptId);
+    await memoryResult(q.send(await ask()));
+    const page = await graph();
+    assert.equal(page.jobs.find((j) => j.id === model.id)?.state, "Completed");
+    assert.equal(page.jobs.find((j) => j.id === vm.id)?.state, "Running");
+    assert.equal(calls, 2);
+    await memoryResult(q.send({ ...vm, op: "cancel", revision: 2 }));
+    assert.equal(
+      (await graph()).jobs.find((j) => j.id === vm.id)?.state,
+      "Stopping",
+    );
+  } finally {
+    held.finish();
+  }
+  await memoryResult(running);
+  const snapshot = await graph();
+  assert.equal(snapshot.jobs.find((j) => j.id === vm.id)?.state, "Cancelled");
+  assert.equal(
+    (await activity(draft)).history[0].tests![0].status,
+    "Cancelled",
+  );
+  const live = new Database(file, { readonly: true });
+  try {
+    await live.backup(copy);
+  } finally {
+    live.close();
+  }
+  const restarted = await start(
+    copy,
+    false,
+    {},
+    recallModel(),
+    undefined,
+    held.runner,
+  );
+  try {
+    const restored = await memoryResult<LiveTrace>(
+      restarted.request(tracePath),
+    );
+    assert.deepEqual(restored.jobs, snapshot.jobs);
+    assert.equal((await projectQueue(restarted.request).list()).busy, false);
+  } finally {
+    restarted.stop();
+  }
+  const brief = (await activity(research)).history[0];
+  assert.equal(brief.decision, null);
+  await memoryResult(
+    p.send({
+      op: "decide",
+      id: brief.id,
+      taskId: research,
+      revision: 1,
+      accepted: true,
+      reason: "",
+    }),
+  );
+  assert.equal(
+    (await graph()).rows.find((r) => r.taskId === research)?.decision?.accepted,
+    true,
+  );
+  await finish(research);
+  assert.match(
+    (await graph()).jobs.find((j) => j.id === blocked.id)!.reason,
+    /prerequisites/,
+  );
+  await finish(draft);
+  assert.equal(
+    (await graph()).jobs.find((j) => j.id === blocked.id)?.reason,
+    "",
+  );
+  await q.prepare(blocked);
+  assert.equal(calls, 2);
+});
+
+test("Worker overlay · scoped beyond the first page, no queued text or unrelated projects", async (t) => {
+  const p = await briefFixture(t);
+  const q = projectQueue(p.call);
+  const add = () =>
+    q.add({
+      op: "previewBrief",
+      ...p.input({ criterion: "Private instructions" }),
+    });
+  const first = await add();
+  await memoryResult(q.send({ ...first, op: "pause" }));
+  for (let i = 0; i < 30; i++) await add();
+  const page = await q.list();
+  assert.equal(page.jobs.length, 30);
+  assert.ok(page.before);
+  assert.equal(
+    page.jobs.some((j) => j.id === first.id),
+    false,
+  );
+  const path = "/agents/work/trace?view=live&runId=" + page.jobs[0].runId;
+  const live = await memoryResult<LiveTrace>(p.call("projects/1" + path));
+  assert.equal(live.jobs.length, 31);
+  assert.match(live.jobs.find((j) => j.id === first.id)!.reason, /paused/);
+  assert.doesNotMatch(
+    JSON.stringify(live.jobs),
+    /Private instructions|requestId|ticket|anchor|spec|receipt/,
+  );
+  const project = await p.call("projects", { name: "Other project" });
+  assert.equal(project.status, 201);
+  const foreign = await memoryResult<LiveTrace>(
+    p.call("projects/" + (await project.json()).id + path),
+  );
+  assert.deepEqual(foreign, { rows: [], jobs: [] });
+  await memoryResult(q.send({ ...first, revision: 2, op: "cancel" }));
+  const filtered = (group: string) =>
+    memoryResult<QueuePage>(p.call(jobsPath + "?group=" + group));
+  assert.deepEqual(
+    (await filtered("history")).jobs.map((j) => j.id),
+    [first.id],
+  );
+  assert.equal((await filtered("running")).jobs.length, 0);
+  assert.equal((await filtered("queued")).before, undefined);
+  assert.equal((await p.call(jobsPath + "?group=unknown")).status, 400);
+});
+
+// Explicit local acceptance run only. CI always exercises the controlled providers.
+if (!process.env.CI && process.env.RELAY_LIVE_OVERLAP === "1") {
+  test("Live overlap · synthetic Ollama and verified offline CSV guest", async (t) => {
+    const { localRunner } = await import("../server/runner");
+    const machine = localRunner(process.env.RELAY_FIXTURE_IMAGE);
+    assert.ok(machine, "A verified fixture image is required");
+    const { freemem, totalmem } = await import("node:os");
+    const now = () => Math.round(performance.now());
+    const epoch = Math.round(performance.timeOrigin);
+    let vmStart = 0,
+      vmEnd = 0,
+      ready = 0,
+      modelStart = 0,
+      modelEnd = 0,
+      generations = 0,
+      boots = 0;
+    let minFree = freemem();
+    const sample = setInterval(() => {
+      minFree = Math.min(minFree, freemem());
+    }, 200);
+    t.after(() => clearInterval(sample));
+    let launch!: () => void;
+    const launched = new Promise<void>((resolve) => {
+      launch = resolve;
+    });
+    const runner: Runner = {
+      ...machine,
+      async run(signal, release) {
+        vmStart = now();
+        boots++;
+        const guest = machine.run(signal, async () => {
+          ready = now();
+          return release();
+        });
+        launch();
+        try {
+          return await guest;
+        } finally {
+          vmEnd = now();
+        }
+      },
+    };
+    const model = ollama(async (url, init) => {
+      assert.ok(String(url).startsWith("http://127.0.0.1:11434/api/"));
+      if (!String(url).endsWith("/generate")) return fetch(url, init);
+      generations++;
+      modelStart = now();
+      const result = await fetch(url, init);
+      modelEnd = now();
+      return result;
+    });
+    const p = await draftFixture(t, {}, undefined, model, runner);
+    const {
+      q,
+      ask,
+      check,
+      vm,
+      model: research,
+      graph,
+      blocked,
+      draft,
+      activity,
+    } = await executionPlan(p);
+    const guest = q.send(check.confirm);
+    await Promise.race([
+      launched,
+      guest.then((r) => {
+        throw Error("VM failed to launch: " + r.status);
+      }),
+    ]);
+    const generating = ask().then((request) => q.send(request));
+    // Wait for teardown even if the independent preview fails.
+    const [testResult, modelResult] = await Promise.allSettled([
+      guest,
+      generating,
+    ]);
+    if (testResult.status === "rejected") throw testResult.reason;
+    if (modelResult.status === "rejected") throw modelResult.reason;
+    const tested = testResult.value,
+      answered = modelResult.value;
+    const page = await graph();
+    const status = (id: number) => page.jobs.find((j) => j.id === id)!;
+    const concurrentMs =
+      Math.min(vmEnd, modelEnd) - Math.max(vmStart, modelStart);
+    console.log(
+      "Live overlap",
+      JSON.stringify({
+        generations,
+        boots,
+        concurrentMs,
+        vmStartedAt: epoch + vmStart,
+        generationStartedAt: epoch + modelStart,
+        vmMs: vmEnd - vmStart,
+        readyMs: ready - vmStart,
+        modelMs: modelEnd - modelStart,
+        totalMiB: Math.round(totalmem() / 1048576),
+        minFreeMiB: Math.round(minFree / 1048576),
+        verdict: status(vm.id).outcome,
+        model: status(research.id).state,
+      }),
+    );
+    assert.equal(tested.status, 200);
+    assert.equal(answered.status, 200);
+    assert.equal(generations, 2);
+    assert.equal(boots, 1);
+    assert.ok(ready >= vmStart && ready <= vmEnd && concurrentMs > 0);
+    assert.equal(status(vm.id).state, "Completed");
+    assert.equal(status(research.id).state, "Completed");
+    assert.match(status(blocked.id).reason, /prerequisites/);
+    const result = (await activity(draft)).history[0];
+    assert.equal(result.tests![0].image, machine.image);
+    assert.equal(result.tests![0].cases?.length, 4);
+    assert.equal(result.decision, null);
+    assert.equal((await q.list()).busy, false);
+  });
+}

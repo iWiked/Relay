@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import type { JobSummary, QueuePage, ReminderInput } from "./jobs";
+import {
+  jobStatus,
+  type QueueGroup,
+  type JobSummary,
+  type QueuePage,
+  type ReminderInput,
+} from "./jobs";
 import type { TestPreview } from "./fixture";
 import type { BriefPreview } from "./work";
 import { request, message } from "./session";
@@ -11,7 +17,8 @@ type Props = {
   space: number;
   taskId?: number;
   activity?: (task: number) => void;
-  trace?: (run: number) => void;
+  trace?: (run: number, task: number) => void;
+  allTasks?: () => void;
   changed?: () => void;
 };
 
@@ -111,10 +118,12 @@ export function JobQueue({
   taskId,
   activity,
   trace,
+  allTasks,
   changed,
 }: Props) {
   const [page, setPage] = useState<QueuePage>();
   const [dueOnly, setDueOnly] = useState(false);
+  const [group, filter] = useState<QueueGroup>();
   const [before, older] = useState<number>();
   const [refresh, reload] = useState(0);
   const [problem, report] = useState("");
@@ -132,6 +141,7 @@ export function JobQueue({
     const params = new URLSearchParams();
     if (taskId) params.set("taskId", String(taskId));
     if (dueOnly) params.set("due", "1");
+    if (group) params.set("group", group);
     if (before) params.set("before", String(before));
     async function load() {
       try {
@@ -155,7 +165,17 @@ export function JobQueue({
       live = false;
       clearTimeout(timer);
     };
-  }, [endpoint, space, taskId, before, refresh, selected, inFlight, dueOnly]);
+  }, [
+    endpoint,
+    space,
+    taskId,
+    before,
+    refresh,
+    selected,
+    inFlight,
+    dueOnly,
+    group,
+  ]);
   useEffect(() => {
     if (selected || preview) heading.current?.focus();
   }, [selected, preview]);
@@ -176,11 +196,11 @@ export function JobQueue({
     if (busy) return;
     report("");
     announce("");
-    // Due-only pages exclude active work. Keep a job launched from that
-    // filter at the top of the live list, including on older pages.
-    const cursor = op === "confirm" && dueOnly ? job.id + 1 : before;
+    // A confirmed job leaves its queue filter. Keep it visible for cancellation.
+    const cursor = op === "confirm" && (dueOnly || group) ? job.id + 1 : before;
     if (op === "confirm") {
       setDueOnly(false);
+      filter(undefined);
       track((ids) => [...ids, job.id]);
       update(cursor);
       announce("Starting job #" + job.id + "…");
@@ -244,7 +264,10 @@ export function JobQueue({
         space,
       );
       update(command.op === "retry" ? undefined : before);
-      if (command.op === "retry") setDueOnly(false);
+      if (command.op === "retry") {
+        setDueOnly(false);
+        filter(undefined);
+      }
       announce(
         command.op === "retry"
           ? "Queued retry #" + result.id + ". Prepare a new preview."
@@ -279,16 +302,7 @@ export function JobQueue({
   function card(job: JobSummary) {
     const queued = job.state === "Queued";
     const schedule = job.reminder;
-    const status =
-      job.paused && queued
-        ? "Paused"
-        : schedule && !schedule.lastDue
-          ? "Scheduled"
-          : job.blocked
-            ? "Blocked"
-            : schedule?.lastDue
-              ? "Reminder due"
-              : job.state;
+    const status = jobStatus(job);
     const save = (command: Change) => change(job, command);
     return (
       <article key={job.id} className="workerResult queueJob">
@@ -406,7 +420,7 @@ export function JobQueue({
             <button
               className="text"
               disabled={busy}
-              onClick={() => trace(job.runId)}
+              onClick={() => trace(job.runId, job.taskId)}
             >
               Plan #{job.runId}
             </button>
@@ -564,6 +578,11 @@ export function JobQueue({
         </>
       ) : page ? (
         <>
+          {allTasks && (
+            <button className="text" disabled={busy} onClick={allTasks}>
+              Show project queue
+            </button>
+          )}
           <p role="status">
             {page.recovery ??
               (page.capacity.enabled && !page.capacity.exclusive
@@ -578,12 +597,36 @@ export function JobQueue({
                   : "Worker slot available")}{" "}
             · {open.length} active on this page
           </p>
+          <div className="queueFilters" role="group" aria-label="Filter jobs">
+            {(
+              [
+                ["All", undefined],
+                ["Running", "running"],
+                ["Queued", "queued"],
+                ["History", "history"],
+              ] as const
+            ).map(([label, value]) => (
+              <button
+                key={label}
+                disabled={busy}
+                aria-pressed={!dueOnly && group === value}
+                onClick={() => {
+                  filter(value);
+                  setDueOnly(false);
+                  update();
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div className="agentRow">
             <button
               className="outline"
               aria-pressed={dueOnly}
               disabled={busy}
               onClick={() => {
+                filter(undefined);
                 setDueOnly(!dueOnly);
                 update();
               }}
@@ -641,7 +684,10 @@ export function JobQueue({
             </p>
           )}
           {!jobs.length && dueOnly && <p>No reminders due.</p>}
-          {!jobs.length && !dueOnly && (
+          {!jobs.length && group && (
+            <p>No matching jobs{before ? " on this page" : ""}.</p>
+          )}
+          {!jobs.length && !group && !dueOnly && (
             <p>
               No jobs here yet. Choose Queue this step from a local prompt or VM
               preview.

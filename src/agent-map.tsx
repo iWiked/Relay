@@ -15,6 +15,7 @@ import {
   Workflow,
   Zap,
 } from "lucide-react";
+import type { GraphJob } from "./jobs";
 import type { WorkerTrace } from "./work";
 import type { NoteSource } from "./memory";
 import type { AgentPanel, Run } from "./agents";
@@ -35,6 +36,10 @@ const icons = {
 };
 type Props = {
   work: WorkerTrace[];
+  jobs: GraphJob[];
+  focusStep?: { run: number; task: number };
+  liveState: "loading" | "loaded" | "unavailable";
+  viewQueue: (id: number) => void;
   viewWorker: (id: number) => void;
   panel: AgentPanel;
   sources: NoteSource[];
@@ -46,11 +51,19 @@ type Props = {
   library: (agentId?: string) => void;
 };
 
+function currentJob(jobs: GraphJob[], node: Graph["nodes"][number]) {
+  return node.kind === "step"
+    ? jobs.find((j) => j.taskId === node.taskId)
+    : undefined;
+}
+
 function Canvas({
+  jobs,
   graph,
   selected,
   choose,
 }: {
+  jobs: GraphJob[];
   graph: Graph;
   selected: string;
   choose: (id: string) => void;
@@ -175,6 +188,7 @@ function Canvas({
             </svg>
             {graph.nodes.map((n) => {
               const Icon = icons[n.kind];
+              const job = currentJob(jobs, n);
               return (
                 <button
                   key={n.id}
@@ -192,6 +206,11 @@ function Canvas({
                   <span>
                     <small>{n.label}</small>
                     <strong>{n.title}</strong>
+                    {job && (
+                      <small className="mapJob" data-status={job.status}>
+                        #{job.id} · {job.status}
+                      </small>
+                    )}
                   </span>
                 </button>
               );
@@ -239,6 +258,10 @@ function Canvas({
 }
 
 export function AgentMap({
+  jobs,
+  focusStep,
+  liveState,
+  viewQueue,
   work,
   viewWorker,
   panel,
@@ -252,11 +275,18 @@ export function AgentMap({
 }: Props) {
   const graph = run ? trace(run, sources, work) : hierarchy(panel);
   const [id, choose] = useState(run ? "source" : agentId);
+  useLayoutEffect(() => {
+    if (!focusStep || run?.id !== focusStep.run) return;
+    const index = run.decision?.created.indexOf(focusStep.task) ?? -1;
+    if (index >= 0) choose("step-" + index);
+  }, [focusStep, run?.id]);
   const node = graph.nodes.find((n) => n.id === id) ?? graph.nodes[0];
   const incoming = graph.nodes.filter((n) => node.parents.includes(n.id));
   const outgoing = graph.nodes.filter((n) => n.parents.includes(node.id));
   const task = tasks.find((t) => t.id === node.taskId);
   const Icon = icons[node.kind];
+  const currentJobs =
+    node.kind === "step" ? jobs.filter((j) => j.taskId === node.taskId) : [];
   function links(
     title: string,
     items: Graph["nodes"],
@@ -304,15 +334,19 @@ export function AgentMap({
           value={node.id}
           onChange={(e) => choose(e.target.value)}
         >
-          {graph.nodes.map((n) => (
-            <option key={n.id} value={n.id}>
-              {n.title} · {n.label}
-            </option>
-          ))}
+          {graph.nodes.map((n) => {
+            const job = currentJob(jobs, n);
+            return (
+              <option key={n.id} value={n.id}>
+                {n.title} · {n.label}
+                {job && " · " + job.status}
+              </option>
+            );
+          })}
         </select>
       </div>
       <div className="mapLayout">
-        <Canvas graph={graph} selected={node.id} choose={choose} />
+        <Canvas jobs={jobs} graph={graph} selected={node.id} choose={choose} />
         <section
           key={node.id}
           className="mapInspector"
@@ -327,6 +361,40 @@ export function AgentMap({
               <h2>{node.title}</h2>
             </div>
           </div>
+          {node.kind === "step" && task && (
+            <section className="mapExecution" aria-label="Step execution">
+              <h3>Worker jobs</h3>
+              <div role="status">
+                {liveState === "loading" && "Loading jobs…"}
+                {liveState === "unavailable" && "Job status unavailable."}
+                {liveState === "loaded" &&
+                  !currentJobs.length &&
+                  "No jobs recorded."}
+                {currentJobs.map((job) => (
+                  <div key={job.id}>
+                    <strong className="mapJob" data-status={job.status}>
+                      #{job.id} · {job.status}
+                    </strong>
+                    <p>
+                      {job.kind}
+                      {job.attemptId &&
+                        (job.kind === "Fixture test"
+                          ? " · Test #"
+                          : " · Attempt #") + job.attemptId}
+                      {job.outcome && " · " + job.outcome}
+                    </p>
+                    {job.reason && <p>{job.reason}</p>}
+                  </div>
+                ))}
+              </div>
+              <button className="outline" onClick={() => viewQueue(task.id)}>
+                View task queue
+              </button>
+              <button className="text" onClick={() => viewWorker(task.id)}>
+                View worker activity
+              </button>
+            </section>
+          )}
           {node.detail.map((detail, i) => (
             <p key={i}>{detail}</p>
           ))}

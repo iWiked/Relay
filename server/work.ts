@@ -347,11 +347,22 @@ export function workerRoutes(
       };
     return { reason: "" };
   }
-  function load(c: Context, pid: number, taskId: number) {
-    const lib = s.library(c.id, pid),
-      project = s.project(pid),
-      config = policy(pid);
-    const tasks = new Map(s.tasks(pid).map((t) => [t.id, t]));
+  function projectSnapshot(c: Context, pid: number) {
+    return {
+      lib: s.library(c.id, pid),
+      project: s.project(pid),
+      config: policy(pid),
+      tasks: new Map(s.tasks(pid).map((t) => [t.id, t])),
+      ai: s.settings(pid),
+    };
+  }
+  function load(
+    c: Context,
+    pid: number,
+    taskId: number,
+    snapshot = projectSnapshot(c, pid),
+  ) {
+    const { lib, project, config, tasks, ai } = snapshot;
     const task = tasks.get(taskId);
     const source = origin(pid, taskId);
     const parent = source && tasks.get(source.parentId);
@@ -368,7 +379,6 @@ export function workerRoutes(
       (!config.enabled
         ? "A workspace owner can enable checklist workers in Agents."
         : "");
-    const ai = s.settings(pid);
     const choices = lib.agents.map((agent) => {
       const chain = s.route(lib, agent, c.org, task);
       const routeError = !chain.length
@@ -841,8 +851,9 @@ export function workerRoutes(
     const c = context(res),
       pid = id.parse(Number(req.params.id));
     s.access(c, pid);
-    const { runId } = z
+    const { runId, view } = z
       .strictObject({
+        view: z.literal("live").optional(),
         runId: z.string().regex(/^\d+$/).transform(Number).pipe(id),
       })
       .parse(req.query);
@@ -855,10 +866,11 @@ export function workerRoutes(
      ORDER BY w.step`,
       )
       .all(runId, pid) as { taskId: number; step: number }[];
-    if (!steps.length) return void res.json([]);
+    if (!steps.length) return void res.json(view ? { rows: [], jobs: [] } : []);
     const trace: WorkerTrace[] = [];
+    const snapshot = projectSnapshot(c, pid);
     for (const { taskId, step } of steps) {
-      const { activity } = load(c, pid, taskId);
+      const { activity } = load(c, pid, taskId, snapshot);
       // Keep standalone attempts visible even when no result was produced.
       // Handoff attempts already belong to the source's transfer edge.
       const drafts = new Map<number, WorkerTrace["draftAttempt"]>();
@@ -955,7 +967,11 @@ export function workerRoutes(
         trace.push(...(corrections.get(result.id) ?? []));
       }
     }
-    res.json(trace);
+    res.json(
+      view
+        ? { rows: trace, jobs: jobs.overlay(pid, runId, steps, snapshot.tasks) }
+        : trace,
+    );
   });
   app.get(path, (req, res) => {
     const pid = id.parse(Number(req.params.id)),

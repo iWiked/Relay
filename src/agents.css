@@ -830,3 +830,43 @@
   gap: 4px;
   margin: 6px 0;
 }
+
+.queueFilters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 3px;
+  background: #eff1f8;
+  border-radius: 10px;
+}
+.queueFilters button {
+  justify-content: center;
+  padding: 0 3px;
+  min-height: 38px;
+  font-size: 13px;
+  color: #515c72;
+}
+.queueFilters button[aria-pressed="true"] {
+  background: white;
+  color: #5342c0;
+  box-shadow: 0 1px 4px #22254a1c;
+}
+@media (max-width: 560px) {
+  .queueFilters button,
+  .jobQueue .queueJob button,
+  .jobQueue summary {
+    min-height: 44px;
+  }
+  .jobQueue .queueJob > .agentRow:has(button) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+    gap: 6px;
+  }
+  .jobQueue .queueJob > .agentRow button {
+    justify-content: center;
+    white-space: normal;
+    padding-inline: 5px;
+  }
+  .queueFilters button {
+    font-size: 12px;
+  }
+}
