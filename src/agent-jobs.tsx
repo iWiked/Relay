@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { JobSummary, QueuePage } from "./jobs";
+import type { JobSummary, QueuePage, ReminderInput } from "./jobs";
 import type { TestPreview } from "./fixture";
 import type { BriefPreview } from "./work";
 import { request, message } from "./session";
@@ -15,6 +15,96 @@ type Props = {
   changed?: () => void;
 };
 
+type Change =
+  | { op: "pause" }
+  | { op: "resume" }
+  | { op: "retry"; requestId: string }
+  | { op: "schedule"; reminder: ReminderInput | null };
+function ReminderEditor({
+  job,
+  disabled,
+  save,
+}: {
+  job: JobSummary;
+  disabled: boolean;
+  save: (action: Change) => void;
+}) {
+  const current = job.reminder;
+  const [open, toggle] = useState(false);
+  const [local, setLocal] = useState(current?.local ?? "");
+  const [zone, setZone] = useState(
+    current?.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+  );
+  const [repeat, setRepeat] = useState<ReminderInput["repeat"]>(
+    current?.repeat ?? "once",
+  );
+  return open ? (
+    <fieldset className="stack reminderEditor" disabled={disabled}>
+      <legend>Schedule a reminder</legend>
+      <label>
+        Local date and time
+        <input
+          type="datetime-local"
+          value={local}
+          onChange={(e) => setLocal(e.target.value)}
+        />
+      </label>
+      <label>
+        Time zone
+        <input
+          list={"zones-" + job.id}
+          maxLength={80}
+          value={zone}
+          onChange={(e) => setZone(e.target.value)}
+        />
+      </label>
+      <datalist id={"zones-" + job.id}>
+        {["UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])].map(
+          (name) => (
+            <option key={name} value={name} />
+          ),
+        )}
+      </datalist>
+      <label>
+        Repeat
+        <select
+          value={repeat}
+          onChange={(e) => setRepeat(e.target.value as ReminderInput["repeat"])}
+        >
+          <option value="once">Once</option>
+          <option value="daily">Daily</option>
+          <option value="weekly">Weekly</option>
+        </select>
+      </label>
+      <small>
+        Remind me in the queue until this job starts or is cancelled. Running it
+        still requires a fresh preview and confirmation.
+      </small>
+      <div className="agentRow">
+        <button
+          className="primary"
+          disabled={!local || !zone.trim()}
+          onClick={() =>
+            save({
+              op: "schedule",
+              reminder: { local, zone: zone.trim(), repeat },
+            })
+          }
+        >
+          Save reminder
+        </button>
+        <button className="text" onClick={() => toggle(false)}>
+          Close editor
+        </button>
+      </div>
+    </fieldset>
+  ) : (
+    <button className="text" disabled={disabled} onClick={() => toggle(true)}>
+      {current ? "Edit reminder" : "Schedule"}
+    </button>
+  );
+}
+
 export function JobQueue({
   path,
   space,
@@ -24,6 +114,7 @@ export function JobQueue({
   changed,
 }: Props) {
   const [page, setPage] = useState<QueuePage>();
+  const [dueOnly, setDueOnly] = useState(false);
   const [before, older] = useState<number>();
   const [refresh, reload] = useState(0);
   const [problem, report] = useState("");
@@ -40,6 +131,7 @@ export function JobQueue({
     let timer: ReturnType<typeof setTimeout>;
     const params = new URLSearchParams();
     if (taskId) params.set("taskId", String(taskId));
+    if (dueOnly) params.set("due", "1");
     if (before) params.set("before", String(before));
     async function load() {
       try {
@@ -63,7 +155,7 @@ export function JobQueue({
       live = false;
       clearTimeout(timer);
     };
-  }, [endpoint, space, taskId, before, refresh, selected, inFlight]);
+  }, [endpoint, space, taskId, before, refresh, selected, inFlight, dueOnly]);
   useEffect(() => {
     if (selected || preview) heading.current?.focus();
   }, [selected, preview]);
@@ -84,9 +176,13 @@ export function JobQueue({
     if (busy) return;
     report("");
     announce("");
+    // Due-only pages exclude active work. Keep a job launched from that
+    // filter at the top of the live list, including on older pages.
+    const cursor = op === "confirm" && dueOnly ? job.id + 1 : before;
     if (op === "confirm") {
+      setDueOnly(false);
       track(job.id);
-      update(before);
+      update(cursor);
       announce("Starting job #" + job.id + "…");
     } else wait(true);
     try {
@@ -108,7 +204,7 @@ export function JobQueue({
           : { ...ref, op, criterion: text, ticket: preview!.ticket },
         space,
       );
-      update(before);
+      update(cursor);
       const label =
         job.kind === "Fixture test" && op === "confirm"
           ? " · VM test result · "
@@ -117,13 +213,53 @@ export function JobQueue({
       changed?.();
     } catch (e) {
       if (op === "confirm") {
-        update(before);
+        update(cursor);
         changed?.();
       }
       report(message(e));
     } finally {
       if (op === "confirm") track(undefined);
       else wait(false);
+    }
+  }
+  async function change(
+    job: JobSummary | undefined,
+    command: Change | { op: "reminders"; enabled: boolean },
+  ) {
+    if (busy || !page) return;
+    wait(true);
+    report("");
+    try {
+      const result = await request<{ id?: number }>(
+        endpoint,
+        {
+          ...command,
+          id: job?.id,
+          revision: job?.revision ?? page.settings.revision,
+        },
+        space,
+      );
+      update(command.op === "retry" ? undefined : before);
+      if (command.op === "retry") setDueOnly(false);
+      announce(
+        command.op === "retry"
+          ? "Queued retry #" + result.id + ". Prepare a new preview."
+          : command.op === "schedule"
+            ? command.reminder
+              ? "Reminder saved."
+              : "Reminder cleared."
+            : command.op === "pause"
+              ? "Job paused."
+              : command.op === "resume"
+                ? "Job resumed."
+                : command.enabled
+                  ? "Project reminders enabled."
+                  : "Project reminders suspended.",
+      );
+    } catch (e) {
+      report(message(e));
+    } finally {
+      wait(false);
     }
   }
   const jobs = page?.jobs ?? [];
@@ -134,28 +270,66 @@ export function JobQueue({
   const history = jobs.filter((j) => !open.includes(j));
   function card(job: JobSummary) {
     const queued = job.state === "Queued";
+    const schedule = job.reminder;
+    const status =
+      job.paused && queued
+        ? "Paused"
+        : schedule && !schedule.lastDue
+          ? "Scheduled"
+          : job.blocked
+            ? "Blocked"
+            : schedule?.lastDue
+              ? "Reminder due"
+              : job.state;
+    const save = (command: Change) => change(job, command);
     return (
       <article key={job.id} className="workerResult queueJob">
         <div className="agentRow">
           <strong>
             #{job.id} · {job.kind}
           </strong>
-          <b role="status">{job.state}</b>
+          <b role="status">{status}</b>
         </div>
         <p>{job.title}</p>
         <small>
           {job.agent} · Requested by {job.by} ·{" "}
           {new Date(job.created).toLocaleString()}
         </small>
+        {job.retryOf && <small>Retry of job #{job.retryOf}</small>}
+        {job.retryId && <small>Linked retry #{job.retryId}</small>}
+        {schedule && (
+          <div className="reminderInfo">
+            <small>
+              {schedule.repeat === "once"
+                ? "Once"
+                : schedule.repeat === "daily"
+                  ? "Daily"
+                  : "Weekly"}{" "}
+              · {schedule.local.replace("T", " ")} · {schedule.zone}
+            </small>
+            {!!schedule.lastDue && (
+              <small>
+                Last reminder · {new Date(schedule.lastDue).toLocaleString()}
+              </small>
+            )}
+            {!!schedule.nextDue && !job.paused && page?.settings.enabled && (
+              <small>
+                Next reminder · {new Date(schedule.nextDue).toLocaleString()}{" "}
+                local time
+              </small>
+            )}
+          </div>
+        )}
         {queued && (
           <p>
-            {!job.canPreview
-              ? "Only the requester with current access can prepare this step."
-              : page?.recovery
-                ? "Waiting for operator verification."
-                : page?.busy
-                  ? "Waiting for the worker slot."
-                  : "Prepare a preview to check current permissions and inputs."}
+            {job.blocked ||
+              (!job.canPreview
+                ? "Only the requester with current access can prepare this step."
+                : page?.recovery
+                  ? "Waiting for operator verification."
+                  : page?.busy
+                    ? "Waiting for the worker slot."
+                    : "Prepare a preview to check current permissions and inputs.")}
           </p>
         )}
         {job.attemptId && (
@@ -175,6 +349,35 @@ export function JobQueue({
               }}
             >
               Prepare job #{job.id}
+            </button>
+          )}
+          {job.canPause && (
+            <button
+              className="text"
+              disabled={busy}
+              onClick={() => save({ op: job.paused ? "resume" : "pause" })}
+            >
+              {job.paused ? "Resume job" : "Pause job"}
+            </button>
+          )}
+          {job.canRetry && (
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() =>
+                save({ op: "retry", requestId: crypto.randomUUID() })
+              }
+            >
+              Queue retry
+            </button>
+          )}
+          {job.canSchedule && schedule && (
+            <button
+              className="text"
+              disabled={busy}
+              onClick={() => save({ op: "schedule", reminder: null })}
+            >
+              Clear reminder
             </button>
           )}
           {activity && (
@@ -205,6 +408,14 @@ export function JobQueue({
             </button>
           )}
         </div>
+        {job.canSchedule && page?.settings.enabled && (
+          <ReminderEditor
+            key={job.revision}
+            job={job}
+            disabled={busy}
+            save={save}
+          />
+        )}
         <details>
           <summary>Job history</summary>
           {job.events.map((e, i) => (
@@ -345,7 +556,43 @@ export function JobQueue({
               (page.busy ? "Worker slot busy" : "Worker slot available")}{" "}
             · {open.length} active on this page
           </p>
-          {!jobs.length && (
+          <div className="agentRow">
+            <button
+              className="outline"
+              aria-pressed={dueOnly}
+              disabled={busy}
+              onClick={() => {
+                setDueOnly(!dueOnly);
+                update();
+              }}
+            >
+              {dueOnly ? "Show all jobs" : "Due reminders (" + page.due + ")"}
+            </button>
+            {!taskId && page.settings.owner && (
+              <button
+                className="text"
+                disabled={busy}
+                onClick={() =>
+                  change(undefined, {
+                    op: "reminders",
+                    enabled: !page.settings.enabled,
+                  })
+                }
+              >
+                {page.settings.enabled
+                  ? "Suspend project reminders"
+                  : "Enable project reminders"}
+              </button>
+            )}
+          </div>
+          {!page.settings.enabled && (
+            <p>
+              Project reminders are suspended. Scheduled jobs wait until
+              reminders resume or their requester clears the schedule.
+            </p>
+          )}
+          {!jobs.length && dueOnly && <p>No reminders due.</p>}
+          {!jobs.length && !dueOnly && (
             <p>
               No jobs here yet. Choose Queue this step from a local prompt or VM
               preview.

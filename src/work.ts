@@ -216,6 +216,7 @@ export type WorkerActivity = {
   title: string;
   source: WorkerSource | null;
   blocker: string;
+  canWait?: boolean;
   workers: {
     id: string;
     name: string;

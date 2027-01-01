@@ -320,6 +320,36 @@ export function workerRoutes(
       needs: step.needs.map((i) => siblings.get(i)),
     };
   }
+  function taskBlocker(pid: number, taskId: number, tasks: Map<number, Task>) {
+    const task = tasks.get(taskId);
+    const source = origin(pid, taskId);
+    const parent = source && tasks.get(source.parentId);
+    if (
+      !task ||
+      task.state !== "Active" ||
+      !source ||
+      parent?.state !== "Active" ||
+      parent.id !== task.parentId
+    )
+      return { reason: "Choose a subtask still linked to its approved plan." };
+    if (task.stage === "Done" || parent.stage === "Done")
+      return { reason: "The subtask and its parent must be unfinished." };
+    if (source.needs.some((d) => !d || !task.dependencies.includes(d)))
+      return {
+        reason: "Restore the prerequisite links from the approved plan.",
+      };
+    const blockers = task.dependencies
+      .map((id) => tasks.get(id))
+      .filter((d) => d?.state !== "Active" || d.stage !== "Done");
+    if (blockers.length)
+      return {
+        waiting: true,
+        reason:
+          "Complete or restore prerequisites first · " +
+          blockers.map((d) => d?.key ?? "missing task").join(", "),
+      };
+    return { reason: "" };
+  }
   function load(c: Context, pid: number, taskId: number) {
     const lib = s.library(c.id, pid),
       project = s.project(pid),
@@ -335,26 +365,12 @@ export function workerRoutes(
     )
       throw new Invalid("Worker activity unavailable.", 404);
     const deps = task.dependencies.map((d) => tasks.get(d));
-    function blocked(t: Task) {
-      if (!source || !parent || parent.id !== t.parentId)
-        return "Choose a subtask still linked to its approved plan.";
-      if (t.stage === "Done" || parent.stage === "Done")
-        return "The subtask and its parent must be unfinished.";
-      if (source.needs.some((d) => !d || !t.dependencies.includes(d)))
-        return "Restore the prerequisite links from the approved plan.";
-      const blockers = deps.filter(
-        (d) => d?.state !== "Active" || d.stage !== "Done",
-      );
-      if (blockers.length)
-        return (
-          "Complete or restore prerequisites first · " +
-          blockers.map((d) => d?.key ?? "missing task").join(", ")
-        );
-      if (!config.enabled)
-        return "A workspace owner can enable checklist workers in Agents.";
-      return "";
-    }
-    const blocker = blocked(task);
+    const gate = taskBlocker(pid, taskId, tasks);
+    const blocker =
+      gate.reason ||
+      (!config.enabled
+        ? "A workspace owner can enable checklist workers in Agents."
+        : "");
     const ai = s.settings(pid);
     const choices = lib.agents.map((agent) => {
       const chain = s.route(lib, agent, c.org, task);
@@ -545,6 +561,7 @@ export function workerRoutes(
       revision: task.revision,
       title: task.title,
       blocker,
+      canWait: !!gate.waiting && !!config.enabled,
       source:
         source && parent
           ? {
@@ -603,6 +620,7 @@ export function workerRoutes(
     pid: number,
     input: BriefInput,
     running?: number,
+    enqueue = false,
   ) {
     s.access(c, pid);
     check(c, "runAgents", pid);
@@ -612,7 +630,13 @@ export function workerRoutes(
       pid,
       input.taskId,
     );
-    if (activity.blocker) throw new Invalid(activity.blocker, 409);
+    const independent =
+      !input.handoff &&
+      !input.retryOf &&
+      !input.reviewTarget &&
+      !input.correction;
+    if (activity.blocker && !(enqueue && independent && activity.canWait))
+      throw new Invalid(activity.blocker, 409);
     const choice = choices.find((x) => x.agent.id === input.agentId);
     if (
       !choice ||
@@ -733,6 +757,15 @@ export function workerRoutes(
     };
     return {
       snapshot,
+      // Queue approval is deferred. Pin dependency identities now and their
+      // full revisions in the eventual preview, confirmation and result.
+      queueSnapshot:
+        independent && inputs.dependencies.length
+          ? digest({
+              ...inputs,
+              dependencies: inputs.dependencies.map((d) => d.id),
+            })
+          : snapshot,
       base,
       payload,
       modelAttempt,
@@ -757,7 +790,7 @@ export function workerRoutes(
       pid,
     );
   }
-  const jobs = jobService(db, s);
+  const jobs = jobService(db, s, taskBlocker);
   const briefs = briefService(db, s, briefSource, reserveHandoff, jobs);
   const fixtures = fixtureService(
     db,
@@ -1189,6 +1222,7 @@ export function workerRoutes(
     const pid = id.parse(Number(req.params.id)),
       c = context(res);
     let dispatch: Dispatch | undefined;
+    let retryOf: number | undefined;
     let body: unknown = req.body;
     if (req.path.replace(/\/$/, "").endsWith("/jobs")) {
       s.access(c, pid);
@@ -1221,7 +1255,15 @@ export function workerRoutes(
           else changed();
           return;
         }
-        dispatch = { id: action.id, revision: action.revision };
+        if (action.op === "retry") {
+          dispatch = "enqueue";
+          retryOf = action.id;
+        } else if (action.op === "preview" || action.op === "confirm") {
+          dispatch = { id: action.id, revision: action.revision };
+        } else {
+          res.json(body);
+          return;
+        }
       }
     }
     const input = commands.parse(body);
@@ -1258,7 +1300,7 @@ export function workerRoutes(
       input.op === "confirmTest" ||
       input.op === "cancelTest"
     ) {
-      res.json(await fixtures.run(req, c, pid, input, dispatch));
+      res.json(await fixtures.run(req, c, pid, input, dispatch, retryOf));
       return;
     }
     if (
@@ -1269,10 +1311,10 @@ export function workerRoutes(
       input.op === "previewBrief" ||
       input.op === "confirmBrief"
     ) {
-      res.json(await briefs.run(req, c, pid, input, dispatch));
+      res.json(await briefs.run(req, c, pid, input, dispatch, retryOf));
       return;
     }
     res.json(db.transaction(() => submit(c, pid, input)).immediate());
   });
-  return policy;
+  return { policy, tick: jobs.tick };
 }

@@ -812,3 +812,21 @@
 .queueJob small {
   display: block;
 }
+
+.jobQueue .reminderEditor {
+  min-width: 0;
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.jobQueue .reminderEditor input,
+.jobQueue .reminderEditor select {
+  min-width: 0;
+  width: 100%;
+}
+.jobQueue .reminderInfo {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+}

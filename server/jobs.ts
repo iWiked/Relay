@@ -5,7 +5,10 @@ import { z } from "zod";
 import type { JobState, JobKind, JobSummary, QueuePage } from "../src/jobs";
 import type { BriefInput, WorkerActivity } from "../src/work";
 import { evidence, excerptText } from "../src/handoff";
-import { inspect } from "../src/access";
+import { advanceReminder, firstReminder, reminderInput } from "./schedule";
+import type { JobEvent, Reminder, ReminderInput } from "../src/jobs";
+import type { Task } from "../src/model";
+import { inspect, isOwner } from "../src/access";
 import { Invalid } from "./identity";
 import { check, type Context } from "./directory";
 import type { WorkerServices } from "./work";
@@ -15,12 +18,29 @@ const ref = { id, revision: id };
 const edit = { ...ref, criterion: z.string().trim().max(400).default("") };
 export const jobCommand = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("enqueue"), input: z.unknown() }),
+  z.strictObject({
+    op: z.literal("reminders"),
+    enabled: z.boolean(),
+    revision: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    op: z.literal("schedule"),
+    ...ref,
+    reminder: reminderInput.nullable(),
+  }),
+  z.strictObject({ op: z.literal("pause"), ...ref }),
+  z.strictObject({ op: z.literal("resume"), ...ref }),
+  z.strictObject({ op: z.literal("retry"), ...ref, requestId: z.uuid() }),
   z.strictObject({ op: z.literal("cancel"), ...ref }),
   z.strictObject({ op: z.literal("preview"), ...edit }),
   z.strictObject({ op: z.literal("confirm"), ...edit, ticket: z.uuid() }),
 ]);
 const queryId = z.string().regex(/^\d+$/).transform(Number).pipe(id).optional();
-export const jobQuery = z.strictObject({ taskId: queryId, before: queryId });
+export const jobQuery = z.strictObject({
+  taskId: queryId,
+  before: queryId,
+  due: z.literal("1").optional(),
+});
 type JobCommand = z.infer<typeof jobCommand>;
 type Row = Pick<
   JobSummary,
@@ -37,6 +57,8 @@ type Row = Pick<
   | "attemptId"
   | "needsText"
 > & {
+  paused: number;
+  retryOf: number | null;
   requester: string;
   requestId: string;
   receipt: string;
@@ -132,7 +154,15 @@ export function workerSlot(db: Database.Database) {
   return { checkIdle, busy, occupied: () => active, recovery, guardProvider };
 }
 
-export function jobService(db: Database.Database, s: WorkerServices) {
+export function jobService(
+  db: Database.Database,
+  s: WorkerServices,
+  blocker: (
+    pid: number,
+    taskId: number,
+    tasks: Map<number, Task>,
+  ) => { reason: string },
+) {
   db.exec(`CREATE TABLE IF NOT EXISTS worker_jobs(
  id INTEGER PRIMARY KEY AUTOINCREMENT, projectId INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
  taskId INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -145,6 +175,26 @@ export function jobService(db: Database.Database, s: WorkerServices) {
  CREATE TABLE IF NOT EXISTS worker_job_events(
  jobId INTEGER NOT NULL REFERENCES worker_jobs(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
  state TEXT NOT NULL, "by" TEXT NOT NULL, created INTEGER NOT NULL,PRIMARY KEY(jobId,revision));`);
+  db.transaction(() => {
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('worker_jobs') WHERE name='paused'",
+        )
+        .get()
+    )
+      db.exec(`ALTER TABLE worker_jobs ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE worker_jobs ADD COLUMN retryOf INTEGER REFERENCES worker_jobs(id) ON DELETE SET NULL;
+      CREATE UNIQUE INDEX jobs_retry ON worker_jobs(retryOf) WHERE retryOf IS NOT NULL;`);
+    db.exec(`CREATE TABLE IF NOT EXISTS worker_schedules(
+      jobId INTEGER PRIMARY KEY REFERENCES worker_jobs(id) ON DELETE CASCADE,
+      local TEXT NOT NULL,zone TEXT NOT NULL,repeat TEXT NOT NULL,
+      firstDue INTEGER NOT NULL,nextDue INTEGER,lastDue INTEGER);
+      CREATE INDEX IF NOT EXISTS reminder_deadline ON worker_schedules(nextDue);
+      CREATE TABLE IF NOT EXISTS worker_schedule_policy(
+      projectId INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL,revision INTEGER NOT NULL);`);
+  }).immediate();
   const event = db.prepare("INSERT INTO worker_job_events VALUES(?,?,?,?,?)");
   const byId = db.prepare(
     "SELECT * FROM worker_jobs WHERE projectId=? AND id=?",
@@ -154,6 +204,137 @@ export function jobService(db: Database.Database, s: WorkerServices) {
   );
   const read = (pid: number, key: string) =>
     byRequest.get(pid, key) as Row | undefined;
+
+  const reminder = (job: number) =>
+    db
+      .prepare(
+        "SELECT local,zone,repeat,firstDue,nextDue,lastDue FROM worker_schedules WHERE jobId=?",
+      )
+      .get(job) as Reminder | undefined;
+  function policy(pid: number) {
+    const saved = db
+      .prepare(
+        "SELECT enabled,revision FROM worker_schedule_policy WHERE projectId=?",
+      )
+      .get(pid) as { enabled: number; revision: number } | undefined;
+    return {
+      enabled: saved ? !!saved.enabled : true,
+      revision: saved?.revision ?? 0,
+    };
+  }
+  function hold(row: Row, when: Reminder | undefined, enabled: boolean) {
+    if (row.paused) return "This job is paused.";
+    if (when && !enabled) return "An owner suspended project reminders.";
+    if (when && Date.now() < when.firstDue)
+      return "Waiting for the scheduled time.";
+    return "";
+  }
+  // Advance reminders and record each wake-up atomically. This path has no
+  // access to a provider, credentials, preview tickets or execution methods.
+  const tick = db.transaction((pid: number | null = null) => {
+    const now = Date.now();
+    const due = db
+      .prepare(
+        `SELECT j.id,j.revision,s.local,s.zone,s.repeat FROM worker_schedules s
+    JOIN worker_jobs j ON j.id=s.jobId
+    LEFT JOIN worker_schedule_policy p ON p.projectId=j.projectId
+    WHERE s.nextDue<=? AND j.state='Queued' AND j.paused=0 AND COALESCE(p.enabled,1)=1
+    AND (? IS NULL OR j.projectId=?)`,
+      )
+      .all(now, pid, pid) as (ReminderInput & {
+      id: number;
+      revision: number;
+    })[];
+    for (const row of due) {
+      const { lastDue, nextDue } = advanceReminder(row, now);
+      db.prepare(
+        "UPDATE worker_schedules SET lastDue=?,nextDue=? WHERE jobId=?",
+      ).run(lastDue, nextDue, row.id);
+      db.prepare("UPDATE worker_jobs SET revision=revision+1 WHERE id=?").run(
+        row.id,
+      );
+      event.run(row.id, row.revision + 1, "Reminder due", "Relay", now);
+    }
+  });
+  function changePolicy(
+    c: Context,
+    pid: number,
+    action: Extract<JobCommand, { op: "reminders" }>,
+  ) {
+    if (!isOwner(c.me))
+      throw new Invalid("Only owners can change project reminders.", 403);
+    const current = policy(pid);
+    if (
+      current.revision !== action.revision ||
+      current.enabled === action.enabled
+    )
+      changed();
+    db.prepare(
+      `INSERT INTO worker_schedule_policy VALUES(?,?,?)
+        ON CONFLICT(projectId) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision`,
+    ).run(pid, +action.enabled, current.revision + 1);
+    const label = action.enabled ? "Reminders enabled" : "Reminders suspended";
+    for (const job of db
+      .prepare(
+        "SELECT * FROM worker_jobs WHERE projectId=? AND state='Queued' AND id IN (SELECT jobId FROM worker_schedules)",
+      )
+      .all(pid) as Row[]) {
+      transition(c, pid, job, "Queued", null, "", label);
+    }
+    s.audit(
+      c,
+      label,
+      String(pid),
+      String(current.enabled),
+      String(action.enabled),
+      pid,
+    );
+    return policy(pid);
+  }
+  function retryable(row: Row) {
+    return (
+      ["Failed", "Cancelled", "Discarded", "Interrupted"].includes(row.state) ||
+      (row.kind === "Fixture test" &&
+        row.state === "Completed" &&
+        ["Failed", "Invalid output"].includes(row.outcome))
+    );
+  }
+  function canRetry(row: Row) {
+    if (!retryable(row)) return false;
+    if (row.kind === "Fixture test") return true;
+    const input = JSON.parse(row.spec) as BriefInput;
+    // Reviews and corrections share a draft's allowance with manual attempts.
+    // Correction reports may change between attempts on the same draft.
+    if (input.reviewTarget)
+      return !db
+        .prepare(
+          "SELECT 1 FROM worker_briefs WHERE reviewSource=? GROUP BY reviewSource HAVING COUNT(*)>=3",
+        )
+        .get(input.reviewTarget.sourceId);
+    if (input.correction)
+      return !db
+        .prepare(
+          `SELECT 1 FROM fixture_tests t JOIN worker_briefs a ON a.correctionTest=t.id
+        WHERE t.resultId=? AND a.attempt>=3 LIMIT 1`,
+        )
+        .get(input.correction.sourceId);
+    const prior = row.attemptId ?? input.retryOf;
+    if (!prior) return true;
+    const attempt = db
+      .prepare(
+        `SELECT attempt,status FROM worker_briefs WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM worker_briefs WHERE retryOf=?)`,
+      )
+      .get(prior, prior) as { attempt: number; status: string } | undefined;
+    return (
+      !!attempt &&
+      attempt.attempt < 3 &&
+      ["Failed", "Cancelled", "Discarded"].includes(attempt.status)
+    );
+  }
+  const child = (id: number) =>
+    db.prepare("SELECT id FROM worker_jobs WHERE retryOf=?").pluck().get(id) as
+      number | undefined;
 
   // Startup is single-server. Existing worker services reconcile attempts and
   // the VM latch. Queued intentions survive, but execution is never replayed.
@@ -173,6 +354,7 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     state: JobState,
     attemptId = row.attemptId,
     outcome = "",
+    label: JobEvent = state,
   ) {
     const write = db
       .prepare(
@@ -180,13 +362,13 @@ export function jobService(db: Database.Database, s: WorkerServices) {
       )
       .run(state, attemptId, outcome, pid, row.id, row.revision, row.state);
     if (!write.changes) changed();
-    event.run(row.id, row.revision + 1, state, c.actor.name, Date.now());
+    event.run(row.id, row.revision + 1, label, c.actor.name, Date.now());
     s.audit(
       c,
-      "Worker job " + state.toLowerCase(),
+      "Worker job " + label.toLowerCase(),
       String(row.id),
       row.state,
-      outcome || state,
+      outcome || label,
       pid,
     );
   }
@@ -197,7 +379,19 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     runId: number,
     agent: string,
     anchor: string,
+    retryOf?: number,
   ) {
+    const parent = retryOf
+      ? (byId.get(pid, retryOf) as Row | undefined)
+      : undefined;
+    if (
+      retryOf &&
+      (!parent ||
+        parent.requester !== c.actor.id ||
+        !retryable(parent) ||
+        child(retryOf))
+    )
+      changed();
     const kind: JobKind =
       "harness" in input
         ? "Fixture test"
@@ -251,25 +445,37 @@ export function jobService(db: Database.Database, s: WorkerServices) {
           agent,
           JSON.stringify(spec),
           anchor,
-          Number("criterion" in input && !!input.criterion),
+          Number(
+            !!parent?.needsText || ("criterion" in input && !!input.criterion),
+          ),
           now,
         ).lastInsertRowid,
     );
-    event.run(jobId, 1, "Queued", c.actor.name, now);
+    if (retryOf)
+      db.prepare("UPDATE worker_jobs SET retryOf=? WHERE id=?").run(
+        retryOf,
+        jobId,
+      );
+    event.run(jobId, 1, retryOf ? "Retry queued" : "Queued", c.actor.name, now);
     s.audit(
       c,
-      "Worker job queued",
+      retryOf ? "Worker job retry queued" : "Worker job queued",
       String(jobId),
-      String(input.taskId),
+      retryOf ? "Job #" + retryOf : String(input.taskId),
       kind,
       pid,
     );
     return { id: jobId };
   }
-  function duplicate(c: Context, pid: number, input: Input) {
+  function duplicate(c: Context, pid: number, input: Input, retryOf?: number) {
     const row = read(pid, input.requestId);
     if (!row) return;
-    if (row.requester !== c.actor.id || row.receipt !== hash(input)) changed();
+    if (
+      row.requester !== c.actor.id ||
+      row.receipt !== hash(input) ||
+      (row.retryOf ?? undefined) !== retryOf
+    )
+      changed();
     return { id: row.id };
   }
   // Called again inside the same immediate transaction as the real attempt.
@@ -279,6 +485,7 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     key: string,
     job: Dispatch | undefined,
     anchor: string,
+    previousAnchor?: string,
   ) {
     const row = read(pid, key);
     if (!job && !row) return;
@@ -290,14 +497,25 @@ export function jobService(db: Database.Database, s: WorkerServices) {
       row.revision !== job.revision ||
       row.state !== "Queued" ||
       row.requester !== c.actor.id ||
-      row.anchor !== anchor
+      !!hold(row, reminder(row.id), policy(pid).enabled) ||
+      (row.anchor !== anchor && row.anchor !== previousAnchor)
     )
       changed();
   }
-  function claim(c: Context, pid: number, key: string, attempt: number) {
+  function claim(
+    c: Context,
+    pid: number,
+    key: string,
+    attempt: number,
+    suppliedText = false,
+  ) {
     const row = read(pid, key);
     if (!row) return;
     if (row.state !== "Queued") changed();
+    // A waiting job can gain instructions at preview. Retain only the
+    // re-entry requirement for a linked retry, never the text itself.
+    if (suppliedText && !row.needsText)
+      db.prepare("UPDATE worker_jobs SET needsText=1 WHERE id=?").run(row.id);
     transition(c, pid, row, "Running", attempt);
   }
   function finish(
@@ -324,14 +542,25 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     query: z.infer<typeof jobQuery>,
   ): QueuePage {
     const manage = s.access(c, pid);
+    tick.immediate(pid);
+    const settings = policy(pid);
     const assign = (["runAgents", "editTasks"] as const).every(
       (k) => inspect(c.org, c.me, k, String(pid)).allow,
     );
     const tasks = new Map(s.tasks(pid).map((t) => [t.id, t]));
+    const dueSql = `state='Queued' AND paused=0 AND id IN (SELECT jobId FROM worker_schedules WHERE lastDue IS NOT NULL)`;
+    const due = settings.enabled
+      ? (db
+          .prepare(
+            `SELECT count(*) FROM worker_jobs WHERE projectId=? AND (? IS NULL OR taskId=?) AND ${dueSql}`,
+          )
+          .pluck()
+          .get(pid, query.taskId ?? null, query.taskId ?? null) as number)
+      : 0;
     const rows = db
       .prepare(
         `SELECT * FROM worker_jobs WHERE projectId=@pid AND (@task IS NULL OR taskId=@task)
-    AND (@before IS NULL OR id<@before) ORDER BY id DESC LIMIT 31`,
+    AND (@before IS NULL OR id<@before) ${query.due ? (settings.enabled ? "AND " + dueSql : "AND 0") : ""} ORDER BY id DESC LIMIT 31`,
       )
       .all({
         pid,
@@ -357,7 +586,27 @@ export function jobService(db: Database.Database, s: WorkerServices) {
       } = row;
       const task = tasks.get(taskId);
       const mine = row.requester === c.actor.id;
+      const queued = state === "Queued";
+      const canRun =
+        task?.state === "Active" &&
+        mine &&
+        assign &&
+        (manage || kind === "Research brief" || kind === "Code draft");
+      const when = queued ? reminder(id) : undefined;
+      const blocked = queued
+        ? hold(row, when, settings.enabled) ||
+          blocker(pid, taskId, tasks).reason
+        : "";
+      const retryId = child(row.id);
       return {
+        paused: !!row.paused,
+        blocked,
+        reminder: when,
+        retryOf: row.retryOf ?? undefined,
+        retryId,
+        canRetry: canRun && !retryId && canRetry(row),
+        canPause: queued && (manage || (mine && assign && row.paused !== 2)),
+        canSchedule: queued && canRun && (settings.enabled || !!when),
         id,
         taskId,
         runId,
@@ -372,12 +621,7 @@ export function jobService(db: Database.Database, s: WorkerServices) {
         title: task ? task.key + " · " + task.title : "Unavailable subtask",
         needsText: !!row.needsText,
         events: events.all(id) as JobSummary["events"],
-        canPreview:
-          state === "Queued" &&
-          task?.state === "Active" &&
-          mine &&
-          assign &&
-          (manage || kind === "Research brief" || kind === "Code draft"),
+        canPreview: queued && canRun && !blocked,
         canCancel:
           (state === "Queued" || state === "Running") &&
           (manage || (mine && assign)),
@@ -386,6 +630,8 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     const recovery = s.recovery();
     return {
       jobs,
+      due,
+      settings: { ...settings, owner: isOwner(c.me) },
       busy: s.occupied() || !!recovery,
       recovery,
       before: rows.length > 30 ? jobs.at(-1)?.id : undefined,
@@ -398,16 +644,66 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     load: (taskId: number) => WorkerActivity,
   ) {
     const manage = s.access(c, pid);
+    if (action.op === "reminders") return changePolicy(c, pid, action);
     const row = byId.get(pid, action.id) as Row | undefined;
     if (!row) changed();
-    if (row.requester !== c.actor.id && !(manage && action.op === "cancel"))
+    const control =
+      manage &&
+      (action.op === "cancel" ||
+        action.op === "pause" ||
+        action.op === "resume");
+    if (row.requester !== c.actor.id && !control)
       throw new Invalid("Only the requester can run this job.", 403);
-    if (action.op !== "cancel" || !manage) {
+    if (!control) {
       check(c, "runAgents", pid);
       check(c, "editTasks", pid);
+      if (
+        action.op !== "cancel" &&
+        row.kind !== "Research brief" &&
+        row.kind !== "Code draft"
+      )
+        check(c, "manageAgents", pid);
+    }
+    if (action.op !== "confirm" && row.revision !== action.revision) changed();
+    if (action.op === "pause" || action.op === "resume") {
+      const pause = action.op === "pause";
+      if (row.state !== "Queued" || !!row.paused === pause) changed();
+      if (!pause && row.paused === 2 && !manage)
+        throw new Invalid("An agent manager must resume this job.", 403);
+      db.prepare("UPDATE worker_jobs SET paused=? WHERE id=?").run(
+        pause ? (row.requester === c.actor.id ? 1 : 2) : 0,
+        row.id,
+      );
+      transition(c, pid, row, "Queued", null, "", pause ? "Paused" : "Resumed");
+      return { revision: row.revision + 1 };
+    }
+    if (action.op === "schedule") {
+      if (row.state !== "Queued") changed();
+      const input = action.reminder;
+      if (input) {
+        if (!policy(pid).enabled)
+          throw new Invalid("Project reminders are suspended.", 409);
+        const at = firstReminder(input, Date.now());
+        db.prepare(
+          "INSERT OR REPLACE INTO worker_schedules(jobId,local,zone,repeat,firstDue,nextDue,lastDue) VALUES(?,?,?,?,?,?,NULL)",
+        ).run(row.id, input.local, input.zone, input.repeat, at, at);
+      } else if (
+        !db.prepare("DELETE FROM worker_schedules WHERE jobId=?").run(row.id)
+          .changes
+      )
+        changed();
+      transition(
+        c,
+        pid,
+        row,
+        "Queued",
+        null,
+        "",
+        input ? "Scheduled" : "Reminder cleared",
+      );
+      return { revision: row.revision + 1, reminder: reminder(row.id) };
     }
     if (action.op === "cancel") {
-      if (row.revision !== action.revision) changed();
       if (row.state === "Running" && row.attemptId)
         return {
           op: row.kind === "Fixture test" ? "cancelTest" : "cancel",
@@ -418,18 +714,41 @@ export function jobService(db: Database.Database, s: WorkerServices) {
       transition(c, pid, row, "Cancelled");
       return;
     }
-    if (
-      action.revision !== 1 ||
-      (action.op === "preview" && row.state !== "Queued")
-    )
-      changed();
     const spec = JSON.parse(row.spec);
-    if (row.kind === "Fixture test") {
-      if (action.criterion) changed();
+    if (action.op === "retry") {
+      if (!retryable(row)) changed();
+      const existing = read(pid, action.requestId);
+      if (
+        existing &&
+        (existing.retryOf !== row.id || existing.requester !== c.actor.id)
+      )
+        changed();
+      if (!existing && child(row.id))
+        throw new Invalid(
+          "A linked retry already exists. Refresh the queue.",
+          409,
+        );
+      spec.requestId = action.requestId;
+      if (
+        row.attemptId &&
+        (row.kind === "Research brief" || row.kind === "Code draft")
+      )
+        spec.retryOf = row.attemptId;
     } else {
-      if (row.needsText && !action.criterion)
+      if (action.op === "preview" && row.state !== "Queued") changed();
+      if (row.state === "Queued") {
+        if (row.revision !== action.revision) changed();
+        const reason = hold(row, reminder(row.id), policy(pid).enabled);
+        if (reason) throw new Invalid(reason, 409);
+      }
+    }
+    const criterion = action.op === "retry" ? "" : action.criterion;
+    if (row.kind === "Fixture test") {
+      if (criterion) changed();
+    } else {
+      if (action.op !== "retry" && row.needsText && !criterion)
         throw new Invalid("Re-enter the request before previewing.", 400);
-      spec.criterion = action.criterion;
+      spec.criterion = criterion;
       if (spec.handoff) {
         const source = load(row.taskId).history.find(
           (r) => r.id === spec.handoff.sourceId,
@@ -446,6 +765,16 @@ export function jobService(db: Database.Database, s: WorkerServices) {
     }
     return spec as unknown;
   }
-  return { read, verify, claim, finish, list, resolve, duplicate, enqueue };
+  return {
+    read,
+    verify,
+    claim,
+    finish,
+    list,
+    resolve,
+    duplicate,
+    enqueue,
+    tick: () => tick.immediate(),
+  };
 }
 export type Jobs = ReturnType<typeof jobService>;

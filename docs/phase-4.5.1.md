@@ -19,7 +19,7 @@ The project list shows the latest 30 entries, with older pages available. Up to 
 - If source work, grants, linked evidence, task state or policy changes, a stale request can fail its fresh checks. Cancel it and queue a new step from current activity. Ending a feedback guide does not cancel separately queued steps.
 - Restart keeps waiting jobs and invalidates previews. Running or stopping jobs become interrupted. Worker and VM recovery rules still apply, including the VM cleanup lock. Relay never resends the prior request. There is one active Relay server per database.
 - Relay persists slot ownership before starting external work, even for manual calls. An unconfirmed VM blocks the slot until the existing runner verification procedure succeeds. After an interrupted model call, timeout or lost connection during warm-up or generation, stop Relay, check the model service for outstanding work and let it finish or stop it. Only after checking, launch Relay once with `RELAY_MODEL_RECOVERED_AT` set to the current Unix time in milliseconds (PowerShell `[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`). Remove the variable afterward. A timestamp older than the reservation or in the future cannot release the slot. This operator acknowledgement never retries work or clears a VM lock.
-- The queue is optional. Scheduling, pausing, project fairness, parallel slots and automatic dispatch are outside this milestone.
+- The queue is optional. [Phase 4.5.2](phase-4.5.2.md) adds reminders, pause and linked retries. Project fairness, parallel slots and automatic dispatch are outside this milestone.
 
 ## API
 

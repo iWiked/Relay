@@ -1,4 +1,5 @@
 import { nextStep } from "../src/loop";
+import { advanceReminder, firstReminder } from "../server/schedule";
 import { workerSlot } from "../server/jobs";
 import type { QueuePage } from "../src/jobs";
 import type { Runner, Outcome } from "../server/runner";
@@ -6611,7 +6612,19 @@ test("Worker fixture · visible managers can stop a running test even with task 
     (await manager(work + "/jobs", { ...ref, op: "preview" })).status,
     403,
   );
-  await memoryResult(manager(work + "/jobs", { ...ref, op: "cancel" }));
+  const jobs = work + "/jobs";
+  assert.equal(
+    (await manager(jobs, { op: "reminders", enabled: false, revision: 0 }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (await manager(jobs, { ...ref, op: "schedule", reminder: null })).status,
+    403,
+  );
+  await memoryResult(manager(jobs, { ...ref, op: "pause" }));
+  await memoryResult(manager(jobs, { ...ref, revision: 2, op: "resume" }));
+  await memoryResult(manager(jobs, { ...ref, revision: 3, op: "cancel" }));
   assert.equal(
     (await owner(work + "/jobs", { ...ref, op: "preview" })).status,
     409,
@@ -8276,4 +8289,401 @@ test("Worker queue · a reset during generation holds the slot but a refused con
     assert.equal(calls, uncertain ? 1 : 2);
     assert.equal((await p.read()).ai.used, calls);
   }
+});
+
+const utcReminder = (at: number) => ({
+  local: new Date(at).toISOString().slice(0, 16),
+  repeat: "once" as const,
+  zone: "UTC",
+});
+test("Worker scheduling · calendar gaps, repeated times, weekly wall time and missed reminders", () => {
+  const zone = "America/New_York";
+  const spring = { local: "2027-03-14T02:30", zone, repeat: "daily" as const };
+  const gap = Date.parse("2027-03-14T07:00Z");
+  assert.equal(firstReminder(spring, 0), gap);
+  assert.deepEqual(advanceReminder(spring, gap), {
+    lastDue: gap,
+    nextDue: Date.parse("2027-03-15T06:30Z"),
+  });
+  const fall = { local: "2027-11-07T01:30", zone, repeat: "weekly" as const };
+  const first = Date.parse("2027-11-07T05:30Z");
+  assert.equal(firstReminder(fall, 0), first);
+  for (const now of [first, first + 45 * 60000, first + 60 * 60000])
+    assert.deepEqual(advanceReminder(fall, now), {
+      lastDue: first,
+      nextDue: Date.parse("2027-11-14T06:30Z"),
+    });
+  assert.deepEqual(advanceReminder(spring, Date.parse("2027-03-25T23:00Z")), {
+    lastDue: Date.parse("2027-03-25T06:30Z"),
+    nextDue: Date.parse("2027-03-26T06:30Z"),
+  });
+  assert.throws(
+    () => firstReminder({ ...spring, zone: "Unknown/Zone" }, 0),
+    /time zone/,
+  );
+  assert.throws(
+    () => firstReminder({ ...spring, local: "2027-02-30T12:30" }, 0),
+    /calendar/,
+  );
+  assert.throws(() => firstReminder(spring, gap), /future/);
+});
+
+test("Worker scheduling · due reminders coalesce without execution and invalidate old approvals", async (t) => {
+  let calls = 0;
+  const p = await briefFixture(t, {
+    respond: async () => {
+      calls++;
+    },
+  });
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  const old = await q.prepare(ref);
+  let now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  const reminder = { ...utcReminder(now + 120000), repeat: "daily" };
+  const schedule = { ...ref, op: "schedule", reminder };
+  await memoryResult(q.send(schedule));
+  assert.equal((await q.send(schedule)).status, 409);
+  assert.equal((await q.send(old.confirm)).status, 409);
+  assert.equal(
+    (await q.send({ ...ref, revision: 2, op: "preview" })).status,
+    409,
+  );
+  assert.equal((await q.list()).jobs[0].canPreview, false);
+  now += 2 * 86400000 + 180000;
+  p.a.tickAgents();
+  p.a.tickAgents();
+  const due = await memoryResult<QueuePage>(p.call(jobsPath + "?due=1"));
+  assert.equal(due.due, 1);
+  const [job] = due.jobs;
+  assert.equal(job.canPreview, true);
+  assert.equal(
+    job.reminder?.lastDue,
+    Date.parse(reminder.local + "Z") + 2 * 86400000,
+  );
+  assert.deepEqual(
+    job.events.map((e) => e.state),
+    ["Queued", "Scheduled", "Reminder due"],
+  );
+  assert.equal(calls, 0);
+  assert.equal((await p.read()).ai.used, 0);
+  const { confirm } = await q.prepare({ id: job.id, revision: job.revision });
+  await memoryResult(q.send(confirm));
+  await memoryResult(q.send(confirm));
+  assert.equal(calls, 1);
+  assert.equal((await q.list()).due, 0);
+  clock.mock.restore();
+});
+
+test("Worker scheduling · pause, project suspension and resuming require new confirmation", async (t) => {
+  const p = await briefFixture(t);
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  const { confirm } = await q.prepare(ref);
+  const send = (op: string, revision: number) =>
+    q.send({ ...ref, op, revision });
+  await memoryResult(send("pause", 1));
+  assert.equal((await send("preview", 2)).status, 409);
+  assert.equal((await q.send(confirm)).status, 409);
+  await memoryResult(send("resume", 2));
+  assert.equal((await q.send(confirm)).status, 409);
+  await memoryResult(
+    q.send({
+      ...ref,
+      revision: 3,
+      op: "schedule",
+      reminder: utcReminder(Date.now() + 120000),
+    }),
+  );
+  await memoryResult(q.send({ op: "reminders", enabled: false, revision: 0 }));
+  assert.equal(
+    (await q.send({ op: "reminders", enabled: true, revision: 0 })).status,
+    409,
+  );
+  const time = Date.now() + 180000;
+  const clock = t.mock.method(Date, "now", () => time);
+  p.a.tickAgents();
+  const off = await q.list();
+  assert.equal(off.due, 0);
+  assert.equal(off.settings.enabled, false);
+  assert.match(off.jobs[0].blocked, /suspended/);
+  assert.equal((await send("preview", 5)).status, 409);
+  await memoryResult(q.send({ op: "reminders", enabled: true, revision: 1 }));
+  const on = await q.list();
+  assert.equal(on.due, 1);
+  assert.equal(on.jobs[0].reminder?.nextDue, null);
+  const fresh = await q.prepare({ id: ref.id, revision: on.jobs[0].revision });
+  await memoryResult(
+    q.send({
+      ...ref,
+      op: "schedule",
+      revision: on.jobs[0].revision,
+      reminder: null,
+    }),
+  );
+  assert.equal((await q.send(fresh.confirm)).status, 409);
+  assert.equal((await p.read()).ai.used, 0);
+  clock.mock.restore();
+});
+
+test("Worker scheduling · a dependent brief wakes on completion, reblocks on reopen and needs a fresh preview", async (t) => {
+  const p = await briefFixture(t);
+  const q = projectQueue(p.call);
+  const input = {
+    op: "previewBrief",
+    ...p.input({ taskId: 3, criterion: "" }),
+  };
+  assert.equal((await p.send(input)).status, 409);
+  const ref = await q.add(input);
+  assert.match((await q.list()).jobs[0].blocked, /prerequisites/);
+  assert.equal((await q.send({ ...ref, op: "preview" })).status, 409);
+  const set = (stage: string, revision: number) =>
+    memoryResult(p.call("tasks/2", { revision, stage }, "PATCH"));
+  await set("Done", 1);
+  assert.equal((await q.list()).jobs[0].canPreview, true);
+  const { confirm } = await q.prepare(ref);
+  await set("To Do", 2);
+  assert.equal((await q.send(confirm)).status, 409);
+  await set("Done", 3);
+  assert.equal((await q.send(confirm)).status, 409);
+  assert.equal((await p.read()).ai.used, 0);
+  await memoryResult(q.send((await q.prepare(ref)).confirm));
+  assert.equal((await q.list()).jobs[0].state, "Completed");
+});
+
+test("Worker scheduling · linked model retries preserve the attempt limit and use one new receipt", async (t) => {
+  let calls = 0;
+  const p = await briefFixture(t, {
+    response: () => {
+      calls++;
+      return { bad: true };
+    },
+  });
+  const q = projectQueue(p.call);
+  let ref = await q.add({ op: "previewBrief", ...p.input({ criterion: "" }) });
+  assert.equal((await q.list()).jobs[0].needsText, false);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { shown, confirm } = await q.prepare(
+      ref,
+      "Preview-only private instructions",
+    );
+    assert.ok("attempt" in shown && shown.attempt === attempt);
+    assert.equal((await q.send(confirm)).status, 502);
+    const [job] = (await q.list()).jobs;
+    assert.equal(job.state, "Failed");
+    const retry = {
+      op: "retry",
+      id: job.id,
+      revision: job.revision,
+      requestId: randomUUID(),
+    };
+    assert.equal(job.canRetry, attempt < 3);
+    if (attempt === 3) {
+      assert.equal((await q.send(retry)).status, 409);
+      break;
+    }
+    const next = await memoryResult<{ id: number }>(q.send(retry));
+    assert.deepEqual(await memoryResult(q.send(retry)), next);
+    assert.equal(
+      (await q.send({ ...retry, requestId: randomUUID() })).status,
+      409,
+    );
+    const [newJob, prior] = (await q.list()).jobs;
+    assert.equal(newJob.retryOf, job.id);
+    assert.equal(prior.retryId, newJob.id);
+    assert.equal(newJob.needsText, true);
+    assert.doesNotMatch(
+      JSON.stringify([newJob, prior]),
+      /Preview-only private instructions/,
+    );
+    assert.equal(
+      (
+        await q.send({
+          op: "preview",
+          id: newJob.id,
+          revision: newJob.revision,
+        })
+      ).status,
+      400,
+    );
+    assert.equal(newJob.state, "Queued");
+    ref = { id: newJob.id, revision: newJob.revision };
+    assert.equal(calls, attempt);
+  }
+  assert.equal(calls, 3);
+  assert.equal((await p.read()).ai.used, 3);
+});
+test("Worker scheduling · delayed VM test stays offline while paused and can retry a failing verdict", async (t) => {
+  let calls = 0;
+  const p = await fixtureProject(
+    t,
+    testMachine(async (_, release) => {
+      await release();
+      calls++;
+      return { outputs: calls === 1 ? ["", "", "", ""] : correctCsv };
+    }),
+  );
+  const q = projectQueue(p.call);
+  const ref = await q.add(p.testInput());
+  const future = Date.now() + 180000;
+  await memoryResult(
+    q.send({ ...ref, op: "schedule", reminder: utcReminder(future) }),
+  );
+  await memoryResult(q.send({ ...ref, op: "pause", revision: 2 }));
+  const clock = t.mock.method(Date, "now", () => future);
+  p.a.tickAgents();
+  assert.equal((await q.list()).due, 0);
+  assert.equal(calls, 0);
+  await memoryResult(q.send({ ...ref, op: "resume", revision: 3 }));
+  const due = await q.list();
+  assert.equal(due.due, 1);
+  const launch = await q.prepare({ ...ref, revision: due.jobs[0].revision });
+  assert.equal(calls, 0);
+  await memoryResult(q.send(launch.confirm));
+  const [job] = (await q.list()).jobs;
+  assert.equal(job.outcome, "Failed");
+  const retry = await memoryResult<{ id: number }>(
+    q.send({
+      ...ref,
+      op: "retry",
+      revision: job.revision,
+      requestId: randomUUID(),
+    }),
+  );
+  assert.equal(calls, 1);
+  assert.equal((await q.list()).jobs[0].reminder, undefined);
+  await memoryResult(
+    q.send((await q.prepare({ ...retry, revision: 1 })).confirm),
+  );
+  assert.equal((await q.list()).jobs[0].outcome, "Passed");
+  assert.equal(calls, 2);
+  clock.mock.restore();
+});
+
+test("Worker scheduling · restart preserves paused reminders, UTC quota rollover and ticket expiry", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-schedule-")),
+    file = join(dir, "db");
+  const p = await briefFixture(t, {}, undefined, file);
+  const q = projectQueue(p.call);
+  const ref = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  const startTime = Date.now();
+  await memoryResult(
+    q.send({
+      ...ref,
+      op: "schedule",
+      reminder: utcReminder(startTime + 120000),
+    }),
+  );
+  await memoryResult(q.send({ ...ref, op: "pause", revision: 2 }));
+  p.a.stop();
+  const db = new Database(file);
+  db.prepare(
+    "UPDATE agent_ai SET day=date(?,'unixepoch'),used=dailyLimit WHERE projectId=1",
+  ).run(Math.floor(startTime / 1000));
+  const a = await start(
+    file,
+    false,
+    {},
+    recallModel({ response: () => briefExample }),
+  );
+  t.after(() => {
+    a.stop();
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const now = projectQueue(a.request);
+  let current = startTime + 180000;
+  const clock = t.mock.method(Date, "now", () => current);
+  const page = await now.list();
+  assert.equal(page.jobs[0].paused, true);
+  assert.equal(page.due, 0);
+  await memoryResult(now.send({ ...ref, revision: 3, op: "resume" }));
+  const [job] = (await now.list()).jobs;
+  const currentRef = { id: job.id, revision: job.revision };
+  // Set the exhausted allowance to the fake clock's UTC day even near midnight.
+  db.prepare("UPDATE agent_ai SET day=date(?,'unixepoch')").run(
+    Math.floor(current / 1000),
+  );
+  assert.equal((await now.send({ ...currentRef, op: "preview" })).status, 429);
+  current += 86400000;
+  const preview = await now.prepare(currentRef);
+  current += 120001;
+  assert.equal((await now.send(preview.confirm)).status, 409);
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_briefs").pluck().get(),
+    0,
+  );
+  await memoryResult(now.send((await now.prepare(currentRef)).confirm));
+  assert.equal(db.prepare("SELECT used FROM agent_ai").pluck().get(), 1);
+  assert.equal((await now.list()).jobs[0].state, "Completed");
+  db.exec("DELETE FROM activity;DELETE FROM tasks WHERE id>=2");
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_schedules").pluck().get(),
+    0,
+  );
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+  clock.mock.restore();
+});
+
+test("Worker scheduling · manual reviews and corrections consume the same draft retry allowance", async (t) => {
+  const reviewer = await reviewProject(t);
+  reviewer.respond({ bad: true });
+  const developer = await correctionProject(t, {
+    control: { response: () => codeFile },
+  });
+  const offered: boolean[] = [];
+  for (const [p, input, manual] of [
+    [
+      reviewer,
+      { ...reviewer.input(), op: "previewReview" },
+      () => reviewer.ticket(),
+    ],
+    [
+      developer,
+      {
+        ...developer.draftInput({ correction: developer.correction }),
+        op: "previewDraft",
+      },
+      () => developer.fix(),
+    ],
+  ] as const) {
+    const q = projectQueue(p.call);
+    const ref = await q.add(input);
+    assert.equal(
+      (await q.send((await q.prepare(ref, "Check header")).confirm)).status,
+      502,
+    );
+    assert.equal((await q.list()).jobs[0].canRetry, true);
+    for (let i = 2; i <= 3; i++) {
+      const next = await manual();
+      assert.equal(next.shown.attempt, i);
+      assert.equal((await p.send(next.confirm)).status, 502);
+    }
+    const [job] = (await q.list()).jobs;
+    offered.push(job.canRetry);
+    assert.equal(
+      (
+        await q.send({
+          op: "retry",
+          id: job.id,
+          revision: job.revision,
+          requestId: randomUUID(),
+        })
+      ).status,
+      409,
+    );
+  }
+  if (offered.some(Boolean))
+    assert.fail(
+      "Queue offered a retry after the shared draft allowance was exhausted",
+    );
 });

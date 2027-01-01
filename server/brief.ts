@@ -16,6 +16,7 @@ import { Invalid } from "./identity";
 
 type Source = {
   snapshot: string;
+  queueSnapshot: string;
   base: Checklist;
   payload: ModelInput;
   priorFiles: ReadonlySet<string>;
@@ -61,6 +62,7 @@ export function briefService(
     pid: number,
     input: BriefInput,
     running?: number,
+    enqueue?: boolean,
   ) => Source,
   reserveHandoff: (
     c: Context,
@@ -236,6 +238,7 @@ export function briefService(
     pid: number,
     input: Command,
     dispatch?: Dispatch,
+    retryOf?: number,
   ) {
     const session = c.actor.session;
     const receipt = hash(
@@ -268,7 +271,7 @@ export function briefService(
     }
     function build(actor: Context, running?: number) {
       authorize(actor);
-      const data = source(actor, pid, input, running);
+      const data = source(actor, pid, input, running, dispatch === "enqueue");
       const ai = s.settings(pid);
       const attempt = input.retryOf ? lookup(pid, input.retryOf) : undefined;
       if (
@@ -303,17 +306,26 @@ export function briefService(
           .get(pid, input.requestId, pid, input.requestId)
       )
         stale();
-      const anchor = hash([
-        data.snapshot,
-        data.modelAttempt,
-        data.latest,
-        data.base.noteSourceRevisions,
-        last,
-        ai.revision,
-        ai.model,
-      ]);
+      const pin = (snapshot: string) =>
+        hash([
+          snapshot,
+          data.modelAttempt,
+          data.latest,
+          data.base.noteSourceRevisions,
+          last,
+          ai.revision,
+          ai.model,
+        ]);
+      const anchor = pin(data.queueSnapshot);
       if (!running && dispatch !== "enqueue")
-        jobs.verify(actor, pid, input.requestId, dispatch, anchor);
+        jobs.verify(
+          actor,
+          pid,
+          input.requestId,
+          dispatch,
+          anchor,
+          pin(data.snapshot),
+        );
       const scope = hash([
         dispatch,
         input.reviewTarget
@@ -352,7 +364,7 @@ export function briefService(
     if (dispatch === "enqueue")
       return db
         .transaction(() => {
-          const queued = jobs.duplicate(c, pid, input);
+          const queued = jobs.duplicate(c, pid, input, retryOf);
           if (queued) return queued;
           if (used(pid, input.requestId)) stale();
           const next = build(c);
@@ -363,6 +375,7 @@ export function briefService(
             next.base.inputs.planId,
             next.base.agent,
             next.anchor,
+            retryOf,
           );
         })
         .immediate();
@@ -451,7 +464,7 @@ export function briefService(
               input.correction?.reviewId ?? null,
             ).lastInsertRowid,
         );
-        jobs.claim(fresh, pid, input.requestId, id);
+        jobs.claim(fresh, pid, input.requestId, id, !!input.criterion);
         s.audit(
           fresh,
           input.reviewTarget

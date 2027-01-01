@@ -598,9 +598,9 @@ export function agentService(
   function settings(pid: number): AISettings {
     const row = db
       .prepare(
-        "SELECT model,revision,dailyLimit,CASE WHEN day=date('now') THEN used ELSE 0 END AS used FROM agent_ai WHERE projectId=?",
+        "SELECT model,revision,dailyLimit,CASE WHEN day=date(?,'unixepoch') THEN used ELSE 0 END AS used FROM agent_ai WHERE projectId=?",
       )
-      .get(pid) as AISettings | undefined;
+      .get(Math.floor(Date.now() / 1000), pid) as AISettings | undefined;
     return row ?? { model: "", revision: 0, dailyLimit: 10, used: 0 };
   }
   function requireOwner(c: Context, pid: number) {
@@ -716,8 +716,8 @@ export function agentService(
   // Both callers check the limit in this transaction before consuming a preview.
   function reserveLocal(c: Context, pid: number, ai: AISettings) {
     db.prepare(
-      "UPDATE agent_ai SET used=?,day=date('now') WHERE projectId=?",
-    ).run(ai.used + 1, pid);
+      "UPDATE agent_ai SET used=?,day=date(?,'unixepoch') WHERE projectId=?",
+    ).run(ai.used + 1, Math.floor(Date.now() / 1000), pid);
     service.audit(
       c,
       "Model attempt",
@@ -1226,21 +1226,26 @@ export function agentService(
         .sort((a, b) => a.name.localeCompare(b.name)),
   });
   const recall = recallService(db);
-  const workerPolicy = workerRoutes(app, db, path + "/work", {
-    runner: service.runner,
-    access,
-    library,
-    route,
-    project: service.project,
-    tasks: service.tasks,
-    audit: service.audit,
-    tickets: recall,
-    provider,
-    refresh: service.refresh,
-    settings,
-    reserve: reserveLocal,
-    ...slot,
-  });
+  const { policy: workerPolicy, tick: tickJobs } = workerRoutes(
+    app,
+    db,
+    path + "/work",
+    {
+      runner: service.runner,
+      access,
+      library,
+      route,
+      project: service.project,
+      tasks: service.tasks,
+      audit: service.audit,
+      tickets: recall,
+      provider,
+      refresh: service.refresh,
+      settings,
+      reserve: reserveLocal,
+      ...slot,
+    },
+  );
   reviewRoutes(app, db, path, {
     authorize: access,
     load: loadReview,
@@ -1254,6 +1259,11 @@ export function agentService(
     audit: service.audit,
   });
   const tick = () => {
+    try {
+      tickJobs();
+    } catch {
+      console.error("Relay could not evaluate worker reminders.");
+    }
     try {
       dispatch();
     } catch {

@@ -2636,6 +2636,18 @@ test("Worker queue · cancellation remains accessible while confirmation is in f
   await btn("Preview brief").click();
   await btn("Queue this step").click();
   const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  // Simulate a reminder becoming due without depending on the host clock.
+  await page.route(/\/agents\/work\/jobs\?.*due=1/, async (route) => {
+    const url = new URL(route.request().url());
+    url.searchParams.delete("due");
+    const response = await route.fetch({ url: url.href });
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, due: 1 } });
+  });
+  await queue.getByRole("button", { name: /Due reminders/ }).click();
+  await expect(
+    queue.getByRole("button", { name: "Show all jobs" }),
+  ).toBeVisible();
   await queue.getByRole("button", { name: /Prepare job #/ }).click();
   await queue.getByLabel("Request for this run").fill("Check headers");
   await btn("Preview queued step").click();
@@ -2675,10 +2687,53 @@ test("Worker queue · cancellation remains accessible while confirmation is in f
   try {
     await btn("Confirm queued request").click();
     await expect(queue).toContainText("Running");
+    await expect(
+      queue.getByRole("button", { name: /Due reminders/ }),
+    ).toBeVisible();
     await queue.getByRole("button", { name: /Cancel job #/ }).click();
     await expect(queue).toContainText("Cancelled");
     expect(cancelled).toBe(true);
   } finally {
     finish();
   }
+});
+
+test("Worker scheduling · mobile reminders, pause and manual linked retries", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  const { btn, dialog } = await briefPage(page, "Schedule a brief");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByLabel("Deliverable").selectOption("brief");
+  await dialog.getByLabel("Brief request").fill("Research headers");
+  await btn("Preview brief").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  const button = (name: string | RegExp) =>
+    queue.getByRole("button", { name, exact: true });
+  await button("Schedule").click();
+  await queue.getByLabel("Local date and time").fill("2090-07-12T13:30");
+  await queue.getByLabel("Time zone").fill("America/New_York");
+  await queue.getByLabel("Repeat").selectOption("weekly");
+  await button("Save reminder").click();
+  await expect(queue).toContainText(
+    "Weekly · 2090-07-12 13:30 · America/New_York",
+  );
+  await expect(button(/Prepare job #/)).toHaveCount(0);
+  await button("Pause job").click();
+  await expect(queue).toContainText("Paused");
+  await button("Resume job").click();
+  await expect(button("Pause job")).toBeVisible();
+  await button("Clear reminder").click();
+  await expect(button(/Prepare job #/)).toBeVisible();
+  await button(/Cancel job #/).click();
+  await button("Queue retry").click();
+  await expect(queue).toContainText("Retry of job #");
+  await expect(queue).toContainText("Linked retry #");
+  await expect(queue).not.toContainText("Research headers");
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await button(/Prepare job #/).click();
+  await expect(btn("Preview queued step")).toBeDisabled();
 });

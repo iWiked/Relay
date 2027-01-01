@@ -1,3 +1,23 @@
+export type ReminderInput = {
+  local: string;
+  zone: string;
+  repeat: "once" | "daily" | "weekly";
+};
+export type Reminder = ReminderInput & {
+  firstDue: number;
+  nextDue: number | null;
+  lastDue: number | null;
+};
+export type JobEvent =
+  | JobState
+  | "Scheduled"
+  | "Reminder cleared"
+  | "Reminder due"
+  | "Paused"
+  | "Resumed"
+  | "Reminders suspended"
+  | "Reminders enabled"
+  | "Retry queued";
 export type JobKind =
   | "Research brief"
   | "Code draft"
@@ -27,13 +47,23 @@ export type JobSummary = {
   attemptId: number | null;
   created: number;
   canCancel: boolean;
+  paused: boolean;
+  blocked: string;
+  reminder?: Reminder;
+  retryOf?: number;
+  retryId?: number;
+  canRetry: boolean;
+  canPause: boolean;
+  canSchedule: boolean;
   canPreview: boolean;
   needsText: boolean;
-  events: { state: JobState; by: string; created: number }[];
+  events: { state: JobEvent; by: string; created: number }[];
 };
 export type QueuePage = {
   jobs: JobSummary[];
   busy: boolean;
+  settings: { enabled: boolean; revision: number; owner: boolean };
+  due: number;
   recovery?: string;
   before?: number;
 };

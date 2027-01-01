@@ -662,6 +662,40 @@ export function WorkerDialog({
       if (!sendingBrief) wait(false);
     }
   }
+  async function waitForDependency(workerId: string, draft: boolean) {
+    const agent = data?.workers.find((w) => w.id === workerId);
+    if (!agent || !data || busy) return;
+    report("");
+    wait(true);
+    try {
+      const input = {
+        op: draft ? "previewDraft" : "previewBrief",
+        taskId,
+        revision: data.revision,
+        agentId: agent.id,
+        version: agent.version,
+        includeDescription: false,
+        criterion: "",
+        fixtureVersion: draft ? data.fixture?.version : undefined,
+        requestId: crypto.randomUUID(),
+      };
+      const result = await request<{ id: number }>(
+        path + "/jobs",
+        { op: "enqueue", input },
+        space,
+      );
+      openQueue(true);
+      announce(
+        "Queued job #" +
+          result.id +
+          ". Prepare a preview after prerequisites are complete.",
+      );
+    } catch (e) {
+      report(message(e));
+    } finally {
+      wait(false);
+    }
+  }
   function testQueued(id: number) {
     openQueue(true);
     announce("Queued job #" + id + ". No VM started.");
@@ -1093,7 +1127,35 @@ export function WorkerDialog({
                 )}
               </>
             ) : data.blocker ? (
-              <p role="status">{data.blocker}</p>
+              <>
+                <p role="status">{data.blocker}</p>
+                {data.canAssign && data.canWait && (
+                  <div className="stack">
+                    {data.workers.map((agent) => (
+                      <div className="agentRow" key={agent.id}>
+                        {!agent.briefReason && (
+                          <button
+                            className="outline"
+                            disabled={busy}
+                            onClick={() => waitForDependency(agent.id, false)}
+                          >
+                            Queue brief · {agent.name}
+                          </button>
+                        )}
+                        {!agent.draftReason && (
+                          <button
+                            className="outline"
+                            disabled={busy}
+                            onClick={() => waitForDependency(agent.id, true)}
+                          >
+                            Queue draft · {agent.name}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             ) : (
               data.canAssign && (
                 <>

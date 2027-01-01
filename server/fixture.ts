@@ -272,6 +272,7 @@ export function fixtureService(
     pid: number,
     input: Command,
     dispatch?: Dispatch,
+    retryOf?: number,
   ) {
     if (input.op === "cancelTest") return cancel(c, pid, input);
     rights(c, pid);
@@ -279,7 +280,7 @@ export function fixtureService(
     const session = c.actor.session,
       receipt = hash(dispatch ? [session, input, dispatch] : [session, input]);
     if (dispatch === "enqueue") {
-      const queued = jobs.duplicate(c, pid, input);
+      const queued = jobs.duplicate(c, pid, input, retryOf);
       if (queued) return queued;
     }
     const runner = s.runner;
@@ -369,6 +370,7 @@ export function fixtureService(
             next.runId,
             next.agent,
             next.anchor,
+            retryOf,
           );
         })
         .immediate();
