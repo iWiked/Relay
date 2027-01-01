@@ -1,3 +1,11 @@
+import type { Request } from "express";
+import { CapacityBusy, type Resource } from "./capacity";
+import {
+  waitRecorder,
+  warnWait,
+  recordingFailed,
+  type Confirmation,
+} from "./waits";
 export { workerSlot } from "./capacity";
 import {
   diagnosticCodes,
@@ -115,7 +123,7 @@ export function jobService(
     pid: number,
     taskId: number,
     tasks: Map<number, Task>,
-  ) => { reason: string },
+  ) => { reason: string; waiting?: boolean },
 ) {
   db.exec(`CREATE TABLE IF NOT EXISTS worker_jobs(
  id INTEGER PRIMARY KEY AUTOINCREMENT, projectId INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -191,6 +199,147 @@ export function jobService(
       revision: saved?.revision ?? 0,
     };
   }
+  const waits = waitRecorder(db);
+  const pending =
+    "SELECT id,projectId,taskId,kind,paused FROM worker_jobs WHERE state='Queued'";
+  const forJob = db.prepare(pending + " AND projectId=? AND id=?");
+  const forProject = db.prepare(pending + " AND projectId=?");
+  const forScheduler = db.prepare(pending + " ORDER BY projectId");
+  // Sample only on scheduler and queue dispatch paths. Pauses and reminders
+  // take precedence over dependencies. Never infer contention from a busy UI.
+  function sample(
+    pid: number | null,
+    jobId: number | null = null,
+    at = Date.now(),
+  ) {
+    const transactional = db.inTransaction;
+    try {
+      const rows = (
+        pid === null
+          ? forScheduler.all()
+          : jobId === null
+            ? forProject.all(pid)
+            : forJob.all(pid, jobId)
+      ) as (Pick<Row, "id" | "taskId" | "kind" | "paused"> & {
+        projectId: number;
+      })[];
+      let group: ReturnType<typeof snapshot> | undefined;
+      function snapshot(project: number) {
+        const tasks = new Map(s.tasks(project).map((t) => [t.id, t]));
+        return {
+          project,
+          tasks,
+          enabled: policy(project).enabled,
+          recovering: s.capacity.recovery(),
+          ...s.capacity.availability(project, tasks),
+        };
+      }
+      for (const row of rows) {
+        if (group?.project !== row.projectId) group = snapshot(row.projectId);
+        const when = reminder(row.id);
+        const paused = row.paused || (when && !group.enabled);
+        const future = when && when.firstDue > at;
+        const reason = paused
+          ? "paused"
+          : future
+            ? "scheduled"
+            : blocker(row.projectId, row.taskId, group.tasks).waiting
+              ? "blocked"
+              : "ready";
+        const resource = row.kind === "Fixture test" ? "vm" : "model";
+        waits.observe(
+          row.id,
+          reason,
+          !group.recovering && !group.wait(resource, row.taskId),
+          at,
+          reason === "scheduled" ? when?.firstDue : undefined,
+        );
+      }
+    } catch (error) {
+      recordingFailed(db, transactional, error);
+      if (jobId !== null) waits.note(jobId, "gap", at);
+    }
+  }
+  function preview(pid: number, job: Dispatch | undefined) {
+    if (!job || job === "enqueue") return;
+    const now = Date.now();
+    sample(pid, job.id, now);
+    waits.note(job.id, "preview", now);
+  }
+
+  // Ticket validation and reservation share one transaction. Busy errors
+  // reach this catch only after the claim transaction has unwound.
+  async function submit<T>(
+    resource: Resource,
+    pid: number,
+    job: Exclude<Dispatch, "enqueue"> | undefined,
+    req: Request,
+    c: Context,
+    key: string,
+    run: (
+      confirmed: (
+        match: Confirmation,
+        taskId: number,
+      ) => { expires: number; lease: ReturnType<typeof s.capacity.claim> },
+    ) => Promise<T>,
+  ) {
+    let match: Confirmation | undefined;
+    let at = 0;
+    let position: number | null | undefined;
+    function confirmed(value: Confirmation, taskId: number) {
+      if (job) {
+        match = value;
+        at = Date.now();
+        try {
+          position = waits.position(job.id);
+        } catch (error) {
+          recordingFailed(db, true, error);
+        }
+      }
+      const lease = s.capacity.claim(resource, pid, taskId, job?.id);
+      if (job)
+        waits.note(job.id, "confirmed", at, Math.max(0, at - value.issued));
+      return { expires: value.expires, lease };
+    }
+    try {
+      return await s.capacity.submit(resource, pid, job?.id, () =>
+        run(confirmed),
+      );
+    } catch (error) {
+      if (
+        job &&
+        match &&
+        position !== undefined &&
+        error instanceof CapacityBusy
+      ) {
+        const previous = position;
+        const token = match;
+        try {
+          const fresh = await s.refresh(req, c.id);
+          db.transaction(() => {
+            if (
+              fresh.id !== c.id ||
+              fresh.actor.id !== c.actor.id ||
+              fresh.actor.session !== c.actor.session
+            )
+              return;
+            s.access(fresh, pid);
+            check(fresh, "runAgents", pid);
+            check(fresh, "editTasks", pid);
+            const row = read(pid, key);
+            if (!row) return;
+            if (row.kind !== "Research brief" && row.kind !== "Code draft")
+              check(fresh, "manageAgents", pid);
+            waits.rejected(job, pid, fresh.actor.id, key, token, at, previous);
+          }).immediate();
+        } catch {
+          warnWait();
+        }
+      }
+      throw error;
+    }
+  }
+
   function hold(
     row: Pick<Row, "paused">,
     when: Reminder | undefined,
@@ -228,6 +377,7 @@ export function jobService(
       );
       event.run(row.id, row.revision + 1, "Reminder due", "Relay", now);
     }
+    sample(pid, null, now);
   });
   function changePolicy(
     c: Context,
@@ -291,6 +441,11 @@ export function jobService(
   // Startup is single-server. Existing worker services reconcile attempts and
   // the VM latch. Queued intentions survive, but execution is never replayed.
   db.transaction(() => {
+    const restart = Date.now();
+    for (const row of db
+      .prepare("SELECT id FROM worker_jobs WHERE state='Queued'")
+      .all() as { id: number }[])
+      waits.note(row.id, "restart", restart);
     for (const row of db
       .prepare(
         "UPDATE worker_jobs SET state='Interrupted', diagnostic='interrupted', revision=revision+1 WHERE state IN ('Running','Stopping') RETURNING id,revision",
@@ -324,7 +479,13 @@ export function jobService(
         row.state,
       );
     if (!write.changes) changed();
-    event.run(row.id, row.revision + 1, label, c.actor.name, Date.now());
+    const now = Date.now();
+    event.run(row.id, row.revision + 1, label, c.actor.name, now);
+    if (row.state === "Queued") {
+      if (state === "Queued") sample(pid, row.id, now);
+      else if (state === "Running") waits.note(row.id, "reserved", now);
+      else if (state === "Cancelled") waits.note(row.id, "cancelled", now);
+    }
     s.audit(
       c,
       "Worker job " + label.toLowerCase(),
@@ -426,6 +587,7 @@ export function jobService(
         retryOf,
         jobId,
       );
+    sample(pid, jobId, now);
     event.run(jobId, 1, retryOf ? "Retry queued" : "Queued", c.actor.name, now);
     s.audit(
       c,
@@ -819,6 +981,9 @@ export function jobService(
         if (row.revision !== action.revision) changed();
         const reason = hold(row, reminder(row.id), policy(pid).enabled);
         if (reason) throw new Invalid(reason, 409);
+        // Capture a reopened prerequisite before worker validation can
+        // reject this dispatch. This transaction ends before validation.
+        sample(pid, row.id);
       }
     }
     const criterion = action.op === "retry" ? "" : action.criterion;
@@ -837,6 +1002,8 @@ export function jobService(
     return spec as unknown;
   }
   return {
+    preview,
+    submit,
     read,
     verify,
     claim,

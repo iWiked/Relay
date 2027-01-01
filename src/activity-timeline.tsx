@@ -1,3 +1,4 @@
+import { WaitBreakdown } from "./activity-waits";
 import { explanation } from "./activity-diagnostics";
 import {
   elapsed,
@@ -55,6 +56,7 @@ export function MetricsPanel({ data }: { data: ActivityPage }) {
           VM reports · {m.vmReports.invalidOutput} invalid output ·{" "}
           {m.vmReports.excluded} excluded from pass rate
         </p>
+        <WaitBreakdown waits={data.waits} group />
         {lanes.map((lane) => {
           const group = m.resources[lane];
           return (

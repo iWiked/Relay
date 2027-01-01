@@ -3150,3 +3150,40 @@ test("Activity diagnostics · completed VM verdict, operator recovery and legacy
   await expect(current).toHaveCount(0);
   await expect(job).not.toContainText("Model timed out");
 });
+
+test("Activity waits · job and project show observed queue time with mobile labels", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  const { btn, dialog } = await draftPage(page, "Queue times", true, true);
+  await btn("Run fixture tests").click();
+  await btn("Queue this step").click();
+  const queue = dialog.getByRole("region", { name: "Worker jobs" });
+  await queue.getByRole("button", { name: /Prepare job/ }).click();
+  await btn("Preview queued step").click();
+  await btn("Confirm queued test").click();
+  await expect(queue.getByRole("article")).toContainText("Completed");
+  await queue.getByText("Job history").click();
+  await queue.getByRole("button", { name: /Inspect job #/ }).click();
+  const job = page.getByRole("dialog", { name: /^Job #/ });
+  const waits = job.getByRole("region", { name: "Queue time breakdown" });
+  await expect(waits).toContainText("% observed");
+  await expect(waits).toContainText("Preview to confirmation");
+  await expect(waits).toContainText("Capacity (estimate)");
+  await expect(waits).toContainText("Unknown");
+  await expect(job).toContainText("Before start");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(
+    await waits.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  await expect(job).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await page.keyboard.press("Escape");
+  await btn("Activity").click();
+  await page.getByText(/Timings and outcomes/).click();
+  await expect(
+    page.getByRole("region", { name: "Queue time breakdown" }),
+  ).toContainText("1 finished job");
+});

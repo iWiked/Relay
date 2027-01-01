@@ -1,3 +1,4 @@
+import { waitTotals } from "./waits";
 import type Database from "better-sqlite3";
 import type { Express } from "express";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -234,6 +235,7 @@ export function activityRoutes(
       active,
       incomplete,
       metrics: summary,
+      waits: waitTotals(db, cohort, now),
       overlapMs: overlap,
       nextCursor,
       ...(plan
@@ -268,8 +270,10 @@ export function activityRoutes(
       pid,
       row.active ? [row] : [],
     );
+    const now = Date.now();
     return {
-      now: Date.now(),
+      now,
+      waits: waitTotals(db, [row], now),
       job: items[0] ?? row,
       lastKnown:
         row.valid && (row.state === "Interrupted" || row.state === "Discarded")

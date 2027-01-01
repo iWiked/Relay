@@ -47,7 +47,7 @@ export function recallService(db: Database.Database) {
   // Keep one short-lived confirmation per session and no preview text.
   const tickets = new Map<
     string,
-    { ticket: string; expires: number; fingerprint: string }
+    { ticket: string; issued: number; expires: number; fingerprint: string }
   >();
   function fingerprint(scope: string, prompt: ContextPrompt) {
     return createHash("sha256")
@@ -61,6 +61,7 @@ export function recallService(db: Database.Database) {
     const ticket = randomUUID();
     tickets.set(session, {
       ticket,
+      issued: now,
       expires: now + 120000,
       fingerprint: fingerprint(scope, prompt),
     });
@@ -84,7 +85,7 @@ export function recallService(db: Database.Database) {
         409,
       );
     tickets.delete(session);
-    return saved.expires;
+    return { issued: saved.issued, expires: saved.expires };
   }
   return { resolve, resolveWithSources, preview, confirm };
 }

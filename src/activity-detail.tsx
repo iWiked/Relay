@@ -1,3 +1,4 @@
+import { WaitBreakdown } from "./activity-waits";
 import { Diagnosis, Recovery } from "./activity-diagnostics";
 import { useState } from "react";
 import { AttemptHistory, BriefResult } from "./agent-brief";
@@ -165,6 +166,7 @@ export function JobInspector({ id, space, path, queue, plan, close }: Props) {
                   </div>
                 ))}
               </div>
+              <WaitBreakdown waits={data.waits} />
               <div>
                 <p>Queued {stamp(job.created)}</p>
                 {job.started !== null && <p>Started {stamp(job.started)}</p>}

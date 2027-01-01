@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { message, request } from "./session";
+import type { WaitTotals } from "../server/waits";
 import type { ActivityRow } from "../server/activity-records";
 import type { metrics } from "../server/activity-metrics";
 import type { JobEvent, QueuePage } from "./jobs";
@@ -14,6 +15,7 @@ type Current = Pick<QueuePage, "capacity"> & {
   recoveryResources: ("model" | "vm")[];
 };
 export type ActivityPage = {
+  waits: WaitTotals;
   now: number;
   from: number;
   to: number;
@@ -29,6 +31,7 @@ export type ActivityPage = {
   lanes?: Record<Row["resource"], Row[]>;
 };
 export type Detail = Current & {
+  waits: WaitTotals;
   job: Row;
   draining: boolean;
   lastKnown: { revision: number; created: number; state: JobEvent } | null;

@@ -1,3 +1,4 @@
+import { waitRecorder } from "../server/waits";
 import { nextStep } from "../src/loop";
 import { advanceReminder, firstReminder } from "../server/schedule";
 import { workerSlot } from "../server/jobs";
@@ -9191,7 +9192,10 @@ type LiveTrace = {
   rows: import("../src/work").WorkerTrace[];
   jobs: import("../src/jobs").GraphJob[];
 };
-async function executionPlan(p: Awaited<ReturnType<typeof draftFixture>>) {
+async function executionPlan(
+  p: Awaited<ReturnType<typeof draftFixture>>,
+  parallel = true,
+) {
   const parent = await p.create("CSV delivery", {
     description: "- [ ] Serialize CSV rows\n- [ ] Research import rules",
   });
@@ -9210,7 +9214,7 @@ async function executionPlan(p: Awaited<ReturnType<typeof draftFixture>>) {
     );
   await finish(setup);
   const q = projectQueue(p.call);
-  await memoryResult(q.send(overlap()));
+  if (parallel) await memoryResult(q.send(overlap()));
   const activity = (id: number) =>
     memoryResult<WorkerActivity>(p.call(workerPath + "?taskId=" + id));
   const tracePath = workerPath + "/trace?runId=" + runId + "&view=live";
@@ -9601,6 +9605,7 @@ test("Worker activity · read-only current jobs leave an overdue reminder, quota
     [
       "worker_jobs",
       "worker_job_events",
+      "worker_waits",
       "worker_schedules",
       "agent_ai",
       "worker_briefs",
@@ -10522,4 +10527,415 @@ test("Activity diagnostics · a newer running brief temporarily blocks earlier r
   assert.equal((await pending).status, 502);
   assert.equal((await q.list()).jobs[0].canRetry, true);
   assert.equal((await p.history()).attempts[1].canRetry, true);
+});
+
+test("Activity waits · matched preview, replacement, expiry, replay and legacy coverage", async (t) => {
+  const { p, q, db, get } = await activityFixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  now += 100;
+  const old = await q.prepare(ref);
+  now += 120001;
+  assert.equal((await q.send(old.confirm)).status, 409);
+  const first = await q.prepare(ref);
+  now += 400;
+  const second = await q.prepare(ref);
+  assert.equal((await q.send(first.confirm)).status, 409);
+  now += 2400;
+  await memoryResult(q.send(second.confirm));
+  now += 50;
+  await memoryResult(q.send(second.confirm));
+  const detail = await diagnosis(p.call, ref.id);
+  assert.equal(detail.job.beforeStartMs, 122901);
+  assert.equal(detail.waits.total, 122901);
+  assert.equal(detail.waits.unknown, 120501);
+  assert.equal(detail.waits.times.confirmation, 2400);
+  assert.equal(detail.waits.coverage, 2400 / 122901);
+  const history = db
+    .prepare("SELECT * FROM worker_waits WHERE jobId=? ORDER BY seq")
+    .all(ref.id) as { kind: string }[];
+  assert.equal(history.filter((x) => x.kind === "reserved").length, 1);
+  assert.equal(history.filter((x) => x.kind === "confirmed").length, 1);
+  assert.ok(!JSON.stringify(history).includes(second.shown.ticket));
+  assert.deepEqual(
+    ((await get()) as ActivityData & { waits: unknown }).waits,
+    detail.waits,
+  );
+  assert.equal((await p.read()).ai.used, 1);
+  db.prepare("DELETE FROM worker_waits WHERE jobId=?").run(ref.id);
+  const oldJob = await diagnosis(p.call, ref.id);
+  assert.equal(oldJob.waits.unknown, 122901);
+  assert.equal(oldJob.waits.coverage, 0);
+  assert.deepEqual(oldJob.job, detail.job);
+});
+
+test("Activity waits · queued cancellation partitions dependency, schedule and pause without changing revisions", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({ ...p.input({ taskId: 3 }), op: "previewBrief" });
+  now += 1200;
+  await memoryResult(
+    q.send({ ...ref, op: "schedule", reminder: utcReminder(now + 240000) }),
+  );
+  now += 3400;
+  await memoryResult(q.send({ ...ref, revision: 2, op: "pause" }));
+  now += 900;
+  await memoryResult(q.send({ ...ref, revision: 3, op: "resume" }));
+  now += 1200;
+  p.a.tickAgents();
+  p.a.tickAgents();
+  await memoryResult(q.send({ ...ref, op: "cancel", revision: 4 }));
+  const detail = await diagnosis(p.call, ref.id);
+  assert.equal(detail.job.beforeStartMs, null);
+  assert.equal(detail.job.revision, 5);
+  assert.deepEqual(detail.waits.times, {
+    blocked: 1200,
+    paused: 900,
+    scheduled: 4600,
+    confirmation: 0,
+    capacity: 0,
+  });
+  assert.equal(detail.waits.total, 6700);
+  assert.equal(detail.waits.coverage, 1);
+  db.pragma("foreign_keys=ON");
+  db.prepare("DELETE FROM worker_jobs WHERE id=?").run(ref.id);
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_waits").pluck().get(),
+    0,
+  );
+});
+
+test("Activity waits · restart leaves an open pause unknown and invalidates the old preview", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  const { confirm } = await q.prepare(ref);
+  const held = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  await memoryResult(q.send({ ...held, op: "pause" }));
+  now += 6000;
+  const other = await start(db.name, false, {}, recallModel());
+  try {
+    const after = projectQueue(other.request);
+    assert.equal((await after.send(confirm)).status, 409);
+    other.tickAgents();
+    now += 1200;
+    await memoryResult(after.send({ ...held, revision: 2, op: "cancel" }));
+    const detail = await diagnosis(other.request, held.id);
+    assert.equal(detail.waits.unknown, 6000);
+    assert.equal(detail.waits.times.paused, 1200);
+    assert.equal(
+      (await diagnosis(other.request, ref.id)).waits.times.confirmation,
+      0,
+    );
+  } finally {
+    other.stop();
+  }
+});
+
+test("Activity waits · a rejected claim rolls back, then records contention until observed availability", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-busy-"));
+  const file = join(dir, "relay");
+  const held = holdFixture();
+  const p = await fixtureProject(t, held.runner, file);
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const q = projectQueue(p.call);
+  const taskId = await independentStep(p);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({ ...p.draftInput({ taskId }), op: "previewDraft" });
+  const { launch } = await p.ticket();
+  const running = p.send(launch);
+  const notes = () =>
+    db
+      .prepare("SELECT kind FROM worker_waits WHERE jobId=? ORDER BY seq")
+      .pluck()
+      .all(ref.id);
+  let log = "";
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    log += args.join(" ");
+  });
+  try {
+    await Promise.race([
+      held.started,
+      running.then(() => {
+        throw Error("Expected running VM");
+      }),
+    ]);
+    const { confirm } = await q.prepare(ref, "private instruction");
+    now += 200;
+    assert.equal((await q.send(confirm)).status, 429);
+    assert.equal((await q.send(confirm)).status, 409);
+    assert.deepEqual(notes(), ["ready", "preview", "busy"]);
+    now += 300;
+    const retry = await q.prepare(ref, "private instruction");
+    db.exec(
+      "CREATE TRIGGER reject_wait BEFORE INSERT ON worker_waits WHEN NEW.kind='busy' BEGIN SELECT RAISE(ABORT,'private internal text'); END",
+    );
+    assert.equal((await q.send(retry.confirm)).status, 429);
+    assert.match(log, /could not record a queue wait/);
+    assert.doesNotMatch(log, /private/);
+    db.exec("DROP TRIGGER reject_wait");
+    assert.equal((await p.read()).ai.used, 1);
+    assert.equal((await q.list()).jobs[0].revision, 1);
+    assert.equal(notes().includes("confirmed"), false);
+  } finally {
+    warn.mock.restore();
+    held.finish();
+  }
+  await memoryResult(running);
+  now += 800;
+  const before = notes();
+  await diagnosis(p.call, ref.id);
+  assert.deepEqual(notes(), before);
+  p.a.tickAgents();
+  assert.equal(notes().at(-1), "available");
+  now += 100;
+  await memoryResult(q.send({ ...ref, op: "cancel" }));
+  const { waits } = await diagnosis(p.call, ref.id);
+  assert.equal(waits.times.confirmation, 200);
+  assert.equal(waits.times.capacity, 1100);
+  assert.equal(waits.unknown, 100);
+  assert.equal((await p.read()).ai.used, 1);
+});
+
+test("Activity waits · a superseding cancellation wins over late contention recording", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  const input = { ...p.input({ criterion: "" }), op: "previewBrief" };
+  const job = await q.add(input);
+  const waits = waitRecorder(db);
+  const row = db
+    .prepare("SELECT projectId,requester FROM worker_jobs WHERE id=?")
+    .get(job.id) as { projectId: number; requester: string };
+  const prior = waits.position(job.id);
+  const token = { issued: Date.now(), expires: Date.now() + 120000 };
+  const late = () =>
+    waits.rejected(
+      job,
+      row.projectId,
+      row.requester,
+      input.requestId,
+      token,
+      Date.now(),
+      prior,
+    );
+  const rollback = db.transaction(() => {
+    waits.note(job.id, "confirmed");
+    throw Error("forced rollback");
+  });
+  assert.throws(() => rollback.immediate(), /forced rollback/);
+  assert.equal(waits.position(job.id), prior);
+  await memoryResult(q.send({ ...job, op: "cancel" }));
+  db.transaction(late).immediate();
+  assert.equal(
+    db
+      .prepare(
+        "SELECT count(*) FROM worker_waits WHERE kind IN ('confirmed','busy')",
+      )
+      .pluck()
+      .get(),
+    0,
+  );
+  assert.equal((await p.read()).ai.used, 0);
+});
+
+test("Activity waits · controlled serial and parallel plans preserve attempts and pending decisions", async (t) => {
+  for (const parallel of [false, true]) {
+    let calls = 0,
+      now = Date.now();
+    const held = holdFixture();
+    const p = await draftFixture(
+      t,
+      {
+        respond: async () => {
+          if (++calls === 2) now += 400;
+        },
+        response: () => (calls === 1 ? codeFile : briefExample),
+      },
+      undefined,
+      undefined,
+      held.runner,
+    );
+    const {
+      q,
+      activity,
+      vm,
+      model,
+      blocked,
+      draft,
+      research,
+      ask,
+      check,
+      graph,
+    } = await executionPlan(p, parallel);
+    const start = (now = Date.now());
+    const clock = t.mock.method(Date, "now", () => now);
+    const pending = q.send(check.confirm);
+    try {
+      await Promise.race([
+        held.started,
+        pending.then(() => {
+          throw Error("Expected running VM");
+        }),
+      ]);
+      if (parallel) await memoryResult(q.send(await ask()));
+      now = start + 800;
+    } finally {
+      held.finish();
+    }
+    await memoryResult(pending);
+    if (!parallel) await memoryResult(q.send(await ask()));
+    const finished = now;
+    const a = await diagnosis(p.call, vm.id),
+      b = await diagnosis(p.call, model.id);
+    assert.equal(a.job.executionMs, 800);
+    assert.equal(b.job.executionMs, 400);
+    assert.equal(finished - start, parallel ? 800 : 1200);
+    assert.equal(
+      Math.max(
+        0,
+        Math.min(a.job.ended!, b.job.ended!) -
+          Math.max(a.job.started!, b.job.started!),
+      ),
+      parallel ? 400 : 0,
+    );
+    assert.equal(calls, 2);
+    const result = (await activity(draft)).history[0];
+    assert.equal(result.tests?.length, 1);
+    assert.equal(result.tests?.[0].cases?.length, 4);
+    assert.equal(result.decision, null);
+    const second = await activity(research);
+    assert.equal(second.attempts.length, 1);
+    assert.equal(second.history[0].decision, null);
+    assert.match(
+      (await graph()).jobs.find((j) => j.id === blocked.id)!.reason,
+      /prerequisites/,
+    );
+    const page = await q.list();
+    assert.equal(page.jobs.length, 3);
+    assert.equal(page.busy, false);
+    assert.ok(page.jobs.every((j) => !j.retryOf));
+    clock.mock.restore();
+  }
+});
+
+test("Activity waits · rescheduling changes the observed deadline without stretching time past it", async (t) => {
+  const { p, q } = await activityFixture(t);
+  const start = Math.ceil(Date.now() / 60000) * 60000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const job = await q.add({ ...p.input(), op: "previewBrief" });
+  await memoryResult(
+    q.send({ ...job, op: "schedule", reminder: utcReminder(start + 120000) }),
+  );
+  now += 60000;
+  await memoryResult(
+    q.send({
+      ...job,
+      revision: 2,
+      op: "schedule",
+      reminder: utcReminder(start + 240000),
+    }),
+  );
+  now = start + 270000;
+  p.a.tickAgents();
+  const { waits } = await diagnosis(p.call, job.id);
+  assert.equal(waits.total, 270000);
+  assert.equal(waits.times.scheduled, 240000);
+  assert.equal(waits.unknown, 30000);
+});
+
+test("Activity waits · a full SQLite rollback cannot orphan the slot or commit a model attempt", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  const ref = await q.add({
+    ...p.input({ criterion: "" }),
+    op: "previewBrief",
+  });
+  const preview = await q.prepare(ref);
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => {
+    logs.push(args.join(" "));
+  });
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    logs.push(args.join(" "));
+  });
+  db.exec(
+    "CREATE TRIGGER rollback_wait BEFORE INSERT ON worker_waits WHEN NEW.kind='confirmed' BEGIN SELECT RAISE(ROLLBACK,'private rollback'); END",
+  );
+  const failure = await q.send(preview.confirm);
+  assert.equal(failure.status, 500);
+  assert.doesNotMatch(
+    (await failure.text()) + logs.join(" "),
+    /private rollback/,
+  );
+  assert.equal(db.prepare("SELECT count(*) FROM worker_slot").pluck().get(), 0);
+  assert.equal(
+    db.prepare("SELECT count(*) FROM worker_briefs").pluck().get(),
+    0,
+  );
+  assert.equal((await p.read()).ai.used, 0);
+  assert.equal((await q.list()).jobs[0].state, "Queued");
+  db.exec("DROP TRIGGER rollback_wait");
+  await memoryResult(q.send((await q.prepare(ref)).confirm));
+  assert.equal((await p.read()).ai.used, 1);
+});
+test("Activity waits · a missing resume marker cannot turn later time into a pause", async (t) => {
+  const { p, q, db } = await activityFixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({ ...p.input(), op: "previewBrief" });
+  await memoryResult(q.send({ ...ref, op: "pause" }));
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => {
+    logs.push(args.join(" "));
+  });
+  db.exec(
+    "CREATE TRIGGER failed_resume BEFORE INSERT ON worker_waits BEGIN SELECT RAISE(ABORT,'private gap'); END",
+  );
+  now += 100;
+  await memoryResult(q.send({ ...ref, op: "resume", revision: 2 }));
+  db.exec("DROP TRIGGER failed_resume");
+  now += 1100;
+  await memoryResult(q.send({ ...ref, op: "cancel", revision: 3 }));
+  const detail = await diagnosis(p.call, ref.id);
+  assert.equal(detail.waits.times.paused, 0);
+  assert.equal(detail.waits.unknown, 1200);
+  assert.match(logs.join(" "), /could not record/);
+  assert.doesNotMatch(logs.join(" "), /private gap/);
+});
+
+test("Activity waits · a rejected preview observes a reopened prerequisite before any queue refresh", async (t) => {
+  const { p, q } = await activityFixture(t);
+  const set = (stage: string, revision: number) =>
+    memoryResult(p.call("tasks/2", { stage, revision }, "PATCH"));
+  await set("Done", 1);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ref = await q.add({
+    ...p.input({ taskId: 3, criterion: "" }),
+    op: "previewBrief",
+  });
+  now += 100;
+  await set("To Do", 2);
+  assert.equal((await q.send({ ...ref, op: "preview" })).status, 409);
+  now += 600;
+  await memoryResult(q.send({ ...ref, op: "cancel" }));
+  const { waits } = await diagnosis(p.call, ref.id);
+  assert.equal(waits.times.blocked, 600);
+  assert.equal(waits.unknown, 100);
 });

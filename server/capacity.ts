@@ -4,6 +4,7 @@ import { UncertainModelCall, type ModelProvider } from "./ai";
 import { Invalid } from "./identity";
 import type { Task } from "../src/model";
 
+export class CapacityBusy extends Invalid {}
 export type Resource = "model" | "vm";
 type Slot = {
   resource: Resource;
@@ -156,7 +157,7 @@ export function workerSlot(
     if (reason) throw new Invalid(reason, 409);
     const blocked = availability(pid).wait(resource, taskId, exclusive);
     if (blocked)
-      throw new Invalid(blocked + " Preview again when available.", 429);
+      throw new CapacityBusy(blocked + " Preview again when available.", 429);
   }
   const uncertain = new Set<string>();
   function guardProvider(provider: ModelProvider): ModelProvider {

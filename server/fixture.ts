@@ -400,13 +400,17 @@ export function fixtureService(
     const { scope, body, digest, prompt } = before;
     if (input.op === "previewTest") {
       const { ticket } = s.tickets.preview(session, scope, prompt);
+      jobs.preview(pid, dispatch);
       return { ticket, body, digest, image, names: cases.map((t) => t.name) };
     }
-    const reserved = await s.capacity.submit(
+    const reserved = await jobs.submit(
       "vm",
       pid,
-      dispatch?.id,
-      async () => {
+      dispatch,
+      req,
+      c,
+      requestId,
+      async (confirmed) => {
         const fresh = dispatch ? await s.refresh(req, c.id) : c;
         rights(fresh, pid);
         if (
@@ -421,13 +425,10 @@ export function fixtureService(
             if (existing) return { existing };
             if (!dispatch) s.capacity.checkIdle("vm", pid, taskId);
             if (resolve(fresh).scope !== scope) return stale();
-            const expires = s.tickets.confirm(
-              session,
-              scope,
-              prompt,
-              input.ticket,
+            const { expires, lease } = confirmed(
+              s.tickets.confirm(session, scope, prompt, input.ticket),
+              taskId,
             );
-            const lease = s.capacity.claim("vm", pid, taskId, dispatch?.id);
             const id = Number(
               db
                 .prepare(

@@ -241,3 +241,44 @@ dialog:has(> .activityPanel) > .modalTitle .icon {
   color: #68350c;
   font-weight: 600;
 }
+
+.activityWaits {
+  border: 1px solid var(--line);
+  padding: 14px;
+  border-radius: 10px;
+}
+.activityWaits dl {
+  margin: 12px 0;
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  column-gap: 20px;
+}
+.activityWaits dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px;
+  font-size: 12px;
+  color: #414b65;
+}
+.activityWaits dd {
+  margin: 0;
+  font-weight: 600;
+}
+.waitTrack {
+  grid-column: 1/-1;
+  background: var(--soft);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.waitTrack span {
+  display: block;
+  height: 5px;
+  background: var(--brand);
+}
+.waitTrack .unknown {
+  background: #858da1;
+}
+.waitTrack .capacity {
+  background: #b26a20;
+}
