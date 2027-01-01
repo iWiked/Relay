@@ -9453,3 +9453,355 @@ if (!process.env.CI && process.env.RELAY_LIVE_OVERLAP === "1") {
     assert.equal((await q.list()).busy, false);
   });
 }
+
+const activityPath = workerPath + "/activity";
+type ActivityJob = import("../server/activity-records").ActivityRow;
+type ActivityData = {
+  jobs: ActivityJob[];
+  active: {
+    items: (ActivityJob & { reason: string; status: string })[];
+    counts: { Queued: number; Running: number; Stopping: number };
+  };
+  from: number;
+  to: number;
+  nextCursor: string | null;
+  incomplete: number;
+  metrics: ReturnType<typeof import("../server/activity-metrics").metrics>;
+};
+async function activityFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-activity-"));
+  const file = join(dir, "relay");
+  const p = await briefFixture(t, {}, undefined, file);
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const q = projectQueue(p.call);
+  const get = (query = "") =>
+    memoryResult<ActivityData>(p.call(activityPath + query));
+  return { p, q, db, get };
+}
+
+test("Worker activity · read-only current jobs leave an overdue reminder, quotas and audit unchanged", async (t) => {
+  const { p, q, db, get } = await activityFixture(t);
+  const ref = await q.add({ ...p.input(), op: "previewBrief" });
+  await memoryResult(
+    q.send({
+      ...ref,
+      op: "schedule",
+      reminder: utcReminder(Date.now() + 180000),
+    }),
+  );
+  const blocked = await q.add({
+    ...p.input({ taskId: 3 }),
+    op: "previewBrief",
+  });
+  await memoryResult(
+    q.send({
+      ...blocked,
+      op: "schedule",
+      reminder: utcReminder(Date.now() + 180000),
+    }),
+  );
+  const now = Date.now() + 300000;
+  const clock = t.mock.method(Date, "now", () => now);
+  const runId = (await p.read()).runs[0].id;
+  const snapshot = () =>
+    [
+      "worker_jobs",
+      "worker_job_events",
+      "worker_schedules",
+      "agent_ai",
+      "worker_briefs",
+      "audit",
+      "worker_slot",
+    ].map((table) => db.prepare("SELECT * FROM " + table).all());
+  const before = snapshot();
+  const page = await get("?state=Failed");
+  assert.equal(page.metrics.count, 0);
+  assert.equal(page.active.counts.Queued, 2);
+  assert.equal(
+    page.active.items.find((j) => j.id === ref.id)?.status,
+    "Reminder due",
+  );
+  assert.equal(
+    page.active.items.find((j) => j.id === blocked.id)?.status,
+    "Blocked",
+  );
+  assert.match(
+    page.active.items.find((j) => j.id === blocked.id)!.reason,
+    /prerequisites/,
+  );
+  for (const url of [
+    activityPath,
+    activityPath + "/jobs/" + ref.id,
+    activityPath + "/runs/" + runId,
+  ]) {
+    const res = await p.call(url);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.doesNotMatch(
+      await res.text(),
+      /Which CSV fields|requestId|ticket|receipt|anchor|snapshot|spec"|Sensitive parent|Inherited planner/,
+    );
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.equal((await q.list()).due, 2);
+  clock.mock.restore();
+});
+
+test("Worker activity · confirmed model job has private, scoped, paged history and one receipt", async (t) => {
+  const { p, q, db, get } = await activityFixture(t);
+  const job = await q.add({ ...p.input(), op: "previewBrief" });
+  const { confirm } = await q.prepare(job, "private instructions");
+  const receipt = await memoryResult(q.send(confirm));
+  assert.deepEqual(await memoryResult(q.send(confirm)), receipt);
+  const detail = activityPath + "/jobs/" + job.id;
+  type Detail = {
+    job: ActivityJob;
+    events: { revision: number; state: string }[];
+    nextCursor: string | null;
+  };
+  const first = await memoryResult<Detail>(p.call(detail + "?limit=2"));
+  assert.deepEqual(
+    first.events.map((e) => e.state),
+    ["Queued", "Running"],
+  );
+  assert.equal(first.job.evidence?.type, "attempt");
+  assert.equal(first.job.evidence?.resultId, (await p.history()).history[0].id);
+  const next = await memoryResult<Detail>(
+    p.call(detail + "?cursor=" + first.nextCursor),
+  );
+  assert.deepEqual(
+    next.events.map((e) => e.revision),
+    [3],
+  );
+  assert.equal(next.nextCursor, null);
+  assert.equal(
+    (await p.call(activityPath + "?cursor=" + first.nextCursor)).status,
+    400,
+  );
+  const window = "?from=0&to=30000";
+  db.exec(
+    "UPDATE worker_jobs SET created=1000,outcome='raw-error-canary';UPDATE worker_job_events SET created=1000",
+  );
+  const page = await get(window);
+  assert.equal(page.metrics.count, 1);
+  assert.equal(page.jobs[0].executionMs, 0);
+  assert.equal((await get("?from=1000&to=1001")).metrics.count, 1);
+  assert.equal((await get("?from=0&to=1000")).metrics.count, 0);
+  assert.doesNotMatch(
+    JSON.stringify(page),
+    /raw-error-canary|requestId|ticket|private instructions/,
+  );
+  db.exec("UPDATE worker_job_events SET created=2000 WHERE revision=2");
+  const broken = await get(window);
+  assert.equal(broken.metrics.states.Completed, 1);
+  assert.equal(broken.metrics.resources.model.execution.Completed.excluded, 1);
+  db.exec("DELETE FROM worker_job_events WHERE revision=3");
+  const incomplete = await get(window);
+  assert.equal(incomplete.incomplete, 1);
+  assert.equal(incomplete.metrics.count, 0);
+  db.exec("UPDATE worker_jobs SET requestId='other'");
+  assert.equal((await memoryResult<Detail>(p.call(detail))).job.evidence, null);
+  const other = await p.call("projects", { name: "Other activity" });
+  const foreign =
+    "projects/" + (await other.json()).id + "/agents/work/activity";
+  assert.equal(
+    (await memoryResult<ActivityData>(p.call(foreign))).metrics.count,
+    0,
+  );
+  assert.equal((await p.call(foreign + "/jobs/" + job.id)).status, 404);
+  assert.equal(
+    (await p.call(foreign + "/runs/" + first.job.runId)).status,
+    404,
+  );
+  await memoryResult(
+    p.call("tasks/batch", {
+      projectId: 1,
+      tasks: [{ id: 1, revision: 2 }],
+      action: "archive",
+    }),
+  );
+  assert.equal((await p.call(detail)).status, 404);
+  assert.equal((await get(window)).incomplete, 0);
+});
+
+test("Worker activity · stable pagination after filtering, linked retries across windows and invalid cursors", async (t) => {
+  const { p, q, get, db } = await activityFixture(t);
+  const initial = await q.add({
+    op: "previewBrief",
+    ...p.input({ criterion: "" }),
+  });
+  await memoryResult(q.send({ ...initial, op: "cancel" }));
+  const retry = await memoryResult<{ id: number }>(
+    q.send({
+      id: initial.id,
+      revision: 2,
+      op: "retry",
+      requestId: randomUUID(),
+    }),
+  );
+  await memoryResult(q.send({ ...retry, revision: 1, op: "cancel" }));
+  for (let i = 0; i < 30; i++) {
+    const ref = await q.add({
+      op: "previewBrief",
+      ...p.input({ criterion: "" }),
+    });
+    await memoryResult(q.send({ ...ref, op: "cancel" }));
+  }
+  db.exec(
+    "UPDATE worker_jobs SET created=1000;UPDATE worker_job_events SET created=CASE WHEN revision=1 OR jobId=1 THEN 1000 ELSE 2000 END",
+  );
+  db.exec(
+    "UPDATE worker_job_events SET created=2000.5 WHERE jobId=32 AND revision=2",
+  );
+  const malformed = await get("?from=2000&to=2001&limit=1");
+  assert.equal(malformed.incomplete, 1);
+  assert.equal(malformed.metrics.count, 30);
+  assert.equal((await get("?cursor=" + malformed.nextCursor)).jobs.length, 29);
+  db.exec(
+    "UPDATE worker_job_events SET created=2000 WHERE jobId=32 AND revision=2",
+  );
+  const range = "?from=2000&to=2001&resource=model";
+  const first = await get(range);
+  assert.equal(first.metrics.count, 31);
+  assert.equal(first.metrics.linkedRetries, 1);
+  assert.equal(first.metrics.resources.model.beforeStart.count, 0);
+  assert.equal(first.jobs.length, 30);
+  assert.ok(first.nextCursor);
+  const cursor = first.nextCursor;
+  const tail = await get("?resource=model&cursor=" + cursor);
+  assert.equal(tail.from, 2000);
+  assert.equal(tail.to, 2001);
+  assert.deepEqual(tail.metrics, first.metrics);
+  assert.equal(tail.nextCursor, null);
+  assert.deepEqual(
+    tail.jobs.map((j) => j.id),
+    [retry.id],
+  );
+  assert.equal(tail.jobs[0].retryOf, initial.id);
+  assert.equal(
+    new Set([...first.jobs, ...tail.jobs].map((j) => j.id)).size,
+    31,
+  );
+  assert.equal((await get(range + "&worker=other")).metrics.count, 0);
+  assert.equal(
+    (await get(range + "&worker=" + encodeURIComponent(first.jobs[0].agent)))
+      .metrics.count,
+    31,
+  );
+  for (const query of [
+    "?unknown=1",
+    "?limit=101",
+    "?from=1&to=1",
+    "?to=2592000001&from=0",
+    "?runId=4.5",
+    "?state=Queued",
+    "?cursor=" + cursor,
+    "?resource=vm&cursor=" + cursor,
+    range + "&cursor=" + cursor + "x",
+    range + "&cursor=",
+    range + "&runId=1&cursor=" + cursor,
+    "?from=1999&resource=model&cursor=" + cursor,
+  ]) {
+    assert.equal((await p.call(activityPath + query)).status, 400, query);
+  }
+});
+
+test("Worker activity · run lanes include clipped overlap beyond the cohort and resolve VM evidence separately", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-activity-run-")),
+    file = join(dir, "db");
+  let calls = 0;
+  const p = await draftFixture(
+    t,
+    { response: () => (++calls === 1 ? codeFile : briefExample) },
+    file,
+    undefined,
+    testMachine(async (_, release) => {
+      await release();
+      return { outputs: ["", "", "", ""] };
+    }),
+  );
+  const db = new Database(file);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const { q, check, ask, vm, model, blocked, draft } = await executionPlan(p);
+  await memoryResult(q.send(check.confirm));
+  await memoryResult(q.send(await ask()));
+  const runId = (await q.list()).jobs[0].runId;
+  for (const [id, created, start, end] of [
+    [model.id, 0, 2000, 12000],
+    [vm.id, 1000, 5000, 14000],
+  ]) {
+    db.prepare("UPDATE worker_jobs SET created=? WHERE id=?").run(created, id);
+    db.prepare(
+      "UPDATE worker_job_events SET created=CASE revision WHEN 1 THEN ? WHEN 2 THEN ? ELSE ? END WHERE jobId=?",
+    ).run(created, start, end, id);
+  }
+  const path = activityPath + "/runs/" + runId + "?from=0&to=13000";
+  const page = await memoryResult<
+    ActivityData & {
+      overlapMs: number;
+      lanes: {
+        model: ActivityJob[];
+        vm: (ActivityJob & { inCohort: boolean })[];
+      };
+    }
+  >(p.call(path));
+  assert.equal(page.metrics.count, 1);
+  assert.equal(page.overlapMs, 7000);
+  assert.equal(page.lanes.vm[0].inCohort, false);
+  assert.equal(page.lanes.vm[0].evidence?.type, "test");
+  assert.equal(page.lanes.vm[0].verdict, "Failed");
+  assert.equal(page.lanes.model[0].evidence?.type, "attempt");
+  assert.equal(page.active.items[0].id, blocked.id);
+  const failed = await memoryResult<ActivityData>(
+    p.call(activityPath + "?from=0&to=15000&verdict=Failed&taskId=" + draft),
+  );
+  assert.equal(failed.metrics.states.Completed, 1);
+  assert.equal(failed.metrics.failures.numerator, 0);
+  assert.equal(failed.metrics.vmReports.passed.ratio, 0);
+  assert.equal(failed.active.items.length, 0);
+  assert.equal(
+    (
+      await memoryResult<{ overlapMs: number | null }>(
+        p.call(path + "&resource=model"),
+      )
+    ).overlapMs,
+    null,
+  );
+});
+
+test("Worker activity · permissions are rechecked for project, event and timeline requests", async (t) => {
+  const a = await start(":memory:");
+  t.after(a.stop);
+  const { id } = await memoryResult<{ id: number }>(
+    a.request("organizations", {
+      name: "Activity",
+      kind: "Standard",
+      discoverable: true,
+      confirm: true,
+    }),
+  );
+  const owner = client(a, a.cookie, id);
+  const cookie = await account(a, "activity-reader@example.org"),
+    member = client(a, cookie, id);
+  const person = (await (await client(a, cookie)("me")).json()).user;
+  await memoryResult(client(a, cookie)("join", { id, request: true }));
+  const manage = (body: object) => memoryResult(owner("manage", body));
+  await manage({ op: "approve", id: person.id });
+  await manage({ op: "membership", id: person.id, role: "Manager" });
+  const project = await (
+    await owner("projects", { name: "Activity project" })
+  ).json();
+  const path = "projects/" + project.id + "/agents/work/activity";
+  assert.equal((await member(path)).status, 200);
+  await manage({ op: "membership", id: person.id, state: "Suspended" });
+  for (const url of [path, path + "/jobs/1?cursor=old", path + "/runs/1"]) {
+    assert.equal((await member(url)).status, 403);
+  }
+});

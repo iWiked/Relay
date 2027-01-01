@@ -1,3 +1,4 @@
+import { activityRoutes } from "./activity";
 import { jobService, jobCommand, jobQuery, type Dispatch } from "./jobs";
 import { rowCheck } from "../src/fixture";
 import { loopCommands, loopService } from "./loop";
@@ -1227,6 +1228,7 @@ export function workerRoutes(
     );
     return { id: Number(lastInsertRowid) };
   }
+  activityRoutes(app, db, path + "/activity", s, jobs);
   app.get(path + "/jobs", (req, res) => {
     const pid = id.parse(Number(req.params.id));
     res.json(jobs.list(context(res), pid, jobQuery.parse(req.query)));

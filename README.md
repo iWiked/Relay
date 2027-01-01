@@ -118,6 +118,8 @@ The [agent architecture guide](docs/phase-3.md) explains project supervisors, re
 
 Use the [worker queue](docs/phase-4.5.1.md) to save a model or VM step for fresh approval later. [Schedule reminders, pause work and retry jobs](docs/phase-4.5.2.md) in the project or task queue. An owner can [enable parallel execution](docs/phase-4.5.3.md) for independent local model and verified VM work. [Follow jobs in the plan graph](docs/phase-4.5.4.md) to see wait reasons, open evidence or filter the queue on mobile.
 
+The [worker activity API](docs/phase-4.6.1.md) provides read-only execution history, plan overlap and performance metrics for queued jobs. The [Phase 4.6 design](docs/phase-4.6.md) covers the upcoming Activity view and failure diagnostics.
+
 ## Verify locally
 
 Every push runs [Relay CI](.github/workflows/ci.yml) on Ubuntu 24.04 with Node 24. After a successful build, both suites run even if the API tests fail. A failed step fails the job. Check the badge above for the latest result on `main`.

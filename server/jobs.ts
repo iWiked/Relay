@@ -505,7 +505,7 @@ export function jobService(
           : "",
       };
     }
-    return { capacity, recovery, details };
+    return { capacity, recovery, details, remindersEnabled: enabled };
   }
 
   // Include every open job even when newer requests have filled the first queue page.
@@ -815,6 +815,12 @@ export function jobService(
     claim,
     finish,
     list,
+    queueState: (pid: number, queued: boolean) =>
+      queueState(
+        pid,
+        policy(pid).enabled,
+        new Map(queued ? s.tasks(pid).map((t) => [t.id, t]) : []),
+      ),
     overlay,
     resolve,
     duplicate,
