@@ -190,6 +190,15 @@ export const fixtureModel: ModelProvider = {
     return {
       async generate(input) {
         return {
+          ...(input.rewrite
+            ? {
+                rewrite: {
+                  title: "Review the export format",
+                  description:
+                    "Check exported values against the original records.",
+                },
+              }
+            : {}),
           ...(input.inspection
             ? {
                 inspection: {

@@ -1,3 +1,4 @@
+import { TaskRevision } from "./agent-revision";
 import { WorkerDialog, WorkerButton } from "./agent-work";
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 import {
@@ -416,6 +417,31 @@ export function Editor({
                 Enter to save · Shift+Enter for a new line
               </small>
             )}
+            {t &&
+              editable &&
+              t.stage !== "Done" &&
+              can("runAgents") &&
+              (draft.parentId === t.parentId ? (
+                <TaskRevision
+                  task={t}
+                  tasks={data.tasks}
+                  org={s.org}
+                  space={s.space}
+                  draft={draft}
+                  busy={busy}
+                  apply={(result) =>
+                    set({
+                      ...draft,
+                      title: result.title,
+                      description: result.description,
+                    })
+                  }
+                />
+              ) : (
+                <small>
+                  Save the new parent before regenerating this task.
+                </small>
+              ))}
             {t && (
               <>
                 <section>

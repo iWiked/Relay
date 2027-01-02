@@ -624,6 +624,7 @@ export async function workspace(
     project: getProject,
     tasks: projectTasks,
     create: (input, c) => saveTask(input, undefined, c),
+    update: (id, input, c) => saveTask(input, id, c),
     read: spaces.read,
     audit: spaces.audit,
   });

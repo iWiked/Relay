@@ -20,10 +20,22 @@ export const skillInput = z.strictObject({
   description: z.string().trim().min(1).max(600),
 });
 export type Skill = z.infer<typeof skillInput> & { id: string };
+export const specialties = [
+  "Planner",
+  "Supervisor",
+  "Researcher",
+  "Developer",
+  "Reviewer",
+  "Security",
+  "Documentation",
+  "Analyst",
+] as const;
+export type Specialty = (typeof specialties)[number];
 export const agentInput = z.strictObject({
   name,
   level,
   instructions: z.string().trim().max(1000),
+  specialty: z.enum(specialties).optional(),
   supervisor: z.boolean(),
   checklist: z.boolean().optional(),
   brief: z.boolean().optional(),
@@ -64,6 +76,14 @@ export type Step = {
   title: string;
   description: string;
   needs: number[];
+  target?: {
+    id: number;
+    revision: number;
+    key: string;
+    action: "Keep" | "Update";
+    replaceLength?: number;
+    linksOnly?: boolean;
+  };
 };
 export type Trigger =
   "Delegation" | "Peer review" | "Manual" | "Task created" | "Schedule";
@@ -95,7 +115,21 @@ export type ModelUsage = {
   inputTokens?: number;
   outputTokens?: number;
 };
+export type PlanReview = {
+  reviewer: "Reviewer";
+  coverage: string;
+  links: number;
+  warnings: string[];
+};
 export type Proposal = {
+  selfReview?: PlanReview;
+  supersededBy?: number;
+  supersedes?: number[];
+  revisedFrom?: number;
+  answerFrom?: number;
+  subtaskCount?: number;
+  parentContext?: { id: number; revision: number; key: string };
+  analysis?: { specialty: Specialty | "Custom"; question?: string };
   reviewOf?: number;
   delegationOf?: number;
   notes?: NoteRef[];
@@ -119,9 +153,15 @@ export type Run = Proposal & {
   taskId: number;
   agentId: string;
   created: number;
-  state: "Suggested" | "Pending" | "Approved" | "Rejected";
+  state: "Suggested" | "Pending" | "Approved" | "Rejected" | "Superseded";
   stale: boolean;
-  decision: null | { by: string; at: number; created: number[] };
+  decision: null | {
+    by: string;
+    at: number;
+    created: number[];
+    targets?: number[];
+    updated?: number[];
+  };
 };
 export type AgentPanel = Library & {
   workers: import("./work").WorkerPolicy;
@@ -189,7 +229,7 @@ export const baseSkills: Skill[] = [
       "Compare current and desired outcomes, then summarize the biggest gaps.",
   },
 ];
-export const templates = [
+export const templates: { name: Specialty; skills: string[] }[] = [
   { name: "Planner", skills: ["scope", "deliver", "verify"] },
   { name: "Supervisor", skills: ["scope", "research", "verify"] },
   { name: "Researcher", skills: ["research", "docs"] },
@@ -203,6 +243,7 @@ export function fromTemplate(index: number): Definition {
   const template = templates[index];
   return {
     name: template?.name ?? "",
+    specialty: template?.name,
     level: 2,
     instructions: "",
     supervisor: template?.name === "Supervisor",

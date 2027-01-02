@@ -1,3 +1,10 @@
+import {
+  RelatedTasks,
+  related,
+  references,
+  PlanRevision,
+} from "./agent-revision";
+import { focusFor } from "./agent-focus";
 import { Activity, type Scope } from "./agent-activity";
 import { Modal } from "./ui";
 import { JobQueue } from "./agent-jobs";
@@ -62,11 +69,16 @@ function Review({
   decide,
   busy,
   canApprove,
+  canEdit,
   trace,
   remember,
   reviews,
+  revision,
+  history,
   sources,
 }: {
+  history: (id: number) => void;
+  revision?: React.ReactNode;
   reviews: React.ReactNode;
   sources: NoteSource[];
   run: Run;
@@ -75,11 +87,29 @@ function Review({
   decide: (approve: boolean) => void;
   busy: boolean;
   canApprove: boolean;
+  canEdit: boolean;
   trace: () => void;
   remember?: () => void;
 }) {
   const task = tasks.find((t) => t.id === run.taskId);
   const key = (id: number) => tasks.find((t) => t.id === id);
+  const updates = run.steps.filter((s) => s.target?.action === "Update").length;
+  const additions = run.steps.filter((s) => !s.target).length;
+  const changes = [
+    updates && updates + " update" + (updates === 1 ? "" : "s"),
+    additions && additions + " new task" + (additions === 1 ? "" : "s"),
+  ]
+    .filter(Boolean)
+    .join(" and ");
+  const mapped = run.steps.some((s) => s.target);
+  const targets = run.decision?.targets ?? run.decision?.created;
+  const ordered = run.steps.some(
+    (s, i) =>
+      s.target ||
+      s.needs.some((n) => run.steps[n].phase === s.phase) ||
+      (i && phases.indexOf(s.phase) < phases.indexOf(run.steps[i - 1].phase)),
+  );
+
   return (
     <section className="agentBox proposal">
       <div className="agentRow">
@@ -124,40 +154,125 @@ function Review({
           : "Local rules"}
       </small>
       <RunContext sources={sources} model={run.usage?.provider === "Ollama"} />
+      {run.revisedFrom && (
+        <button className="text" onClick={() => history(run.revisedFrom!)}>
+          Revised from plan #{run.revisedFrom}
+        </button>
+      )}
+      {run.answerFrom && (
+        <button className="text" onClick={() => history(run.answerFrom!)}>
+          Based on answer #{run.answerFrom}
+        </button>
+      )}
+      {run.supersededBy && (
+        <button className="text" onClick={() => history(run.supersededBy!)}>
+          Replaced by plan #{run.supersededBy}
+        </button>
+      )}
+      {run.supersedes
+        ?.filter((id) => id !== run.revisedFrom)
+        .map((id) => (
+          <button key={id} className="text" onClick={() => history(id)}>
+            Replaces plan #{id}
+          </button>
+        ))}
+      {run.state === "Superseded" && !run.supersededBy && (
+        <small>
+          Earlier task revision. Generate a new proposal for the current task.
+        </small>
+      )}
+      {run.selfReview && (
+        <div className="agentFocus">
+          <strong>Reviewer · Local checks</strong>
+          <span>
+            {run.selfReview.coverage} · {run.selfReview.links} dependency links
+          </span>
+          {run.selfReview.warnings.map((w, i) => (
+            <small key={i}>{w}</small>
+          ))}
+          <small>Check the evidence and assumptions before approval.</small>
+        </div>
+      )}
+      {run.subtaskCount && (
+        <small>
+          Includes {run.subtaskCount} linked{" "}
+          {run.subtaskCount === 1 ? "subtask" : "subtasks"}
+        </small>
+      )}
+      {run.parentContext && (
+        <small>
+          Includes parent {run.parentContext.key} · revision{" "}
+          {run.parentContext.revision}
+        </small>
+      )}
+      {run.analysis && (
+        <div className="agentFocus">
+          <strong>
+            {run.analysis.specialty} ·{" "}
+            {run.analysis.question ? "Answer" : "Task analysis"}
+          </strong>
+          {run.analysis.question && <p>{run.analysis.question}</p>}
+          <small>Advice only. No subtasks were created.</small>
+        </div>
+      )}
       {run.summary.map((line, i) => (
         <p key={i}>{line}</p>
       ))}
       {run.steps.length > 0 && (
         <>
           <div className="planGrid">
-            {phases.map((phase) => {
+            {(ordered ? ["Dependency order"] : phases).map((phase) => {
               const items = run.steps
                 .map((s, i) => ({ ...s, i }))
-                .filter((s) => s.phase === phase);
+                .filter((s) => ordered || s.phase === phase);
               return (
                 !!items.length && (
                   <div key={phase} className="planPhase">
                     <h3>
                       {phase}{" "}
-                      <small>{items.length > 1 ? "· parallel" : ""}</small>
+                      <small>
+                        {!ordered && items.length > 1 ? "· parallel" : ""}
+                      </small>
                     </h3>
                     {items.map((s) => {
-                      const child = key(run.decision?.created[s.i] ?? 0);
+                      const child = key(targets?.[s.i] ?? s.target?.id ?? 0);
                       return (
                         <div className="planStep" key={s.i}>
                           <span>{s.i + 1}</span>
                           <div>
                             <strong>{s.title}</strong>
+                            {mapped && (
+                              <small>
+                                {s.target
+                                  ? s.target.action + " · " + s.target.key
+                                  : "Create new task"}
+                              </small>
+                            )}
                             <small>
                               {s.needs.length
                                 ? "After " +
                                   s.needs.map((n) => n + 1).join(", ")
                                 : "Ready to start"}
                             </small>
-                            <details>
-                              <summary>Details</summary>
-                              <p>{s.description}</p>
-                            </details>
+                            {s.target?.action === "Update" && (
+                              <small>
+                                {s.target.linksOnly
+                                  ? "Only dependency links change."
+                                  : s.target.replaceLength
+                                    ? "Replaces the last approved block."
+                                    : "Adds details to the existing description."}{" "}
+                                Existing notes and dependency links stay in
+                                place.
+                              </small>
+                            )}
+                            {s.description.includes("\n\nDone when · ") ? (
+                              <p className="stepOutcome">{s.description}</p>
+                            ) : (
+                              <details>
+                                <summary>Details</summary>
+                                <p>{s.description}</p>
+                              </details>
+                            )}
                             {child && (
                               <button
                                 className="text"
@@ -177,6 +292,7 @@ function Review({
           </div>
         </>
       )}
+      {revision}
       {reviews}
       <details className="runLog">
         <summary>Event history</summary>
@@ -195,7 +311,7 @@ function Review({
         </ol>
       </details>
       {run.state === "Pending" &&
-        (canApprove ? (
+        (canApprove && (!updates || canEdit) ? (
           <div className="agentRow">
             <button
               className="primary"
@@ -204,8 +320,12 @@ function Review({
               }
               onClick={() => decide(true)}
             >
-              <ShieldCheck /> Approve {run.steps.length}{" "}
-              {run.steps.length === 1 ? "subtask" : "subtasks"}
+              <ShieldCheck /> Approve{" "}
+              {mapped
+                ? changes
+                : run.steps.length +
+                  " " +
+                  (run.steps.length === 1 ? "subtask" : "subtasks")}
             </button>
             <button
               className="outline"
@@ -218,15 +338,23 @@ function Review({
               {run.stale
                 ? "Out of date. Reject this plan and request a new one for the current task."
                 : task
-                  ? "Approval adds the steps to Backlog."
+                  ? mapped
+                    ? "Approval updates the marked subtasks in place and adds only new tasks to Backlog."
+                    : "Approval adds the steps to Backlog."
                   : "Parent unavailable. Reject this proposal or restore the task."}
             </small>
           </div>
         ) : (
-          <small>Approval requires both Run agents and Create tasks.</small>
+          <small>
+            Approval requires Run agents and Create tasks
+            {updates ? " plus Edit tasks" : ""}.
+          </small>
         ))}
       {run.state === "Approved" && (
         <p role="status">
+          {!!run.decision?.updated?.length && (
+            <span>{run.decision.updated.length} updated · </span>
+          )}
           {run.decision?.created.length}{" "}
           {run.decision?.created.length === 1 ? "subtask" : "subtasks"} added to
           Backlog.
@@ -372,6 +500,12 @@ export function Agents({
   }, [displayedRun, workerTask, queue, activity, space, path, traceRevision]);
   const [settings, configure] = useState(false);
   const [generating, generate] = useState(false);
+  const [brief, setBrief] = useState<{
+    key: string;
+    ask: string;
+    direction: string;
+    excluded: number[];
+  }>();
   const [dialog, show] = useState<AgentDialog>();
   useEffect(() => {
     if (!manage && !canRun) return;
@@ -436,6 +570,31 @@ export function Agents({
       ),
   );
   const task = options.find((t) => t.id === selected);
+  const context = task
+    ? related(task, tasks, agent, panel, org)
+    : { children: [] };
+  const parent = context.parent;
+  const specialty = focusFor(agent);
+  const briefKey = [
+    space,
+    project.id,
+    agent.id,
+    agent.version,
+    task?.id,
+    task?.revision,
+    parent?.revision,
+  ].join(":");
+  const input =
+    brief?.key === briefKey
+      ? brief
+      : {
+          key: briefKey,
+          ask: specialty.question,
+          direction: "",
+          excluded: [],
+        };
+  const selectedContext = references(context, input.excluded);
+  const { parentRevision } = selectedContext;
   const pending = runs.filter((r) => r.state === "Pending").length;
   // A workspace refresh can render before the effect starts the library request.
   // Keep writes locked until this exact snapshot has matching agent data.
@@ -464,12 +623,17 @@ export function Agents({
     show(undefined);
     configure(false);
   }
-  async function modelRun() {
+  async function modelRun(answer = false) {
     if (!task || locked) return;
     generate(true);
     try {
       const result = await change(path, {
         op: "generate",
+        ...selectedContext,
+        ...(answer ? { ask: input.ask.trim() } : {}),
+        ...(input.direction.trim()
+          ? { direction: input.direction.trim() }
+          : {}),
         agentId: agent.id,
         version: agent.version,
         taskId: task.id,
@@ -783,6 +947,10 @@ export function Agents({
                   </>
                 )}
               </div>
+              <div className="agentFocus">
+                <strong>{specialty.output}</strong>
+                <span>{specialty.purpose}</span>
+              </div>
               <div className="agentPath">
                 <GitBranch />
                 {[panel.workspace.supervisor, ...chain.map((a) => a.name)]
@@ -866,6 +1034,16 @@ export function Agents({
               )}
               {canRun && (
                 <>
+                  {task && !!cap && (
+                    <RelatedTasks
+                      context={context}
+                      excluded={input.excluded}
+                      disabled={locked}
+                      setExcluded={(excluded) =>
+                        setBrief({ ...input, excluded })
+                      }
+                    />
+                  )}
                   <div className="agentRow agentPicker">
                     <select
                       aria-label="Choose task for agent"
@@ -898,6 +1076,26 @@ export function Agents({
                       <BookOpen />
                       Context
                     </button>
+                    {cap === 2 && (
+                      <button
+                        className="outline"
+                        disabled={locked || !task}
+                        onClick={() =>
+                          task &&
+                          save({
+                            op: "run",
+                            analyze: true,
+                            parentRevision,
+                            agentId: agent.id,
+                            version: agent.version,
+                            taskId: task.id,
+                            revision: task.revision,
+                          })
+                        }
+                      >
+                        Analyze task
+                      </button>
+                    )}
                     <button
                       className="primary"
                       disabled={locked || !task || !cap}
@@ -905,6 +1103,7 @@ export function Agents({
                         task &&
                         save({
                           op: "run",
+                          parentRevision,
                           agentId: agent.id,
                           version: agent.version,
                           taskId: task.id,
@@ -920,6 +1119,52 @@ export function Agents({
                           : "Disabled"}
                     </button>
                   </div>
+                  {ai.model && task && !!cap && (
+                    <div className="agentAsk" key={briefKey}>
+                      <label>
+                        Task constraints for Ollama
+                        <textarea
+                          rows={2}
+                          maxLength={600}
+                          placeholder="What must stay true? What should the agent avoid assuming?"
+                          value={input.direction}
+                          disabled={locked}
+                          onChange={(e) =>
+                            setBrief({ ...input, direction: e.target.value })
+                          }
+                        />
+                      </label>
+                      <label>
+                        Question for {agent.name}
+                        <textarea
+                          rows={2}
+                          maxLength={600}
+                          value={input.ask}
+                          disabled={locked}
+                          onChange={(e) =>
+                            setBrief({ ...input, ask: e.target.value })
+                          }
+                        />
+                      </label>
+                      <div className="agentRow">
+                        <button
+                          className="primary"
+                          disabled={
+                            locked ||
+                            !input.ask.trim() ||
+                            ai.used >= ai.dailyLimit
+                          }
+                          onClick={() => modelRun(true)}
+                        >
+                          Ask agent
+                        </button>
+                        <small>
+                          Ollama · Saves the question and answer in project
+                          history. No subtasks.
+                        </small>
+                      </div>
+                    </div>
+                  )}
                   {paid && (
                     <div className="agentRow">
                       <button
@@ -958,7 +1203,7 @@ export function Agents({
                         disabled={
                           locked || !task || !cap || ai.used >= ai.dailyLimit
                         }
-                        onClick={modelRun}
+                        onClick={() => modelRun()}
                       >
                         <Bot />
                         {generating ? "Running locally…" : "Run with Ollama"}
@@ -980,13 +1225,18 @@ export function Agents({
                   {ai.model && (
                     <small>
                       Ollama reads the task title, description, priority, goal,
-                      skills and instructions. The default button uses local
-                      rules.
+                      skills, instructions and any constraints above. Run with
+                      Ollama uses those constraints without the question. Review
+                      the output for unsupported assumptions before relying on
+                      it.
                     </small>
                   )}
                   <small>
                     {cap === 2
-                      ? "Tasks only change after approval. Use - [ ] lines in a task description for parallel implementation steps."
+                      ? "Analyze task gives local advice. Propose plan uses local rules and needs your approval." +
+                        (ai.model
+                          ? ""
+                          : " For a tailored answer, enable Ollama in AI settings.")
                       : cap === 1
                         ? "Read-only suggestions. No tasks will be created."
                         : "Check this agent and its supervisor limits to enable runs."}
@@ -1022,6 +1272,27 @@ export function Agents({
             {run ? (
               <Review
                 key={run.id}
+                history={(id) => {
+                  link(id);
+                  select(id);
+                }}
+                revision={
+                  canRun &&
+                  tasks
+                    .filter((t) => t.id === run.taskId)
+                    .map((t) => (
+                      <PlanRevision
+                        key={run.id}
+                        run={run}
+                        task={t}
+                        panel={panel}
+                        tasks={tasks}
+                        org={org}
+                        busy={locked}
+                        save={save}
+                      />
+                    ))
+                }
                 reviews={reviewsFor(run, false)}
                 sources={sources}
                 remember={
@@ -1039,6 +1310,7 @@ export function Agents({
                 }
                 busy={locked}
                 canApprove={canRun && access.includes("createTasks")}
+                canEdit={access.includes("editTasks")}
               />
             ) : (
               <div className="agentBox agentEmpty">

@@ -3279,3 +3279,191 @@ test("Repository library · setup guidance and on-demand source preview on mobil
     true,
   );
 });
+
+test("Agent focus · ask about a task without creating a plan and clear the question on task changes", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page.getByLabel("Project name", { exact: true }).fill("Task focus");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Task focus", exact: true }),
+  ).toBeVisible();
+  for (const title of ["Release checklist", "Mobile layout"]) {
+    await btn("New task").click();
+    await page.getByLabel("Title", { exact: true }).fill(title);
+    await btn("Create task").click();
+    await expect(page.getByText(title, { exact: true })).toBeVisible();
+  }
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  const task = page.getByLabel("Choose task for agent");
+  await task.selectOption({ index: 1 });
+  await btn("Analyze task").click();
+  await expect(page.getByText("Planner · Task analysis")).toBeVisible();
+  await expect(btn("Approve plan")).toHaveCount(0);
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  const ask = page.getByRole("textbox", {
+    name: "Question for Planner",
+    exact: true,
+  });
+  const direction = page.getByLabel("Task constraints for Ollama");
+  await direction.fill("Include mobile users");
+  await ask.fill("Which check did we miss?");
+  await btn("Ask agent").click();
+  await expect(page.getByText("Planner · Answer")).toBeVisible();
+  await expect(page.getByText("Confirm the release checklist.")).toBeVisible();
+  await btn("Draft plan from answer").click();
+  await btn("Generate plan").click();
+  await expect(page.getByText(/Based on answer #/)).toBeVisible();
+  await page.getByText(/Based on answer #/).click();
+  await expect(page.getByText("Planner · Answer")).toBeVisible();
+  await task.selectOption({ index: 2 });
+  await expect(ask).not.toHaveValue("Which check did we miss?");
+  await expect(direction).toHaveValue("");
+});
+
+test("Agent detail · include a parent, inspect the concrete draft and turn context off", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page.getByLabel("Project name", { exact: true }).fill("Parent context");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Parent context", exact: true }),
+  ).toBeVisible();
+  await btn("New task").click();
+  await page.getByLabel("Title", { exact: true }).fill("Field notebook");
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill("People can read and search with zero downtime and no tracking.");
+  await btn("Create task").click();
+  await expect(page.getByText("Field notebook", { exact: true })).toBeVisible();
+  await btn("New task").click();
+  await page.getByLabel("Title", { exact: true }).fill("Research field notes");
+  await page
+    .getByRole("combobox", { name: "Parent", exact: true })
+    .selectOption({ index: 1 });
+  await btn("Create task").click();
+  await page.getByText("Research field notes", { exact: true }).click();
+  await btn("Open in Agents").click();
+  const parent = page.getByRole("checkbox", { name: /Include parent task/ });
+  await expect(parent).toBeChecked();
+  await btn("Propose plan").click();
+  await expect(
+    page.getByText(/Set the boundary for “no tracking”/),
+  ).toBeVisible();
+  await expect(page.locator(".stepOutcome")).toHaveCount(3);
+  await expect(page.locator(".stepOutcome").first()).toContainText("Done when");
+  await parent.uncheck();
+  await btn("Analyze task").click();
+  await expect(page.getByText("Planner · Task analysis")).toBeVisible();
+  await expect(parent).not.toBeChecked();
+});
+
+test("Agent revisions · preview, apply and save a corrected task, then revise a plan", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page.getByLabel("Project name", { exact: true }).fill("Draft workshop");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Draft workshop", exact: true }),
+  ).toBeVisible();
+  await btn("New task").click();
+  const title = page.getByLabel("Title", { exact: true });
+  await title.fill("Export design");
+  await btn("Create task").click();
+  await page.getByRole("tab", { name: "Agents", exact: true }).click();
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await page.getByLabel("Daily attempts per project").fill("5");
+  await btn("Save AI settings").click();
+  await page.getByLabel("Choose task for agent").selectOption({ index: 1 });
+  await btn("Propose plan").click();
+  await btn("Regenerate plan").click();
+  const feedback = page.getByLabel("What should change?");
+  await feedback.fill("Keep the export precise.");
+  await btn("Generate revised plan").click();
+  await expect(page.getByText(/Revised from plan #/)).toBeVisible();
+  await page.getByRole("tab", { name: "List", exact: true }).click();
+  await page.getByRole("button", { name: /Export design$/ }).click();
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill("Retain decimal precision");
+  await btn("Regenerate with context").click();
+  const correction = page.getByLabel("Extra context or corrections");
+  await correction.fill("Keep the decimals");
+  await correction.press("Enter");
+  await btn("Preview rewrite").click();
+  await expect(btn("Use draft")).toBeVisible();
+  await expect(title).toHaveValue("Export design");
+  await correction.fill("Change the format");
+  await expect(btn("Use draft")).toHaveCount(0);
+  await btn("Preview rewrite").click();
+  await btn("Use draft").click();
+  await expect(title).toHaveValue("Review the export format");
+  await btn("Save changes").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: /Review the export format$/ }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Description", exact: true }),
+  ).toHaveValue("Check exported values against the original records.");
+});
+
+test("Stage planning · review updates and missing work together before approving", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page.getByLabel("Project name", { exact: true }).fill("Stage workshop");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Stage workshop", exact: true }),
+  ).toBeVisible();
+  await btn("New task").click();
+  const title = page.getByLabel("Title", { exact: true });
+  await title.fill("Inventory transfer");
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill(
+      "Research the migration.\n1. Prepare inventory. Record all files.\n2. Copy documents. Preserve timestamps.\n3. Verify samples. Compare dates.",
+    );
+  await btn("Create task").click();
+  await expect(
+    page.getByText("Inventory transfer", { exact: true }),
+  ).toBeVisible();
+  await btn("New task").click();
+  await title.fill("1. Prepare inventory");
+  await page
+    .getByRole("combobox", { name: "Parent", exact: true })
+    .selectOption({ index: 1 });
+  await btn("Create task").click();
+  await page.getByText("Inventory transfer", { exact: true }).click();
+  await btn("Open in Agents").click();
+  await btn("Propose plan").click();
+  await expect(page.getByText(/3 stages accounted for/)).toBeVisible();
+  await expect(page.getByText("After 2", { exact: true })).toBeVisible();
+  await expect(page.locator(".stepOutcome")).toHaveCount(3);
+  await expect(page.getByText(/Update · /).first()).toBeVisible();
+  await btn("Approve 1 update and 2 new tasks").click();
+  await expect(page.getByRole("status")).toContainText("1 updated");
+  await btn("Trace run").click();
+  await expect(
+    page.getByRole("button", { name: /Prepare inventory/ }).first(),
+  ).toBeVisible();
+});

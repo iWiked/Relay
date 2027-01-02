@@ -7,6 +7,8 @@ import {
   fromTemplate,
   phases,
   templates,
+  specialties,
+  type Specialty,
   type Agent,
   type AgentPanel,
   type Definition,
@@ -169,6 +171,22 @@ function AgentFields({
           )}
         </div>
       )}
+      <label>
+        Specialty
+        <select
+          value={body.specialty ?? ""}
+          onChange={(e) =>
+            update({
+              specialty: (e.target.value || undefined) as Specialty | undefined,
+            })
+          }
+        >
+          <option value="">Infer from skills</option>
+          {specialties.map((name) => (
+            <option key={name}>{name}</option>
+          ))}
+        </select>
+      </label>
       <label>
         Instructions for each step
         <textarea

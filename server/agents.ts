@@ -7,7 +7,13 @@ import { recallService, selection } from "./recall";
 import type { NoteRef } from "../src/memory";
 import { cloudProvider, type OpenAIConfig } from "./openai";
 import { randomUUID } from "node:crypto";
-import { modelInput, localName, type ModelProvider, type Draft } from "./ai";
+import {
+  modelInput,
+  taskInput,
+  localName,
+  type ModelProvider,
+  type Draft,
+} from "./ai";
 import type { AISettings } from "../src/agents";
 import type { Express, Request } from "express";
 import type Database from "better-sqlite3";
@@ -37,10 +43,14 @@ import {
   type Activation,
   type RunEvent,
 } from "../src/agents";
-import { priorities, type Task, type Project } from "../src/model";
+import { priorities, taskFields, type Task, type Project } from "../src/model";
 import { context, type Context, check } from "./directory";
 import { Invalid } from "./identity";
 import { recordChange } from "./task-data";
+import { focusFor } from "../src/agent-focus";
+import { reviewPlan } from "./plan-review";
+import { reconcile, mergedDescription, retainedText } from "./reconcile";
+import { stageSource } from "./stage-model";
 import { propose, validateGraph } from "./planner";
 
 const id = z.number().int().positive();
@@ -65,6 +75,8 @@ const edit = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("run"),
     ...manual,
+    analyze: z.literal(true).optional(),
+    parentRevision: id.optional(),
     notes: selection.optional(),
   }),
   z.strictObject({
@@ -85,6 +97,16 @@ const edit = z.discriminatedUnion("op", [
   z
     .strictObject({
       op: z.literal("generate"),
+      rewrite: taskFields.pick({ title: true, description: true }).optional(),
+      retryOf: id.optional(),
+      children: z
+        .array(z.strictObject({ id, revision: id }))
+        .min(1)
+        .max(50)
+        .optional(),
+      parentRevision: id.optional(),
+      ask: z.string().trim().min(1).max(600).optional(),
+      direction: z.string().trim().min(1).max(600).optional(),
       agentId: identifier,
       taskId: id,
       revision: id,
@@ -94,8 +116,25 @@ const edit = z.discriminatedUnion("op", [
       ticket: z.uuid().optional(),
     })
     .refine(
-      (x) => !!x.notes === !!x.ticket,
+      (x) =>
+        !!x.notes === !!x.ticket &&
+        !(
+          (x.ask ||
+            x.direction ||
+            x.parentRevision ||
+            x.children ||
+            x.rewrite ||
+            x.retryOf) &&
+          x.notes
+        ),
       "Preview selected notes before sending.",
+    )
+    .refine(
+      (x) =>
+        !(x.ask && (x.rewrite || x.retryOf)) &&
+        !(x.rewrite && x.retryOf) &&
+        (!x.retryOf || !!x.direction),
+      "Choose one action and describe the correction for a plan retry.",
     ),
   z.strictObject({ op: z.literal("decide"), runId: id, approve: z.boolean() }),
 ]);
@@ -107,6 +146,7 @@ type Services = {
   project: (pid: number) => Project;
   tasks: (pid: number) => Task[];
   create: (input: unknown, c: Context) => Task;
+  update: (id: number, input: unknown, c: Context) => Task;
   read: (space: number) => Org;
   audit: (
     c: Context,
@@ -353,39 +393,76 @@ export function agentService(
       return [];
     return chain;
   }
+  function taskSnapshot(t: Task, peers: Task[]) {
+    return [
+      t.revision,
+      peers
+        .filter((p) => p.parentId === t.id || t.dependencies.includes(p.id))
+        .map((p) => [p.id, p.revision]),
+    ];
+  }
+  // A forgotten note or a policy change can prevent approval without
+  // authorizing automatic replacement. Only compare the work snapshot here.
+  function changedWork(row: RunRow, peers: Task[]) {
+    const task = peers.find((t) => t.id === row.taskId);
+    if (!task) return false;
+    const { context } = JSON.parse(row.body) as SavedProposal;
+    // Legacy rows may lack a structured snapshot.
+    if (!context?.startsWith("[")) return false;
+    let snapshot: unknown;
+    try {
+      snapshot = JSON.parse(context);
+    } catch {
+      throw new Invalid("Cannot read this plan’s stored task revisions.", 409);
+    }
+    return (
+      Array.isArray(snapshot) &&
+      snapshot.length >= 6 &&
+      JSON.stringify(snapshot.slice(4, 6)) !==
+        JSON.stringify(taskSnapshot(task, peers))
+    );
+  }
   function fingerprint(
     lib: Library,
     chain: Agent[],
     project: Project,
     t: Task,
     peers: Task[],
+    parent?: Task,
   ) {
     return JSON.stringify([
       lib.workspace.revision,
       lib.project.revision,
       chain.map((a) => [a.id, a.version]),
       project.revision,
-      t.revision,
-      peers
-        .filter((p) => p.parentId === t.id || t.dependencies.includes(p.id))
-        .map((p) => [p.id, p.revision]),
+      ...taskSnapshot(t, peers),
+      ...(parent ? [[parent.id, parent.revision]] : []),
     ]);
   }
   function start(...args: Parameters<typeof prepare>) {
     return runRules(prepare(...args));
   }
   function runRules(prepared: ReturnType<typeof prepare>) {
-    return persist(
-      prepared,
-      propose(
-        prepared.agent,
-        prepared.lib.skills,
-        prepared.t,
-        prepared.project,
-        prepared.peers,
-        prepared.planning,
-      ),
+    const { agent, lib, t, project, peers, planning } = prepared;
+    const builtIn =
+      planning &&
+      agent.skills.every((id) => baseSkills.some((s) => s.id === id));
+    const generated =
+      builtIn &&
+      !!db.prepare("SELECT 1 FROM worker_steps WHERE taskId=?").get(t.id);
+    const result = propose(
+      agent,
+      lib.skills,
+      t,
+      project,
+      peers,
+      planning,
+      generated,
+      prepared.parent,
     );
+    if (planning && !result.steps.length)
+      return persist({ ...prepared, planning: false, analyze: true }, result);
+    return persist(prepared, result);
   }
   function available(pid: number, agentId: string, body: string) {
     const { notes } = JSON.parse(body) as SavedProposal;
@@ -401,6 +478,23 @@ export function agentService(
     actor: Org["members"][number],
     notes?: NoteRef[],
     replyTo?: number,
+    {
+      ask,
+      direction,
+      analyze,
+      parentRevision,
+      children,
+      rewrite,
+      retryOf,
+    }: {
+      ask?: string;
+      direction?: string;
+      analyze?: boolean;
+      parentRevision?: number;
+      children?: { id: number; revision: number }[];
+      rewrite?: Pick<Task, "title" | "description">;
+      retryOf?: number;
+    } = {},
   ) {
     const events: RunEvent[] = [event];
     const pid = t.projectId;
@@ -412,11 +506,68 @@ export function agentService(
       throw new Invalid("Choose an active, unfinished task.", 409);
     const project = service.project(pid);
     events.push("supervisor.routed");
-    const planning = cap === 2 && !replyTo;
+    const planning = cap === 2 && !replyTo && !ask && !analyze && !rewrite;
     const path = [lib.workspace.supervisor, ...chain.map((a) => a.name)].filter(
       Boolean,
     );
-    const context = fingerprint(lib, chain, project, t, peers);
+    const parent = parentRevision
+      ? peers.find(
+          (p) =>
+            p.id === t.parentId &&
+            p.projectId === pid &&
+            p.state === "Active" &&
+            p.revision === parentRevision,
+        )
+      : undefined;
+    if (parentRevision && (!parent || !route(lib, agent, org, parent).length))
+      conflict();
+    if (children && new Set(children.map((x) => x.id)).size !== children.length)
+      conflict();
+    const subtasks = children?.map((ref) => {
+      const child = peers.find(
+        (p) =>
+          p.id === ref.id &&
+          p.parentId === t.id &&
+          p.state === "Active" &&
+          p.projectId === pid &&
+          p.revision === ref.revision,
+      );
+      if (!child || !route(lib, agent, org, child).length) conflict();
+      return child;
+    });
+    let previous: Pick<Task, "title" | "description">[] | undefined;
+    let fromAnswer = false;
+    if (retryOf) {
+      const row = runRow(pid, retryOf);
+      if (
+        !planning ||
+        !row ||
+        row.taskId !== t.id ||
+        row.agentId !== agent.id ||
+        (row.state !== "Pending" && row.state !== "Suggested")
+      )
+        conflict();
+      const source = decode(row);
+      fromAnswer =
+        row.state === "Suggested" &&
+        !!source.analysis?.question &&
+        !parentRunId(source);
+      if (
+        source.notes?.length ||
+        (!fromAnswer && (row.state !== "Pending" || !source.steps.length)) ||
+        (source.parentContext && source.parentContext.id !== parent?.id)
+      )
+        conflict();
+      previous = fromAnswer
+        ? [
+            {
+              title: source.analysis!.question!,
+              description: source.summary.join("\n"),
+            },
+          ]
+        : source.steps;
+    }
+    const context = fingerprint(lib, chain, project, t, peers, parent);
     const texts = notes ? recall.resolve(pid, agent.id, notes) : undefined;
     if (notes && !texts)
       throw new Invalid(
@@ -425,6 +576,7 @@ export function agentService(
       );
     if (
       planning &&
+      (!retryOf || fromAnswer) &&
       db
         .prepare(
           "SELECT body FROM agent_runs WHERE projectId=? AND agentId=? AND taskId=? AND state='Pending' AND json_extract(body,'$.context')=?",
@@ -439,6 +591,16 @@ export function agentService(
       );
     return {
       context,
+      org,
+      parent,
+      subtasks,
+      rewrite,
+      previous,
+      fromAnswer,
+      retryOf,
+      ask,
+      analyze,
+      direction,
       replyTo,
       notes,
       texts,
@@ -455,16 +617,116 @@ export function agentService(
       actor,
     };
   }
+  function previousBlocks(pid: number, taskId: number) {
+    const blocks = new Map<number, string>();
+    const rows = db
+      .prepare(
+        `
+      SELECT item.value AS id, json_extract(r.body,'$.steps['||item.key||'].description') AS text
+      FROM agent_runs r JOIN json_each(COALESCE(json_extract(r.decision,'$.targets'),json_extract(r.decision,'$.created'))) item
+      WHERE r.projectId=? AND r.taskId=? AND r.state='Approved'
+        AND json_extract(r.body,'$.selfReview') IS NOT NULL
+        AND COALESCE(json_extract(r.body,'$.steps['||item.key||'].target.action'),'Create') <> 'Keep'
+        AND json_extract(r.body,'$.steps['||item.key||'].target.linksOnly') IS NOT 1
+      ORDER BY r.id DESC`,
+      )
+      .iterate(pid, taskId) as Iterable<{ id: number; text: string }>;
+    for (const row of rows)
+      if (!blocks.has(row.id)) blocks.set(row.id, row.text);
+    return blocks;
+  }
   function persist(
     prepared: ReturnType<typeof prepare>,
     output: ReturnType<typeof propose> | Draft,
   ) {
     const { context, events, t, agent, pid, planning, path, event, actor } =
       prepared;
-    const { steps, summary } = output;
+    let { steps } = output;
+    const { summary } = output;
+    const source = planning ? stageSource(payload(prepared)) : undefined;
+    let selfReview: Proposal["selfReview"];
+    if (planning) {
+      validateGraph(steps);
+      const candidates = prepared.peers.filter(
+        (p) => p.parentId === t.id && p.state === "Active",
+      );
+      // An LLM never selects update targets. Match against the server snapshot.
+      if (source || prepared.subtasks?.length) {
+        steps = reconcile(
+          steps,
+          candidates,
+          (child) =>
+            !!route(prepared.lib, agent, prepared.org, child).length &&
+            (!!source || !!prepared.subtasks?.some((s) => s.id === child.id)),
+          previousBlocks(pid, t.id),
+        );
+        if (steps.every((s) => s.target?.action === "Keep")) {
+          const review = reviewPlan(t, steps, prepared.peers, source);
+          return persist(
+            { ...prepared, planning: false, analyze: true },
+            {
+              ...output,
+              steps: [],
+              summary: [
+                "All proposed steps match existing subtasks. No changes proposed.",
+                ...review.warnings,
+              ],
+            },
+          );
+        }
+      }
+      selfReview = reviewPlan(t, steps, prepared.peers, source);
+    }
+    if (planning && "usage" in output) {
+      const titles = new Set(
+        prepared.peers
+          .filter((p) => p.parentId === t.id && p.state === "Active")
+          .map((p) => p.title.toLowerCase()),
+      );
+      const wrappers = ["Define success for ", "Implement ", "Verify "].map(
+        (prefix) => (prefix + t.title).toLowerCase(),
+      );
+      if (
+        steps.some(
+          (s) =>
+            (!s.target && titles.has(s.title.toLowerCase())) ||
+            wrappers.includes(s.title.toLowerCase()),
+        )
+      )
+        throw new Invalid(
+          "The model repeated an existing task or a generic plan step. Add a specific outcome or ask for advice instead.",
+          502,
+        );
+    }
     if (planning) validateGraph(steps);
+    else if (steps.length)
+      throw new Invalid("Advice cannot contain proposed subtasks.", 502);
     events.push(planning ? "plan.proposed" : "advice.ready");
     const body: SavedProposal = {
+      ...(selfReview ? { selfReview } : {}),
+      ...(prepared.fromAnswer
+        ? { answerFrom: prepared.retryOf }
+        : prepared.retryOf
+          ? { revisedFrom: prepared.retryOf }
+          : {}),
+      ...(prepared.subtasks ? { subtaskCount: prepared.subtasks.length } : {}),
+      ...(prepared.parent
+        ? {
+            parentContext: {
+              id: prepared.parent.id,
+              revision: prepared.parent.revision,
+              key: prepared.parent.key,
+            },
+          }
+        : {}),
+      ...(prepared.ask || prepared.analyze
+        ? {
+            analysis: {
+              specialty: focusFor(agent).specialty,
+              question: prepared.ask,
+            },
+          }
+        : {}),
       ...(prepared.replyTo
         ? event === "question.delegated"
           ? { delegationOf: prepared.replyTo }
@@ -497,7 +759,30 @@ export function agentService(
         planning ? "Pending" : "Suggested",
         JSON.stringify(body),
       );
-    return { id: Number(result.lastInsertRowid) };
+    const runId = Number(result.lastInsertRowid);
+    // A successful retry may find nothing left to change. Its advice still
+    // replaces the pending plan. Failed attempts never reach this transaction.
+    if (planning || (prepared.retryOf && !prepared.fromAnswer)) {
+      const older = db
+        .prepare(
+          "SELECT * FROM agent_runs WHERE projectId=? AND agentId=? AND taskId=? AND state='Pending' AND id<>?",
+        )
+        .all(pid, agent.id, t.id, runId) as RunRow[];
+      const replaced = older.filter(
+        (row) =>
+          row.id === prepared.retryOf || changedWork(row, prepared.peers),
+      );
+      if (replaced.length) {
+        for (const row of replaced)
+          db.prepare(
+            "UPDATE agent_runs SET state='Superseded',body=json_set(body,'$.supersededBy',?) WHERE id=?",
+          ).run(runId, row.id);
+        db.prepare(
+          "UPDATE agent_runs SET body=json_set(body,'$.supersedes',json(?)) WHERE id=?",
+        ).run(JSON.stringify(replaced.map((r) => r.id)), runId);
+      }
+    }
+    return { id: runId };
   }
   // Use the same freshness check for the review screen and the final transaction.
   function current(
@@ -511,13 +796,28 @@ export function agentService(
     const task = peers.find(
       (t) => t.id === row.taskId && t.state === "Active" && t.stage !== "Done",
     );
-    const reply = !!parentRunId(decode(row));
+    const saved = decode(row);
+    const reply = !!parentRunId(saved);
     if (!task || !agent || effective(agent, lib) < (reply ? 1 : 2)) return;
     const chain = route(lib, agent, org, task);
+    const parent = saved.parentContext
+      ? peers.find(
+          (p) =>
+            p.id === task.parentId &&
+            p.id === saved.parentContext?.id &&
+            p.state === "Active" &&
+            p.revision === saved.parentContext.revision,
+        )
+      : undefined;
+    if (
+      saved.parentContext &&
+      (!parent || !route(lib, agent, org, parent).length)
+    )
+      return;
     if (
       chain.length &&
       available(row.projectId, row.agentId, row.body) &&
-      fingerprint(lib, chain, project, task, peers) ===
+      fingerprint(lib, chain, project, task, peers, parent) ===
         JSON.parse(row.body).context
     )
       return task;
@@ -536,7 +836,9 @@ export function agentService(
     if (!row) throw new Invalid("Plan not found", 404);
     if (row.state !== "Pending") conflict();
     const run = decode(row);
-    const created: number[] = [];
+    const created: number[] = [],
+      updated: number[] = [],
+      targets: number[] = [];
     if (approve) {
       const task = current(
         row,
@@ -551,7 +853,45 @@ export function agentService(
           409,
         );
       validateGraph(run.steps);
+      const live = service.tasks(pid);
+      const agent = lib.agents.find((a) => a.id === row.agentId)!;
+      if (run.steps.some((s) => s.target?.action === "Update"))
+        check(c, "editTasks", pid);
       for (const step of run.steps) {
+        const prerequisites = step.needs.map((i) => targets[i]);
+        if (step.target) {
+          const target = step.target;
+          const existing = live.find(
+            (p) =>
+              p.id === target.id &&
+              p.parentId === task.id &&
+              p.state === "Active" &&
+              p.revision === target.revision,
+          );
+          if (
+            !existing ||
+            !route(lib, agent, c.org, existing).length ||
+            targets.includes(existing.id)
+          )
+            conflict();
+          if (target.action === "Update") {
+            if (existing.stage === "Done") conflict();
+            service.update(
+              existing.id,
+              {
+                revision: existing.revision,
+                description: mergedDescription(existing, step),
+                dependencies: [
+                  ...new Set([...existing.dependencies, ...prerequisites]),
+                ],
+              },
+              c,
+            );
+            updated.push(existing.id);
+          }
+          targets.push(existing.id);
+          continue;
+        }
         const child = service.create(
           {
             projectId: pid,
@@ -560,20 +900,23 @@ export function agentService(
             parentId: task.id,
             stage: "Backlog",
             priority: task.priority,
-            dependencies: step.needs.map((i) => created[i]),
+            dependencies: prerequisites,
           },
           c,
         );
         db.prepare(
           "INSERT INTO worker_steps(runId,step,taskId) VALUES(?,?,?)",
-        ).run(runId, created.length, child.id);
+        ).run(runId, targets.length, child.id);
+        targets.push(child.id);
         created.push(child.id);
       }
     }
     const state = approve ? "Approved" : "Rejected";
+    const mapping =
+      targets.length !== created.length ? { updated, targets } : {};
     db.prepare("UPDATE agent_runs SET state=?,decision=? WHERE id=?").run(
       state,
-      JSON.stringify({ by: c.actor.name, at: Date.now(), created }),
+      JSON.stringify({ by: c.actor.name, at: Date.now(), created, ...mapping }),
       runId,
     );
     recordChange(
@@ -591,7 +934,7 @@ export function agentService(
       state,
       pid,
     );
-    return { created };
+    return { created, ...mapping };
   }
 
   const path = "/api/projects/:id/agents";
@@ -641,6 +984,7 @@ export function agentService(
       task.revision !== input.revision
     )
       conflict();
+    if (input.op === "generate" && input.rewrite) check(c, "editTasks", pid);
     const ready = prepare(
       "run.requested",
       lib,
@@ -650,6 +994,19 @@ export function agentService(
       peers,
       c.me,
       "notes" in input ? input.notes : undefined,
+      undefined,
+      input.op === "generate"
+        ? {
+            rewrite: input.rewrite,
+            retryOf: input.retryOf,
+            children: input.children,
+            ask: input.ask,
+            direction: input.direction,
+            parentRevision: input.parentRevision,
+          }
+        : input.op === "run"
+          ? { analyze: input.analyze, parentRevision: input.parentRevision }
+          : {},
     );
     const scope = JSON.stringify([
       c.id,
@@ -663,7 +1020,7 @@ export function agentService(
     return { ai, ready, scope };
   }
   function payload(ready: ReturnType<typeof prepare>) {
-    return modelInput(
+    const base = modelInput(
       ready.agent,
       ready.lib.skills,
       ready.t,
@@ -671,6 +1028,49 @@ export function agentService(
       ready.planning,
       ready.texts,
     );
+    if (ready.replyTo) return base;
+    const model = taskInput(
+      base,
+      ready.agent,
+      ready.ask,
+      ready.direction,
+      ready.parent,
+    );
+    if (ready.rewrite) {
+      model.rewrite = true;
+      model.task = { ...base.task, ...ready.rewrite };
+    }
+    if (ready.subtasks)
+      model.subtasks = ready.subtasks.map(({ title, description, stage }) => ({
+        title,
+        description,
+        stage,
+      }));
+    if (ready.fromAnswer) model.answer = ready.previous?.[0];
+    else if (ready.previous) {
+      // Numbered plans already include the full stage instructions. Repeating
+      // obsolete draft bodies can exhaust the local prompt budget.
+      const titlesOnly = !!stageSource(model);
+      model.previous = ready.previous.map(({ title, description }) => ({
+        title,
+        description: titlesOnly ? "" : description,
+      }));
+    }
+    if (
+      ready.subtasks &&
+      stageSource(model) &&
+      Buffer.byteLength(JSON.stringify(model)) > 5500
+    ) {
+      const prior = previousBlocks(ready.pid, ready.t.id);
+      model.subtasks = ready.subtasks.map(
+        ({ id, title, description, stage }) => ({
+          title,
+          stage,
+          description: retainedText(description, prior.get(id)),
+        }),
+      );
+    }
+    return model;
   }
   // Every model path, including warm-up, shares the same execution lease.
   const slot = workerSlot(db, service.tasks);
@@ -741,6 +1141,18 @@ export function agentService(
     // Reserve once before model I/O. The automatic warm-up is part of this attempt.
     const { ai, ready, reservation, lease } = db.transaction(() => {
       const request = checkRequest(checked?.fresh ?? c, pid, input);
+      if (
+        input.op === "generate" &&
+        (input.rewrite ||
+          input.retryOf ||
+          input.children ||
+          input.parentRevision) &&
+        Buffer.byteLength(JSON.stringify(payload(request.ready))) > 5500
+      )
+        throw new Invalid(
+          "The selected context is too long. Shorten the draft or deselect some related tasks.",
+          400,
+        );
       const lease = slot.claim(
         "model",
         pid,
@@ -809,6 +1221,26 @@ export function agentService(
       const fresh = await service.refresh(req, c.id);
       return db.transaction(() => {
         const updated = checkFresh(fresh);
+        if (updated.ready.rewrite) {
+          const result = taskFields
+            .pick({ title: true, description: true })
+            .safeParse(draft.rewrite);
+          if (!result.success || !result.data.description || draft.steps.length)
+            throw new Invalid(
+              "Ollama returned an invalid task draft. Try a more specific correction.",
+              502,
+            );
+          service.audit(
+            fresh,
+            "Task preview",
+            ready.t.key,
+            ready.agent.name,
+            "Ollama",
+            pid,
+          );
+          lease.release();
+          return { preview: result.data };
+        }
         const saved = persist(updated.ready, draft);
         service.audit(
           fresh,
@@ -890,7 +1322,17 @@ export function agentService(
         ? { ...payload(ready), question: input.question }
         : {
             ...payload(ready),
-            review: { question: input.question, steps: parent.steps },
+            review: {
+              question: input.question,
+              steps: parent.steps.map(
+                ({ title, phase, description, needs }) => ({
+                  title,
+                  phase,
+                  description,
+                  needs,
+                }),
+              ),
+            },
           };
       return {
         scope: JSON.stringify([parentId, parentBody, ready.context]),
@@ -963,10 +1405,15 @@ export function agentService(
       ? service.tasks(pid)
       : [];
     const project = service.project(pid);
-    const runs = rows.map((row) => ({
-      ...decode(row),
-      stale: stale(row, lib, c.org, project, peers),
-    }));
+    const runs = rows.map((row) => {
+      const run = decode(row);
+      const outdated = stale(row, lib, c.org, project, peers);
+      // Old installations may have pending proposals against an earlier task
+      // revision. Project these as history without writing on a GET.
+      if (run.state === "Pending" && outdated && changedWork(row, peers))
+        run.state = "Superseded";
+      return { ...run, stale: outdated };
+    });
     const errors = db
       .prepare(
         "SELECT agentId,lastError FROM agent_triggers WHERE projectId=? AND lastError IS NOT NULL",
@@ -1148,13 +1595,15 @@ export function agentService(
       )
         return;
       const peers = service.tasks(pid);
+      const proposals = db
+        .prepare(
+          "SELECT * FROM agent_runs WHERE projectId=? AND agentId=? AND state='Pending'",
+        )
+        .all(pid, agentId) as RunRow[];
       const pending = new Set(
-        db
-          .prepare(
-            "SELECT taskId FROM agent_runs WHERE projectId=? AND agentId=? AND state='Pending'",
-          )
-          .pluck()
-          .all(pid, agentId),
+        proposals
+          .filter((row) => !changedWork(row, peers))
+          .map((row) => row.taskId),
       );
       const candidates = (created ? [created] : peers).filter(
         (t) =>

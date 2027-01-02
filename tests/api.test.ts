@@ -2008,7 +2008,13 @@ test("Agents · a suspended manager cannot keep triggering new proposals or save
     return {
       summary: ["Check the release."],
       steps: [
-        { phase: "Verify", title: "Check", description: "Review scope." },
+        {
+          phase: "Verify",
+          title: "Check",
+          description: "Review scope.",
+          example: "Inspect a sample report.",
+          doneWhen: "It meets the export rules.",
+        },
       ],
     };
   });
@@ -2137,7 +2143,9 @@ test("AI · settings are opt-in, requests exclude unrelated data and only approv
       steps: ["Verify", "Work", "Work"].map((phase, i) => ({
         phase,
         title: "Proposal " + i,
-        description: "Details",
+        description: "Prepare release notes " + i,
+        example: "A sample entry " + i,
+        doneWhen: "Check the entry against build " + i,
       })),
     };
   });
@@ -11318,4 +11326,849 @@ test("Repositories · owners can restrict administrators and grant access back t
     200,
   );
   assert.equal((await read(other)).items.length, 1);
+});
+
+test("Agent focus · a research request produces evidence work and stops at generated children", async (t) => {
+  const { create, agents, read, tasks, run } = await agentProject(t);
+  await create("Create plan for offline sync", {
+    description:
+      "Research the requirements for zero downtime.\nQuestions:\n- Which edits survive a reconnect?\n- How do we resolve conflicts?",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  const plan = (await read()).runs[0];
+  assert.deepEqual(
+    plan.steps.map((s) => s.title),
+    [
+      "Clarify the intended use of offline sync",
+      "Which edits survive a reconnect?",
+      "How do we resolve conflicts?",
+      "Identify unresolved decisions for offline sync",
+    ],
+  );
+  assert.deepEqual(plan.steps[3].needs, [1, 2]);
+  assert.match(plan.summary.join(" "), /unverified claims.*zero downtime/);
+  await memoryResult(agents({ op: "decide", runId: id, approve: true }));
+  for (const taskId of [5, 1]) {
+    await memoryResult(agents({ ...run, taskId }));
+    const advice = (await read()).runs[0];
+    assert.equal(advice.state, "Suggested");
+    assert.deepEqual(advice.steps, []);
+    assert.match(advice.summary[0], /already part of a plan/);
+  }
+  assert.equal((await tasks()).length, 5);
+});
+test("Agent focus · reports, deliverables and acceptance checks produce different graphs", async (t) => {
+  const { create, agents, read, run, call } = await agentProject(t);
+  await create("Fix saved filters", {
+    description:
+      "Actual: Filters vanish on reload\nExpected: Filters survive a reload",
+  });
+  await memoryResult(agents(run));
+  assert.deepEqual(
+    (await read()).runs[0].steps.map((s) => s.title),
+    [
+      "Reproduce “Filters vanish on reload”",
+      "Fix saved filters",
+      "Check that Filters survive a reload",
+    ],
+  );
+  const description =
+    "Requirements:\n- Export rows\n- Export headers\nAcceptance criteria:\n- [ ] Empty exports contain headers\n- [x] UTF-8 verified";
+  await create("Export", { description });
+  const { id } = await memoryResult<{ id: number }>(
+    agents({ ...run, taskId: 2 }),
+  );
+  const steps = (await read()).runs[0].steps;
+  assert.deepEqual(
+    steps.map((s) => s.title),
+    [
+      "Export rows",
+      "Export headers",
+      "Check that Empty exports contain headers",
+    ],
+  );
+  assert.deepEqual(
+    steps.map((s) => s.needs),
+    [[], [], [0, 1]],
+  );
+  await memoryResult(agents({ op: "decide", runId: id, approve: true }));
+  await memoryResult(
+    call(
+      "tasks/2",
+      {
+        revision: 1,
+        description: description.replace(
+          "Export rows",
+          "Export rows\n- Export totals",
+        ),
+      },
+      "PATCH",
+    ),
+  );
+  await memoryResult(agents({ ...run, taskId: 2, revision: 2 }));
+  assert.deepEqual(
+    (await read()).runs[0].steps.map((s) => s.title),
+    ["Export totals"],
+  );
+});
+test("Agent focus · specialists give different read-only answers alongside a pending proposal", async (t) => {
+  const { create, agents, read, run, tasks } = await agentProject(t);
+  await create("Research portable storage", {
+    description:
+      "Questions: Which formats can we read?\nExpected: Open a 2GB file",
+  });
+  await memoryResult(agents(run));
+  for (const [index, pattern] of [
+    [2, /Which formats can we read/],
+    [4, /Acceptance check · Open a 2GB file/],
+    [7, /Target · Open a 2GB file/],
+  ] as const) {
+    const body = fromTemplate(index);
+    const { id } = await memoryResult<{ id: string }>(
+      agents({
+        op: "agent",
+        version: 0,
+        body: { ...body, name: "Specialist " + index },
+      }),
+    );
+    await memoryResult(agents({ ...run, agentId: id, analyze: true }));
+    const answer = (await read()).runs[0];
+    assert.equal(answer.analysis?.specialty, body.specialty);
+    assert.match(answer.summary.join(" "), pattern);
+    assert.equal(answer.state, "Suggested");
+    assert.equal(
+      (await agents({ op: "decide", runId: answer.id, approve: true })).status,
+      409,
+    );
+  }
+  await memoryResult(agents({ ...run, analyze: true }));
+  assert.equal(
+    (await read()).runs.filter((r) => r.state === "Pending").length,
+    1,
+  );
+  assert.equal((await tasks()).length, 1);
+});
+test("Agent focus · local model questions honor scope, privacy, usage and advice-only output", async (t) => {
+  const seen: string[] = [];
+  const provider = fixtureModel((request) => {
+    seen.push(JSON.stringify(request));
+    return {
+      summary: ["Check a disconnected client."],
+      ...(seen.length > 1
+        ? {
+            steps: [
+              { phase: "Work", title: "Unexpected", description: "Do this" },
+            ],
+          }
+        : {}),
+    };
+  });
+  const { agents, run, create, tasks, read } = await agentProject(t, provider);
+  await create("Offline sync", { owner: "Private name" });
+  await create("Unrelated task");
+  await memoryResult(agents(aiSettings));
+  await memoryResult(agents(run));
+  const ask = {
+    ...run,
+    op: "generate",
+    settingsRevision: 1,
+    ask: "Which case is missing?",
+    direction: "Offline use only",
+  };
+  assert.equal((await agents({ ...ask, ask: "  " })).status, 400);
+  assert.equal(
+    (await agents({ ...ask, direction: "a".repeat(601) })).status,
+    400,
+  );
+  await memoryResult(agents(ask));
+  assert.match(seen[0], /My question about the task:.*Which case is missing/);
+  assert.match(seen[0], /Offline use only/);
+  assert.match(seen[0], /Delivery plan/);
+  assert.doesNotMatch(seen[0], /Private name|Unrelated task|\{task\}/);
+  const answer = (await read()).runs[0];
+  assert.equal(answer.state, "Suggested");
+  assert.deepEqual(answer.analysis, {
+    specialty: "Planner",
+    question: ask.ask,
+  });
+  assert.deepEqual(answer.steps, []);
+  assert.equal((await agents(ask)).status, 502);
+  assert.equal((await agents(ask)).status, 429);
+  assert.equal((await read()).runs.length, 2);
+  assert.equal((await tasks()).length, 2);
+});
+
+test("Agent focus · model plans reject generic wrappers and existing children", async (t) => {
+  const titles = ["Implement Billing", "Email receipts"];
+  const { agents, create, run, read } = await agentProject(
+    t,
+    fixtureModel(() => ({
+      summary: ["Proposed steps"],
+      steps: [
+        {
+          title: titles.shift(),
+          phase: "Work",
+          description: "Document the billing field.",
+          example: "Invoice total = 10",
+          doneWhen: "Invoice matches the receipt.",
+        },
+      ],
+    })),
+  );
+  await create("Billing");
+  await create("Email receipts", { parentId: 1 });
+  await memoryResult(agents(aiSettings));
+  for (let i = 0; i < 2; i++) {
+    const response = await agents({
+      ...run,
+      op: "generate",
+      settingsRevision: 1,
+    });
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /repeated/);
+  }
+  assert.equal((await read()).runs.length, 0);
+});
+test("Agent focus · a broad claim in a concept needs evidence before implementation", async (t) => {
+  const { agents, create, run, read } = await agentProject(t);
+  await create("Portable archive", {
+    description: "Save a copy on a removable drive with zero downtime.",
+  });
+  await memoryResult(agents(run));
+  const plan = (await read()).runs[0];
+  assert.match(plan.steps[0].title, /zero downtime.*Portable archive/);
+  assert.match(plan.steps.at(-1)!.title, /evidence.*zero downtime/);
+  assert.ok(plan.steps.every((s) => !s.title.startsWith("Implement ")));
+});
+
+test("Agent detail · parent-aware planning preserves pending alternatives, checks the relationship and revalidates approval", async (t) => {
+  const { agents, create, run, read, call, tasks } = await agentProject(t);
+  await create("Travel library", {
+    description:
+      "People can read and search with zero downtime and no tracking.",
+  });
+  await create("Research offline access", {
+    parentId: 1,
+    description: "Explore a library we can design.",
+  });
+  const child = { ...run, taskId: 2 };
+  await memoryResult(agents(child));
+  const scoped = { ...child, parentRevision: 1 };
+  assert.equal((await agents({ ...run, parentRevision: 1 })).status, 409);
+  assert.equal((await agents({ ...scoped, parentRevision: 2 })).status, 409);
+  await memoryResult(agents(scoped));
+  const [plan, original] = (await read()).runs;
+  assert.equal(original.state, "Pending");
+  assert.equal(original.parentContext, undefined);
+  assert.equal(plan.parentContext?.id, 1);
+  assert.equal(plan.steps.length, 3);
+  assert.match(plan.steps[0].title, /read and search/);
+  assert.match(plan.steps[1].title, /no tracking/);
+  assert.match(plan.steps[2].title, /zero downtime/);
+  assert.ok(
+    plan.steps.every(
+      (s) =>
+        s.description.includes("Draft · ") &&
+        s.description.includes("Done when · "),
+    ),
+  );
+  assert.equal((await agents(scoped)).status, 409);
+  await memoryResult(
+    call(
+      "tasks/1",
+      {
+        revision: 1,
+        description: "People can read while offline without an account.",
+      },
+      "PATCH",
+    ),
+  );
+  assert.deepEqual(
+    (await read()).runs.map((r) => r.stale),
+    [true, false],
+  );
+  assert.equal(
+    (await agents({ op: "decide", runId: plan.id, approve: true })).status,
+    409,
+  );
+  await memoryResult(agents({ ...scoped, parentRevision: 2 }));
+  const fresh = (await read()).runs[0];
+  assert.equal(fresh.steps.length, 2);
+  await memoryResult(agents({ op: "decide", runId: fresh.id, approve: true }));
+  assert.deepEqual(
+    (await tasks()).slice(2).map((t) => t.description),
+    fresh.steps.map((s) => s.description),
+  );
+});
+test("Agent detail · local questions use the active parent only when selected and keep unrelated fields private", async (t) => {
+  const seen: string[] = [];
+  const { agents, create, run, read, tasks } = await agentProject(
+    t,
+    fixtureModel((request) => {
+      seen.push(JSON.stringify(request));
+      if (seen.length === 1) return { summary: ["Choose a storage limit."] };
+      return {
+        summary: ["Scope and constraints"],
+        steps: [
+          "Which files can users download locally?",
+          "What must work without a network?",
+        ].map((description, i) => ({
+          phase: "Work",
+          title: "Record offline decision " + i,
+          description,
+          example: "Sample offline file " + i,
+          doneWhen: "Record the selected behavior " + i,
+        })),
+      };
+    }),
+  );
+  await create("Trip documents", {
+    description: "Users can download locally without a network.",
+    owner: "Hidden owner",
+  });
+  await create("Research storage", { parentId: 1 });
+  await create("Unrelated archive", { parentId: 1 });
+  await memoryResult(agents(aiSettings));
+  const args = { ...run, taskId: 2, op: "generate", settingsRevision: 1 };
+  await memoryResult(agents({ ...args, ask: "Which decision is next?" }));
+  assert.doesNotMatch(seen[0], /Trip documents/);
+  await memoryResult(agents({ ...args, parentRevision: 1 }));
+  assert.match(seen[1], /Trip documents/);
+  assert.doesNotMatch(seen[1], /Unrelated archive|Hidden owner/);
+  const proposal = (await read()).runs[0];
+  assert.equal(proposal.steps.length, 2);
+  assert.match(
+    proposal.steps[1].description,
+    /What must work without a network\?/,
+  );
+  assert.equal((await tasks()).length, 3);
+});
+test("Agent detail · direct model drafts require a usable example and distinct completion criteria", async (t) => {
+  const step = {
+    phase: "Work",
+    title: "Preserve currency",
+    description: "Export a decimal currency amount.",
+    example: "A charge of $3.25 exports as 3.25.",
+    doneWhen: "The amount survives a CSV round trip.",
+  };
+  let n = 0;
+  const { agents, create, run, read } = await agentProject(
+    t,
+    fixtureModel(() => ({
+      summary: ["Currency check"],
+      steps:
+        ++n === 1
+          ? [{ ...step, example: undefined }]
+          : n === 2
+            ? [step, { ...step, title: "Other title" }]
+            : [step],
+    })),
+  );
+  await create("Export currency");
+  await memoryResult(agents({ ...aiSettings, dailyLimit: 3 }));
+  const args = { ...run, op: "generate", settingsRevision: 1 };
+  for (let i = 0; i < 2; i++) assert.equal((await agents(args)).status, 502);
+  await memoryResult(agents(args));
+  const plans = (await read()).runs;
+  assert.equal(plans.length, 1);
+  assert.ok(plans[0].steps[0].description.includes(step.example));
+  assert.ok(plans[0].steps[0].description.includes(step.doneWhen));
+});
+
+test("Agent revisions · rewrite previews use unsaved text, selected parent and active children without saving", async (t) => {
+  let seen = "";
+  const { agents, create, run, read, tasks, call } = await agentProject(
+    t,
+    fixtureModel((request) => {
+      seen = JSON.stringify(request);
+      return {
+        title: "Restore filters",
+        description: "Keep the region filter across a reload.",
+        example: "Choose West, then reload.",
+        doneWhen: "West remains selected.",
+      };
+    }),
+  );
+  await create("Reports", {
+    description: "Keep state",
+    owner: "Private admin",
+  });
+  await create("Broken list", { description: "Old text", parentId: 1 });
+  await create("Remember columns", {
+    description: "Restore hidden rows",
+    parentId: 2,
+  });
+  await create("Unrelated data", { parentId: 1 });
+  await memoryResult(agents(aiSettings));
+  const initial = await tasks();
+  const args = {
+    ...run,
+    taskId: 2,
+    op: "generate",
+    settingsRevision: 1,
+    parentRevision: 1,
+    children: [{ id: 3, revision: 1 }],
+    rewrite: { title: "Restore view", description: "Region not saved" },
+    direction: "Check West",
+  };
+  for (const id of [1, 2, 4, 100]) {
+    assert.equal(
+      (await agents({ ...args, children: [{ id, revision: 1 }] })).status,
+      409,
+    );
+  }
+  assert.equal((await agents({ ...args, ask: "Anything?" })).status, 400);
+  assert.equal(
+    (await agents({ ...args, children: [...args.children, ...args.children] }))
+      .status,
+    409,
+  );
+  assert.equal((await read()).ai.used, 0);
+  const { preview } = await memoryResult<{
+    preview: { title: string; description: string };
+  }>(agents(args));
+  assert.match(seen, /Keep state/);
+  assert.match(seen, /Restore hidden rows/);
+  assert.match(seen, /Region not saved/);
+  assert.match(seen, /Check West/);
+  assert.doesNotMatch(seen, /Private admin|Unrelated data|Old text/);
+  assert.equal(preview.title, "Restore filters");
+  assert.match(preview.description, /West remains selected/);
+  assert.deepEqual(await tasks(), initial);
+  assert.equal((await read()).runs.length, 0);
+  assert.equal((await read()).ai.used, 1);
+  await memoryResult(
+    call("tasks/3", { revision: 1, title: "Changed" }, "PATCH"),
+  );
+  assert.equal((await agents(args)).status, 409);
+  await memoryResult(
+    agents({ ...args, parentRevision: undefined, children: undefined }),
+  );
+  assert.doesNotMatch(seen, /Keep state|Restore hidden rows/);
+});
+test("Agent revisions · retry a pending proposal with feedback, preserve it and invalidate competing approvals", async (t) => {
+  let seen = "";
+  const { agents, create, run, read, tasks } = await agentProject(
+    t,
+    fixtureModel((request) => {
+      seen = JSON.stringify(request);
+      return {
+        summary: ["Preserve settings"],
+        steps: [
+          {
+            phase: "Work",
+            title: "Restore region",
+            description: "Keep the region filter across a reload.",
+            example: "Choose West, then reload.",
+            doneWhen: "West remains selected.",
+          },
+        ],
+      };
+    }),
+  );
+  await create("Reports");
+  await create("Fix filters", { parentId: 1 });
+  await create("Fix sorting", { parentId: 2 });
+  await memoryResult(agents(aiSettings));
+  const old = await memoryResult<{ id: number }>(
+    agents({ ...run, taskId: 2, parentRevision: 1 }),
+  );
+  const args = {
+    ...run,
+    taskId: 2,
+    op: "generate",
+    settingsRevision: 1,
+    retryOf: old.id,
+    direction: "Focus on region",
+    parentRevision: 1,
+    children: [{ id: 3, revision: 1 }],
+  };
+  assert.equal((await agents({ ...args, direction: undefined })).status, 400);
+  assert.equal((await agents({ ...args, retryOf: 2000 })).status, 409);
+  assert.equal(
+    (await agents({ ...args, parentRevision: undefined })).status,
+    409,
+  );
+  assert.equal(
+    (await agents({ ...args, taskId: 3, children: undefined })).status,
+    409,
+  );
+  const next = await memoryResult<{ id: number }>(agents(args));
+  assert.match(seen, /Focus on region/);
+  assert.match(seen, /Define success for Fix filters/);
+  assert.match(seen, /Fix sorting/);
+  const versions = (await read()).runs;
+  assert.equal(versions[0].revisedFrom, old.id);
+  assert.equal(versions[0].subtaskCount, 1);
+  assert.deepEqual(
+    versions.map((v) => v.state),
+    ["Pending", "Superseded"],
+  );
+  assert.equal(versions[1].supersededBy, next.id);
+  assert.deepEqual(versions[0].supersedes, [old.id]);
+  assert.equal(
+    (await agents({ op: "decide", runId: old.id, approve: true })).status,
+    409,
+  );
+  assert.equal((await tasks()).length, 3);
+  await memoryResult(agents({ op: "decide", runId: next.id, approve: true }));
+  assert.equal(
+    (await agents({ op: "decide", runId: old.id, approve: true })).status,
+    409,
+  );
+  assert.equal((await tasks()).length, 4);
+});
+
+const releaseStages = [
+  "1. Write inventory specification. Record expected file names. Deliverable: manifest.",
+  "2. Design importer. Map identifiers to columns. Depends on stage 1.",
+  "3. Draft migration checklist. In parallel with stage 2. Include backups.",
+  "4. Import staging data. Depends on stages 2 and 3. Record mismatches.",
+  "5. Review permissions. Record a decision before publication.",
+  "6. Release inventory. Done when: exports match the reviewed manifest.",
+];
+const releaseDescription = [
+  "Research inventory access. Users can import records with no downtime and no tracking.",
+  ...releaseStages,
+].join("\n\n");
+
+test("Stage planning · preserve six stages, link branches, reconcile children and retain worker identity", async (t) => {
+  const { agents, run, create, tasks, read } = await agentProject(t);
+  await create("Research importer", { description: releaseDescription });
+  await create("1. Write inventory specification and list expectations", {
+    parentId: 1,
+    description: "Retain this note",
+    priority: "High",
+  });
+  await create("2. Design importer", { parentId: 1 });
+  await create("3. Draft migration checklist", { parentId: 1 });
+  await create("4. Import staging data", { parentId: 1 });
+  await create("5. Review permissions", { parentId: 1 });
+  await create("6. Release inventory", { parentId: 1 });
+  const original = await tasks();
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  const plan = (await read()).runs[0];
+  assert.equal(plan.steps.length, 6);
+  assert.deepEqual(
+    plan.steps.map((s) => s.needs),
+    [[], [0], [0], [1, 2], [3], [4]],
+  );
+  assert.equal(plan.selfReview?.reviewer, "Reviewer");
+  assert.match(plan.selfReview!.coverage, /6 stages/);
+  assert.equal(plan.selfReview?.links, 6);
+  assert.deepEqual(
+    plan.steps.map((s) => s.target?.id),
+    [2, 3, 4, 5, 6, 7],
+  );
+  assert.ok(
+    plan.steps.every(
+      (s) =>
+        s.description.includes("Deliverable · ") &&
+        s.description.includes("Done when · "),
+    ),
+  );
+  assert.deepEqual(await tasks(), original);
+  const applied = await memoryResult<{ created: number[]; updated: number[] }>(
+    agents({ op: "decide", runId: id, approve: true }),
+  );
+  assert.deepEqual(applied.created, []);
+  assert.deepEqual(applied.updated, [2, 3, 4, 5, 6, 7]);
+  const after = await tasks();
+  assert.equal(after.length, 7);
+  assert.match(after[1].description, /Retain this note/);
+  assert.equal(after[1].priority, "High");
+  assert.equal(after[1].stage, original[1].stage);
+  assert.deepEqual(after[4].dependencies, [3, 4]);
+  assert.equal(
+    (await agents({ op: "decide", runId: id, approve: true })).status,
+    409,
+  );
+  assert.deepEqual(
+    (await read()).runs[0].decision?.targets,
+    [2, 3, 4, 5, 6, 7],
+  );
+  await memoryResult(agents(run));
+  assert.equal((await read()).runs[0].state, "Suggested");
+  assert.deepEqual(await tasks(), after);
+});
+test("Stage planning · mixed plans reuse completed work, add missing steps and keep the correct approved step links", async (t) => {
+  const { agents, run, create, tasks, read } = await agentProject(t);
+  await create("Inventory", { description: releaseDescription });
+  await create("1. Write inventory specification", {
+    parentId: 1,
+    stage: "Done",
+    description: "Signed off.",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  assert.equal((await read()).runs[0].steps[0].target?.action, "Keep");
+  const applied = await memoryResult<{ created: number[] }>(
+    agents({ op: "decide", runId: id, approve: true }),
+  );
+  assert.deepEqual(applied.created, [3, 4, 5, 6, 7]);
+  const current = await tasks();
+  assert.equal(current[1].revision, 1);
+  assert.deepEqual(current[2].dependencies, [2]);
+  assert.deepEqual(current[4].dependencies, [3, 4]);
+  const approved = (await read()).runs[0];
+  assert.deepEqual(approved.decision?.targets, [2, 3, 4, 5, 6, 7]);
+  assert.equal(
+    workerGraph(approved, [], []).nodes.find((n) => n.id === "step-1")?.taskId,
+    3,
+  );
+});
+test("Stage planning · conflicts, cycles, duplicate ordinals and stale edits never partly update a project", async (t) => {
+  const { agents, run, create, tasks, read, call } = await agentProject(t);
+  await create("Inventory", { description: releaseDescription });
+  await create("1. Write inventory specification", { parentId: 1 });
+  await create("2. Design importer", { parentId: 1 });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  await memoryResult(
+    call("tasks/2", { revision: 1, dependencies: [3] }, "PATCH"),
+  );
+  assert.equal(
+    (await agents({ op: "decide", runId: id, approve: true })).status,
+    409,
+  );
+  const original = await tasks();
+  const conflict = await agents(run);
+  assert.equal(conflict.status, 409);
+  assert.match(await conflict.text(), /cycle/i);
+  assert.equal((await read()).runs[0].state, "Superseded");
+  assert.deepEqual(await tasks(), original);
+  await create("2. Design importer for duplicate", { parentId: 1 });
+  assert.equal((await agents(run)).status, 409);
+  assert.equal((await tasks()).length, 4);
+  await create("Bad refs", {
+    description: "1. Start. Depends on stage 2.\n2. Stop.",
+  });
+  assert.equal((await agents({ ...run, taskId: 5 })).status, 400);
+});
+test("Stage planning · model enriches each source stage, preserves corrections and blocks missing stages", async (t) => {
+  let seen = "",
+    n = 0;
+  const provider = fixtureModel((req) => {
+    seen = JSON.stringify(req);
+    return {
+      stages: releaseStages.slice(0, ++n === 1 ? 5 : 6).map((_, i) => ({
+        number: i + 1,
+        deliverable: "Inventory artifact " + (i + 1),
+        doneWhen:
+          "Confirm the inventory record " + (i + 1) + " matches the sample.",
+      })),
+    };
+  });
+  const { create, agents, run, read, tasks } = await agentProject(t, provider);
+  await create("Research inventory", { description: releaseDescription });
+  await memoryResult(agents(aiSettings));
+  const input = {
+    ...run,
+    op: "generate",
+    settingsRevision: 1,
+    direction: "1. Preserve the numbered stages\n2. Give testable results.",
+  };
+  assert.equal((await agents(input)).status, 502);
+  assert.equal((await read()).runs.length, 0);
+  await memoryResult(agents(input));
+  const plan = (await read()).runs[0];
+  assert.match(seen, /Preserve the numbered stages/);
+  assert.doesNotMatch(seen, /exactly one short question|Give 1.5 steps/);
+  assert.equal(plan.steps.length, 6);
+  assert.match(plan.steps[3].description, /Record mismatches/);
+  assert.match(plan.steps[3].description, /Inventory artifact 4/);
+  assert.deepEqual(plan.steps[3].needs, [1, 2]);
+  assert.equal((await tasks()).length, 1);
+});
+test("Stage planning · directed model plans use explicit dependencies instead of phase-wide barriers", async (t) => {
+  const provider = fixtureModel(() => ({
+    summary: ["Import plan"],
+    steps: [[], [], [1], [2, 3]].map((after, i) => ({
+      phase: "Work",
+      title: "Import " + i,
+      description: "Import region " + i,
+      example: "Sample office " + i,
+      doneWhen: "Confirmed record " + i,
+      after,
+    })),
+  }));
+  const { create, agents, run, read } = await agentProject(t, provider);
+  await create("Load offices", {
+    description: "Research tools. Users can import offices without tracking.",
+  });
+  await memoryResult(agents(aiSettings));
+  await memoryResult(
+    agents({
+      ...run,
+      op: "generate",
+      settingsRevision: 1,
+      direction: "Create actionable assignments, not questions.",
+    }),
+  );
+  assert.deepEqual(
+    (await read()).runs[0].steps.map((s) => s.needs),
+    [[], [], [0], [1, 2]],
+  );
+});
+
+test("Stage planning · replace approved details while preserving manual notes", async (t) => {
+  const { create, agents, run, call, tasks, read } = await agentProject(t);
+  await create("Importer", { description: releaseDescription });
+  await create("1. Write inventory specification", {
+    parentId: 1,
+    description: "Private manual note.",
+  });
+  const first = await memoryResult<{ id: number }>(agents(run));
+  await memoryResult(agents({ op: "decide", runId: first.id, approve: true }));
+  await memoryResult(
+    call(
+      "tasks/1",
+      {
+        revision: 1,
+        description: releaseDescription.replace("manifest.", "file register."),
+      },
+      "PATCH",
+    ),
+  );
+  const next = await memoryResult<{ id: number }>(
+    agents({ ...run, revision: 2 }),
+  );
+  const [pending, original] = (await read()).runs;
+  assert.equal(original.state, "Approved");
+  assert.equal(pending.steps[0].target?.action, "Update");
+  assert.doesNotMatch(JSON.stringify(pending.steps), /Private manual/);
+  assert.equal(pending.steps[1].target?.action, "Keep");
+  await memoryResult(agents({ op: "decide", runId: next.id, approve: true }));
+  const children = await tasks();
+  assert.equal(children.length, 7);
+  assert.match(
+    children[1].description,
+    /^Private manual note\.[\s\S]*file register/,
+  );
+  assert.doesNotMatch(children[1].description, /manifest/);
+});
+test("Stage planning · draft from a manual answer once and retain the answer as advice", async (t) => {
+  let seen = "";
+  const provider = fixtureModel((request) => {
+    seen = JSON.stringify(request);
+    return seen.includes("Check a disconnected client.")
+      ? {
+          summary: ["Offline"],
+          steps: [
+            {
+              title: "Replay offline queue on reconnect",
+              phase: "Verify",
+              description: "Check the offline queue.",
+              example: "Save a record while offline.",
+              doneWhen: "The queue empties on reconnect.",
+            },
+          ],
+        }
+      : { summary: ["Check a disconnected client."] };
+  });
+  const { agents, run, create, read, tasks } = await agentProject(t, provider);
+  await create("Offline sync");
+  await memoryResult(agents(aiSettings));
+  const request = { ...run, op: "generate", settingsRevision: 1 };
+  const answer = await memoryResult<{ id: number }>(
+    agents({ ...request, ask: "Which case is missing?" }),
+  );
+  const draft = {
+    ...request,
+    retryOf: answer.id,
+    direction: "Use this answer for a test plan.",
+  };
+  await memoryResult(agents(draft));
+  assert.match(seen, /Which case is missing/);
+  assert.match(seen, /Check a disconnected client/);
+  assert.match(seen, /Use answer as the starting point/);
+  const [pending, advice] = (await read()).runs;
+  assert.equal(pending.answerFrom, answer.id);
+  assert.equal(pending.state, "Pending");
+  assert.equal(advice.state, "Suggested");
+  assert.equal((await agents(draft)).status, 409);
+  assert.equal((await tasks()).length, 1);
+});
+test("Stage planning · reject unsafe matches and completed gates with unfinished prerequisites", async (t) => {
+  const { create, agents, run } = await agentProject(t);
+  await create("Settings", {
+    description: "1. Review payment settings\n2. Release",
+  });
+  await create("1. Review privacy settings", { parentId: 1 });
+  assert.equal((await agents(run)).status, 409);
+  await create("Release", { description: releaseDescription });
+  await create("5. Review permissions", { parentId: 3, stage: "Done" });
+  assert.equal((await agents({ ...run, taskId: 3 })).status, 409);
+});
+test("Stage planning · an edited scheduled task receives a replacement and nested lists stay in their stage", async (t) => {
+  const { a, create, agents, read, call } = await agentProject(t);
+  const body = {
+    ...fromTemplate(0),
+    onCreate: true,
+    everyHours: 1,
+    cooldown: 5,
+    dailyLimit: 2,
+  };
+  const clock = Date.now();
+  await memoryResult(agents({ op: "agent", id: "planner", version: 1, body }));
+  await create("Import", {
+    description:
+      "1. Create CSV. Deliverable: items.csv.\nAcceptance criteria:\n  1. Valid header\n  2. No empty rows\n2. Verify import",
+  });
+  const [plan] = (await read()).runs;
+  assert.equal(plan.steps.length, 2);
+  assert.match(plan.steps[0].description, /Deliverable · items\.csv/);
+  await memoryResult(
+    call("tasks/1", { revision: 1, title: "Revised import" }, "PATCH"),
+  );
+  const advance = t.mock.method(Date, "now", () => clock + 3700000);
+  try {
+    a.tickAgents();
+  } finally {
+    advance.mock.restore();
+  }
+  const [replacement, old] = (await read()).runs;
+  assert.equal(replacement.state, "Pending");
+  assert.equal(old.state, "Superseded");
+  assert.equal(old.supersededBy, replacement.id);
+});
+
+test("Stage planning · retry preserves pending work on failure and supersedes it on a successful no-change result", async (t) => {
+  let attempt = 0;
+  const provider = fixtureModel(() => {
+    attempt++;
+    return {
+      stages: [1, 2].slice(0, attempt === 3 ? 1 : 2).map((number) => ({
+        number,
+        deliverable:
+          (attempt === 2 ? "Revised" : "Original") + " record " + number,
+        doneWhen: "The sample matches column " + number + ".",
+      })),
+    };
+  });
+  const { create, agents, run, tasks, read } = await agentProject(t, provider);
+  await create("Columns", {
+    description: "1. Document amount\n2. Validate total",
+  });
+  await memoryResult(agents({ ...aiSettings, dailyLimit: 4 }));
+  const request = { ...run, op: "generate", settingsRevision: 1 };
+  const first = await memoryResult<{ id: number }>(agents(request));
+  await memoryResult(agents({ op: "decide", runId: first.id, approve: true }));
+  const before = await tasks();
+  const second = await memoryResult<{ id: number }>(agents(request));
+  const retry = {
+    ...request,
+    retryOf: second.id,
+    direction: "Use the original records.",
+  };
+  assert.equal((await agents(retry)).status, 502);
+  assert.equal((await read()).runs[0].state, "Pending");
+  const last = await memoryResult<{ id: number }>(agents(retry));
+  const [advice, old] = (await read()).runs;
+  assert.equal(advice.state, "Suggested");
+  assert.equal(old.state, "Superseded");
+  assert.equal(old.supersededBy, last.id);
+  assert.equal(
+    (await agents({ op: "decide", runId: second.id, approve: true })).status,
+    409,
+  );
+  assert.deepEqual(await tasks(), before);
 });

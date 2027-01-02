@@ -20,11 +20,31 @@ flowchart LR
 
 The two checks can run in parallel. Review depends on both. Relay skips the checked item. Approval adds four Backlog subtasks with native dependency links. The graph describes work for people to perform. No code runs on their behalf.
 
+## Numbered plans
+
+The built-in Planner recognizes two to twenty consecutive top-level stages starting at 1. Put a shared goal and exclusions above the list. Indent any nested numbered examples. Keep numbered requirements under a separate `Requirements:` heading. An explicit task outline takes precedence over numbered feedback. Edit the task to change its stages.
+
+```md
+1. List the export fields. Deliverable: fields.csv.
+2. Map the importer columns. Depends on stage 1.
+3. Prepare the rollback checklist. In parallel with stage 2.
+4. Review the mapping and checklist. Depends on stages 2 and 3.
+5. Publish the importer. Done when: the exported fields match the approved mapping.
+```
+
+By default each stage waits for all open branches. Use `Independent.` for a new branch without prerequisites. Explicit references must point backward. A stage after a review waits for that review. Local rules extract named outputs and checks or propose a record of the work. Ollama can fill in distinct artifacts and completion checks. Relay constructs the graph itself and rejects missing or repeated model results. Unstructured direct Ollama plans can specify earlier prerequisites per step. Legacy results without explicit links retain phase ordering.
+
+The local Reviewer checks coverage, links and completion markers before a plan appears. It flags unquoted requirements and unchanged work for inspection. This costs no model attempt and cannot verify evidence, factual accuracy or safety. Manual peer review is still available.
+
+Relay matches active children locally using normalized titles or corroborated stage numbers. Ambiguous matches, team restrictions, dependency conflicts and completed gates with unfinished prerequisites block the proposal. Including a child in a model request controls which context leaves Relay. It does not authorize changes. Approval requires Run agents and Create tasks, plus Edit tasks for updates. Review the proposed updates and open the linked tasks to inspect notes, existing dependencies and completed work. Updates retain manual notes, workflow state, existing links and ownership. Relay replaces an earlier generated block only if it still matches the approved text at the end of the description. Only new subtasks receive new worker origins.
+
+Regeneration creates a new proposal. The old version stays readable and cannot be approved once superseded. A failed retry leaves the original intact. Editing the task or linked work invalidates pending approvals. Current proposals using different parent context can coexist until one changes the work.
+
 ## How the three models work together
 
 1. **Events select when to run.** A manual request, a directly created top-level task or a due schedule can start a run. Automatic rules filter tasks before routing them. The dispatcher runs inside the local server. Each successful run records the initiating event, routing, output and any later decision.
 2. **The hierarchy controls the route.** Each project has a root supervisor. Add a supervisor from the library and set another agent's **Reports to** field to delegate within the project. Up to four tiers including the root and selected agent are allowed. Cycles, unknown supervisors and conflicting team scopes are rejected. A team scope requires a matching team on the task. The optional organization supervisor is a named workspace policy above this route. Supervisors enforce limits and scope. They do not start independent model conversations.
-3. **The graph describes which steps depend on each other.** The local planner groups selected skills into Prepare, Work and Verify. Each step depends on every step in the preceding nonempty phase. Steps within a phase are independent. Implementation expands unchecked Markdown lines. Edges may only point to earlier steps. Plans over 20 steps are rejected intact.
+3. **The graph describes which steps depend on each other.** For plans without an explicit outline the local planner groups selected skills into Prepare, Work and Verify. Each step depends on every step in the preceding nonempty phase. Steps within a phase are independent. Implementation expands unchecked Markdown lines. Edges may only point to earlier steps. Plans over 20 steps are rejected intact.
 
 The [shared definitions](../src/agents.ts) describe levels, skills, templates and routes. [The service](../server/agents.ts) handles authority, scheduling, storage and approval. [The planner](../server/planner.ts) transforms task context into advice or steps. [The review screen](../src/agent-panel.tsx) displays the stored result.
 

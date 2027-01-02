@@ -10,6 +10,12 @@ import {
 } from "./ai";
 import type { Context } from "./directory";
 import { Invalid } from "./identity";
+import {
+  stageSource,
+  stageResult,
+  stageInstructions,
+  stageFormat,
+} from "./stage-model";
 import { phases, type CloudBudget, type Preview } from "../src/agents";
 
 const model = "gpt-5-mini-2025-08-07";
@@ -47,6 +53,7 @@ export function openAIConfig(
 }
 
 function body(input: ModelInput) {
+  const source = stageSource(input);
   const string = { type: "string" };
   const summary = { type: "array", items: string };
   const steps = {
@@ -73,7 +80,9 @@ function body(input: ModelInput) {
     model,
     store: false,
     service_tier: "default",
-    instructions: instructions(input.planning),
+    instructions: source
+      ? stageInstructions(source)
+      : instructions(input.planning, !!input.focus),
     input: JSON.stringify(input),
     reasoning: { effort: "minimal" },
     max_output_tokens: maxOutput,
@@ -82,7 +91,7 @@ function body(input: ModelInput) {
         type: "json_schema",
         name: "relay_draft",
         strict: true,
-        schema,
+        schema: source ? z.toJSONSchema(stageFormat) : schema,
       },
     },
   });
@@ -227,7 +236,9 @@ export function cloudProvider(db: Database.Database, config?: OpenAIConfig) {
       );
     try {
       return {
-        ...decode(messages[0].data.content[0].text, input.planning),
+        ...(stageSource(input)
+          ? stageResult(stageSource(input)!, messages[0].data.content[0].text)
+          : decode(messages[0].data.content[0].text, input.planning)),
         usage: {
           provider: "OpenAI",
           model,

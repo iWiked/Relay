@@ -279,7 +279,10 @@ export function AgentMap({
   const [id, choose] = useState(run ? "source" : agentId);
   useLayoutEffect(() => {
     if (!focusStep || run?.id !== focusStep.run) return;
-    const index = run.decision?.created.indexOf(focusStep.task) ?? -1;
+    const index =
+      (run.decision?.targets ?? run.decision?.created)?.indexOf(
+        focusStep.task,
+      ) ?? -1;
     if (index >= 0) choose("step-" + index);
   }, [focusStep, run?.id]);
   const node = graph.nodes.find((n) => n.id === id) ?? graph.nodes[0];

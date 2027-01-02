@@ -37,7 +37,7 @@ const binding = `FROM agent_runs r
   JOIN tasks t ON t.id=w.taskId AND t.projectId=r.projectId AND t.state='Active'
     AND json_extract(t.fields,'$.parentId')=p.id`;
 const approved = `r.projectId=@pid AND r.state='Approved'
-  AND json_extract(r.decision,'$.created['||w.step||']')=w.taskId`;
+  AND COALESCE(json_extract(r.decision,'$.targets['||w.step||']'),json_extract(r.decision,'$.created['||w.step||']'))=w.taskId`;
 
 export function visibleRun(db: Database.Database, pid: number, runId: number) {
   return !!db

@@ -226,9 +226,9 @@ export function workerRoutes(
    step INTEGER NOT NULL, taskId INTEGER UNIQUE REFERENCES tasks(id) ON DELETE SET NULL,
    PRIMARY KEY(runId,step));
  INSERT OR IGNORE INTO worker_steps(runId,step,taskId)
- SELECT r.id,idx.key,t.id FROM agent_runs r JOIN json_each(r.decision,'$.created') idx
+ SELECT r.id,idx.key,t.id FROM agent_runs r JOIN json_each(COALESCE(json_extract(r.decision,'$.targets'),json_extract(r.decision,'$.created'))) idx
  JOIN tasks t ON t.id=idx.value AND t.projectId=r.projectId
- WHERE r.state='Approved'
+ WHERE r.state='Approved' AND idx.value IN (SELECT value FROM json_each(r.decision,'$.created'))
  ORDER BY r.id DESC;
  `);
     }
@@ -308,14 +308,22 @@ export function workerRoutes(
   function origin(pid: number, taskId: number) {
     const row = db
       .prepare(
-        `SELECT r.id,r.taskId,r.body,w.step
+        `SELECT r.id,r.taskId,r.body,r.decision,w.step
  FROM worker_steps w JOIN agent_runs r ON r.id=w.runId
  WHERE r.projectId=? AND r.state='Approved' AND w.taskId=?`,
       )
       .get(pid, taskId) as
-      { id: number; taskId: number; body: string; step: number } | undefined;
+      | {
+          id: number;
+          taskId: number;
+          body: string;
+          decision: string;
+          step: number;
+        }
+      | undefined;
     if (!row) return;
     const step = (JSON.parse(row.body) as Run).steps[row.step];
+    const targets = JSON.parse(row.decision).targets as number[] | undefined;
     const siblings = new Map(
       db
         .prepare("SELECT step,taskId FROM worker_steps WHERE runId=?")
@@ -327,7 +335,9 @@ export function workerRoutes(
       parentId: row.taskId,
       step: row.step,
       title: step.title,
-      needs: step.needs.map((i) => siblings.get(i)),
+      needs: step.needs.map((i) =>
+        siblings.has(i) ? siblings.get(i) : targets?.[i],
+      ),
     };
   }
   function taskBlocker(pid: number, taskId: number, tasks: Map<number, Task>) {

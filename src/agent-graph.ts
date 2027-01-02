@@ -171,6 +171,9 @@ export function trace(
     detail: [
       run.events[2],
       ...run.summary,
+      ...(run.selfReview
+        ? ["Reviewer · " + run.selfReview.coverage, ...run.selfReview.warnings]
+        : []),
       ...(run.decision
         ? [
             "Plan " + run.state.toLowerCase() + " by " + run.decision.by,
@@ -188,13 +191,17 @@ export function trace(
       label: i + 1 + " · " + step.phase,
       parents: step.needs.length ? step.needs.map(stepId) : ["output"],
       detail: [step.description],
-      taskId: run.decision?.created[i],
+      taskId: (run.decision?.targets ?? run.decision?.created)?.[i],
     }),
   );
   // Results and transfers form a separate branch. They are never task prerequisites.
   const incoming = new Map<number, string>();
   for (const row of work) {
-    if (run.decision?.created[row.step] !== row.taskId) continue;
+    if (
+      (run.decision?.targets ?? run.decision?.created)?.[row.step] !==
+      row.taskId
+    )
+      continue;
     if (row.kind === "Draft review" && row.reviewTarget) {
       const { sourceId, testId } = row.reviewTarget;
       nodes.push({

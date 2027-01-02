@@ -1,5 +1,9 @@
 import { phases, type Step, type Skill, type Agent } from "../src/agents";
 import { taskFields, type Project, type Task } from "../src/model";
+import { analysis, skillSteps, taskFacts } from "./task-focus";
+import { decisions, decisionPlan } from "./decisions";
+import { focusFor } from "../src/agent-focus";
+import { outline, stageSteps, stageSummary, supportsStages } from "./stages";
 import { Invalid } from "./identity";
 
 // The local provider consumes structured skills. It has no tools, credentials or network.
@@ -17,7 +21,63 @@ export function propose(
   project: Project,
   peers: Task[],
   planning: boolean,
+  generated = false,
+  parent?: Task,
 ) {
+  const facts = taskFacts(task);
+  const points = decisions(task, parent);
+  const role = focusFor(agent).specialty;
+  if (role === "Planner" && supportsStages(agent)) {
+    const stages = outline(task.description);
+    if (stages.length) {
+      const summary = stageSummary(stages, task.description);
+      if (parent)
+        summary.push(
+          "Parent request · " +
+            (parent.description || parent.title).slice(0, 600),
+        );
+      if (agent.instructions)
+        summary.push("Agent instructions · " + agent.instructions);
+      if (!planning)
+        summary.push(
+          ...stages.map(
+            (s) =>
+              s.title +
+              " · " +
+              (s.needs.length
+                ? "After " + s.needs.map((n) => n + 1).join(", ")
+                : "Ready to start"),
+          ),
+        );
+      return { steps: planning ? stageSteps(stages) : ([] as Step[]), summary };
+    }
+  }
+  if (!planning) {
+    const summary = analysis(agent, skills, task, peers, facts);
+    if (
+      points.length &&
+      ["Planner", "Researcher", "Reviewer", "Analyst"].includes(role)
+    ) {
+      const details = points.map((p) =>
+        role === "Planner"
+          ? p.title
+          : role === "Researcher"
+            ? p.question
+            : role === "Reviewer"
+              ? "Pass condition for “" + p.phrase + "” · " + p.done
+              : p.draft,
+      );
+      if (role !== "Planner")
+        summary.splice(0, role === "Researcher" || role === "Analyst" ? 2 : 1);
+      summary.unshift(...details);
+    }
+    if (parent)
+      summary.push(
+        "Parent request · " +
+          (parent.description || parent.title).slice(0, 600),
+      );
+    return { steps: [] as Step[], summary };
+  }
   const blocked = peers.filter(
     (t) =>
       task.dependencies.includes(t.id) &&
@@ -27,6 +87,49 @@ export function propose(
   const children = peers.filter(
     (t) => t.parentId === task.id && t.state === "Active",
   );
+  const existing = new Set(children.map((c) => c.title.toLowerCase()));
+  const newWork = facts.work.filter(
+    (title) => !existing.has(title.slice(0, 180).toLowerCase()),
+  );
+  const extending =
+    newWork.length < facts.work.length && agent.skills.includes("deliver");
+  if (extending) facts.work = newWork;
+  function advice() {
+    return {
+      steps: [] as Step[],
+      summary: [
+        "This task is already part of a plan. Add new work items or ask the agent a specific question to avoid repeating the plan.",
+        ...analysis(agent, skills, task, peers, facts),
+      ],
+    };
+  }
+  if (
+    (generated || extending) &&
+    !newWork.length &&
+    !facts.checks.length &&
+    !facts.questions.length &&
+    !facts.actual
+  )
+    return advice();
+  if (
+    points.length &&
+    role === "Planner" &&
+    agent.skills.length === 3 &&
+    ["scope", "deliver", "verify"].every((s) => agent.skills.includes(s))
+  ) {
+    const plan = decisionPlan(points);
+    plan.steps = plan.steps.filter(
+      (step) => !existing.has(step.title.toLowerCase()),
+    );
+    if (!plan.steps.length) return advice();
+    if (blocked.length)
+      plan.summary.push(
+        "Resolve blockers first · " + blocked.map((t) => t.key).join(", "),
+      );
+    if (agent.instructions)
+      plan.summary.push("Agent instructions · " + agent.instructions);
+    return plan;
+  }
   const summary: string[] = [];
   if (!task.description)
     summary.push("Add acceptance criteria to the description.");
@@ -41,7 +144,10 @@ export function propose(
       children.length +
         " active subtasks already exist. Check for overlapping work.",
     );
-  const checklist = unchecked(task.description);
+  if (facts.claims.length)
+    summary.unshift(
+      "Treat these as unverified claims · " + facts.claims.join(", "),
+    );
   const steps: Step[] = [];
   let needs: number[] = [];
   for (const phase of phases) {
@@ -51,30 +157,25 @@ export function propose(
       if (!skill)
         throw new Invalid("This agent references an unavailable skill.", 409);
       if (skill.phase !== phase) continue;
-      const titles =
-        skill.id === "deliver" && checklist.length
-          ? checklist
-          : [skill.step.replaceAll("{task}", () => task.title)];
-      if (!planning) {
-        summary.push(
-          skill.name +
-            " · " +
-            (skill.id === "deliver" && checklist.length
-              ? "Check " + checklist.length + " remaining checklist items."
-              : skill.description),
-        );
+      if (
+        extending &&
+        (id === "scope" || (id === "deliver" && !newWork.length))
+      )
         continue;
-      }
-      if (steps.length + titles.length > 20)
+      const items = skillSteps(skill, task, facts, agent.skills).filter(
+        (item) => !existing.has(item.title.slice(0, 180).toLowerCase()),
+      );
+      if (steps.length + items.length > 20)
         throw new Invalid(
           "This plan exceeds 20 steps. Split the parent checklist into smaller tasks.",
         );
-      for (const title of titles) {
+      for (const { title, detail } of items) {
         const description = [
-          skill.id === "deliver"
-            ? "Complete this work and record evidence for review."
-            : skill.description,
+          detail,
           title.length > 180 ? title : "",
+          parent &&
+            "Parent request · " +
+              (parent.description || parent.title).slice(0, 600),
           project.goal && "Project goal · " + project.goal,
           agent.instructions,
         ]
@@ -86,7 +187,7 @@ export function propose(
     }
     if (wave.length) needs = wave;
   }
-  if (!planning && agent.instructions) summary.push(agent.instructions);
+  if (!steps.length) return advice();
   if (!summary.length)
     summary.push(
       "Review this proposal against the parent task before approving.",
