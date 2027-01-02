@@ -1,3 +1,5 @@
+import { repositoryService } from "./repositories";
+import type { GitHub } from "./github";
 import express, { type ErrorRequestHandler } from "express";
 import Database from "better-sqlite3";
 import { z } from "zod";
@@ -42,6 +44,7 @@ export async function workspace(
   modelProvider = ollama(),
   cloud?: OpenAIConfig,
   runner?: import("./runner").Runner,
+  github?: GitHub,
 ) {
   const local = new URL(config.baseURL);
   if (
@@ -605,6 +608,14 @@ export async function workspace(
       throw new Invalid("Project not found", 404);
     check(c, action, pid);
   }
+  const repositories = repositoryService(
+    app,
+    db,
+    config.baseURL,
+    actor,
+    spaces,
+    github,
+  );
   const agents = agentService(app, db, {
     provider: modelProvider,
     runner,
@@ -773,8 +784,10 @@ export async function workspace(
     app,
     auth,
     spaces,
+    tickRepositories: repositories.tick,
     tickAgents: agents.tick,
     close: () => {
+      repositories.stop();
       agents.stop();
       spaces.stop();
       db.close();

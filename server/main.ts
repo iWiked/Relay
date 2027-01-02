@@ -1,3 +1,4 @@
+import { githubApp } from "./github";
 import { localRunner } from "./runner";
 import express from "express";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -62,6 +63,7 @@ const store = await workspace(
         process.env.RELAY_FIXTURE_IMAGE,
         process.env.RELAY_FIXTURE_PROFILE,
       ),
+  testing ? undefined : githubApp(process.env),
 );
 if (testing) {
   seed(store);

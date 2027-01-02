@@ -3208,3 +3208,74 @@ test("Workspace loads editors on demand and handles a missing chunk", async ({
   await expect(dialog).toBeHidden();
   await expect(create).toBeVisible();
 });
+
+test("Repository library · setup guidance and on-demand source preview on mobile", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Repositories", exact: true }).click();
+  const library = page.getByRole("dialog", { name: "Repository library" });
+  await expect(library.getByText("GitHub App setup required")).toBeVisible();
+  await page.keyboard.press("Escape");
+  const sha = "a".repeat(40);
+  const allow = { allow: true, reason: "Owner", steps: [] };
+  let approval = "";
+  await page.route("**/api/repositories*", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const cmd = request.postDataJSON();
+      expect(cmd.sha).toBe(sha);
+      if (cmd.op === "file")
+        return route.fulfill({
+          json: { sha, content: "<strong>read only</strong>" },
+        });
+      expect(cmd.op).toBe("agent");
+      approval = cmd.enabled ? cmd.sha : "";
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({
+      json: {
+        configured: true,
+        authorized: true,
+        linked: true,
+        interval: 900000,
+        items: [
+          {
+            id: 7,
+            revision: 3,
+            accessible: true,
+            name: "demo/desk",
+            private: true,
+            role: "Primary",
+            branch: "main",
+            sha,
+            synced: Date.now(),
+            approved: approval,
+            rights: {
+              readCode: allow,
+              manageRepository: allow,
+              grantAgentAccess: allow,
+            },
+          },
+        ],
+      },
+    });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Project repositories" }).click();
+  await expect(library.getByText("demo/desk")).toBeVisible();
+  await library.getByLabel("File at this commit").fill("README.md");
+  await library.getByRole("button", { name: "View file" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "README.md" }).locator("pre"),
+  ).toHaveText("<strong>read only</strong>");
+  await page.keyboard.press("Escape");
+  page.once("dialog", (d) => d.accept());
+  await library.getByRole("button", { name: "Approve this commit" }).click();
+  await expect(library.getByText(/Approved for this commit/)).toBeVisible();
+  await library.getByRole("button", { name: "Revoke approval" }).click();
+  await expect(library.getByText(/Agent access is off/)).toBeVisible();
+  expect(await library.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+});

@@ -1,5 +1,17 @@
 import { z } from "zod";
+export const repositoryActions = [
+  "viewRepository",
+  "readCode",
+  "connectRepository",
+  "manageRepository",
+  "grantAgentAccess",
+  "createBranches",
+  "createPullRequests",
+  "approveChanges",
+] as const;
+export type RepositoryAction = (typeof repositoryActions)[number];
 export const actions = [
+  ...repositoryActions,
   "view",
   "createProjects",
   "editProjects",
@@ -150,6 +162,10 @@ const builtins: Record<string, readonly Action[]> = {
   Owner: actions,
   Administrator: actions,
   Manager: [
+    "viewRepository",
+    "readCode",
+    "manageRepository",
+    "grantAgentAccess",
     "view",
     "createProjects",
     "editProjects",
@@ -163,6 +179,8 @@ const builtins: Record<string, readonly Action[]> = {
     "manageAgents",
   ],
   Member: [
+    "viewRepository",
+    "readCode",
     "view",
     "createTasks",
     "editTasks",
@@ -171,7 +189,7 @@ const builtins: Record<string, readonly Action[]> = {
     "attach",
     "runAgents",
   ],
-  Viewer: ["view"],
+  Viewer: ["view", "viewRepository"],
   Guest: ["view"],
 };
 function rule(o: Org, role: string, action: Action) {
@@ -187,13 +205,22 @@ export function inspect(
   projectId?: string,
 ): Decision {
   // These actions operate on the organization even when inspecting a project.
-  if (projectId && ["createProjects", "invite", "manageTeams"].includes(action))
+  if (
+    projectId &&
+    ["createProjects", "invite", "manageTeams", "connectRepository"].includes(
+      action,
+    )
+  )
     return inspect(o, m, action);
   const p = projectId ? o.projects[projectId] : undefined;
   const steps: string[] = [];
   const deny = (reason: string) => ({ allow: false, reason, steps });
   if (m.state !== "Active") return deny("Inactive membership");
   if (projectId && !p) return deny("Unknown project");
+  if (
+    ["createBranches", "createPullRequests", "approveChanges"].includes(action)
+  )
+    return deny("GitHub writes are disabled in Phase 5.1");
   if (isOwner(m)) return { allow: true, reason: "Organization owner", steps };
   const teams = o.teams.filter((t) => t.users.includes(m.id));
   const inGroup = (ids: string[]) =>

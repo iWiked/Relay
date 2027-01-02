@@ -120,6 +120,8 @@ Use the [worker queue](docs/phase-4.5.1.md) to save a model or VM step for fresh
 
 The [worker activity API](docs/phase-4.6.1.md) provides read-only execution history, plan overlap and performance metrics for queued jobs. Open [Agents → Activity](docs/phase-4.6.2.md) for timelines and job details. The [job inspector](docs/phase-4.6.3.md) explains failed executions, test verdicts and current recovery requirements. [Queue timing](docs/phase-4.6.4.md) separates pauses, schedules, prerequisites, matched previews, estimated contention and unknown time.
 
+Open **Repositories** in the sidebar for the [Phase 5.1 GitHub repository library](docs/phase-5.1.md). Connect a read-only GitHub App, assign primary and additional repositories, inspect permissions and preview a file at a specific commit. Repository access is optional and separate from GitHub sign-in.
+
 See the [Phase 4 audit and performance measurements](docs/phase-4-audit.md) for queue, client loading and optional VM profile changes.
 
 ## Verify locally

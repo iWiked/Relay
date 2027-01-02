@@ -1,0 +1,85 @@
+.repositoryPanel,
+.repoFile {
+  overflow: auto;
+}
+.repoBody,
+.repositoryPanel article,
+.repoHealth,
+.repositoryPanel form,
+.repositoryPanel section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.repositoryPanel .repoRow,
+.repoActions,
+.repositoryPanel h3,
+.repoCommit {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.repositoryPanel .repoRow {
+  align-items: flex-end;
+}
+.repoRow label {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.repositoryPanel article,
+.repoHealth {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.repoHealth {
+  background: #f7f6ff;
+}
+.repositoryPanel h3,
+.repositoryPanel p {
+  margin: 0;
+  line-height: 1.55;
+}
+.repositoryPanel p,
+.repositoryPanel summary {
+  font-size: 13px;
+  color: var(--muted);
+}
+.repositoryPanel summary {
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--brand);
+}
+.repositoryPanel [role="alert"] {
+  color: #ab3737;
+}
+.repositoryPanel details[open] summary {
+  margin-bottom: 12px;
+}
+.repositoryPanel .outline,
+.repositoryPanel .primary {
+  width: fit-content;
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 34px;
+  overflow-wrap: anywhere;
+}
+.repoFile pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+@media (max-width: 560px) {
+  .repositoryPanel {
+    padding: 14px;
+  }
+  .repoHealth,
+  .repositoryPanel article {
+    padding: 12px;
+  }
+  .repoRow label {
+    flex-basis: 100%;
+  }
+}

@@ -1,6 +1,6 @@
 import { Gate, Account, type Panel } from "./account";
 import { type Session, type Management, request } from "./session";
-import { Building2, ChevronsUpDown } from "lucide-react";
+import { Building2, ChevronsUpDown, BookMarked } from "lucide-react";
 import "./access.css";
 import {
   Component,
@@ -35,6 +35,7 @@ import type { Change, Edit } from "./editor";
 
 import { ProjectEntry, tabs } from "./project-menu";
 
+const Repositories = lazy(() => import("./repository-library"));
 const Agents = lazy(() =>
   import("./agent-panel").then((m) => ({ default: m.Agents })),
 );
@@ -96,6 +97,9 @@ async function load(space: number) {
 }
 function App({ s }: { s: Session }) {
   const { space, profile } = s;
+  const [repositoryProject, librarian] = useState<number | undefined>(() =>
+    location.hash.startsWith("#repositories") ? 0 : undefined,
+  );
   const [org, setOrg] = useState(s.org);
   const personal = org.kind === "Personal";
   const [panel, show] = useState<Panel | "Organization" | undefined>(() =>
@@ -365,6 +369,10 @@ function App({ s }: { s: Session }) {
                 <SquareCheckBig />
                 My tasks
               </button>
+              <button onClick={() => librarian(0)}>
+                <BookMarked />
+                Repositories
+              </button>
               {!!data.projects.some((p) => favorites.has(p.id)) && (
                 <>
                   <h4>Starred</h4>
@@ -479,6 +487,14 @@ function App({ s }: { s: Session }) {
                   />
                 </button>
                 <button
+                  className="icon"
+                  title="Project repositories"
+                  aria-label="Project repositories"
+                  onClick={() => librarian(project.id)}
+                >
+                  <BookMarked />
+                </button>
+                <button
                   className="icon settings"
                   disabled={
                     !data.permissions[project.id].includes("editProjects")
@@ -591,6 +607,19 @@ function App({ s }: { s: Session }) {
           )}
         </div>
       </main>
+      {repositoryProject !== undefined && (
+        <Feature close={() => librarian(undefined)}>
+          <Repositories
+            s={{ ...s, org }}
+            data={data}
+            initial={repositoryProject}
+            close={() => {
+              librarian(undefined);
+              history.replaceState(null, "", "/");
+            }}
+          />
+        </Feature>
+      )}
       {panel &&
         (panel === "Organization" ? (
           <Feature close={closePanel}>

@@ -975,6 +975,11 @@ export function Administration({ s, data, close }: Props) {
                     {options(projects)}
                   </select>
                 </label>
+                <p>
+                  Repository decisions here show inherited permissions. Open the
+                  repository library to check your repository restrictions and
+                  GitHub access.
+                </p>
                 {decisions.map((d) => (
                   <details key={d.action}>
                     <summary>

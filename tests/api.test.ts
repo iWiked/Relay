@@ -46,6 +46,7 @@ async function start(
   modelProvider?: ModelProvider,
   cloud?: OpenAIConfig,
   runner?: Runner,
+  github?: import("../server/github").GitHub,
 ) {
   let link = "";
   const outer = express();
@@ -55,7 +56,7 @@ async function start(
   if (!addr || typeof addr === "string") throw Error("Expected TCP port");
   const port = addr.port;
   const origin = "http://127.0.0.1:" + port;
-  const { app, close, tickAgents } = await workspace(
+  const { app, close, tickAgents, tickRepositories } = await workspace(
     path,
     {
       baseURL: origin,
@@ -71,6 +72,7 @@ async function start(
     modelProvider,
     cloud,
     runner,
+    github,
   );
   outer.use(app);
   const base = "http://127.0.0.1:" + port + "/api/";
@@ -115,6 +117,7 @@ async function start(
   }
   return {
     request,
+    tickRepositories,
     tickAgents,
     cookie,
     base,
@@ -10989,4 +10992,330 @@ test("Activity waits · a rejected preview observes a reopened prerequisite befo
   const { waits } = await diagnosis(p.call, ref.id);
   assert.equal(waits.times.blocked, 600);
   assert.equal(waits.unknown, 100);
+});
+async function repositoryFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-repos-")),
+    file = join(dir, "db");
+  const repos = [
+    { installation: 421, github: 18, name: "demo/private-app" },
+    { installation: 421, github: 19, name: "demo/ui" },
+  ];
+  const fake = {
+    admin: true,
+    sha: "a".repeat(40),
+    reachable: true,
+    files: 0,
+    syncs: 0,
+    fail: false,
+    onRead: () => {},
+    permissions: "read",
+  };
+  const github: import("../server/github").GitHub = {
+    installUrl: "https://github.com/apps/test",
+    interval: 300000,
+    authorize: (_, state) =>
+      "https://github.com/login/oauth/authorize?state=" + state,
+    exchange: async (_, code) => ({
+      account: code,
+      token: "session-secret-" + code,
+      expires: Date.now() + 60000,
+    }),
+    list: async () => (fake.reachable ? repos : []),
+    admin: async () => fake.admin,
+    sync: async (r) => {
+      fake.syncs++;
+      if (fake.fail) throw Error("private-failure");
+      return {
+        name: r.name,
+        private: true,
+        branch: "main",
+        sha: fake.sha,
+        permissions: fake.permissions,
+      };
+    },
+    file: async () => {
+      fake.files++;
+      fake.onRead();
+      return "private-text-needle";
+    },
+    validateHook: (_, sig) => sig === "verified",
+  };
+  const a = await start(
+    file,
+    false,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    github,
+  );
+  const db = new Database(file);
+  t.after(() => {
+    a.stop();
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  const { id } = await (
+    await a.request("organizations", { name: "Studio", kind: "Standard" })
+  ).json();
+  const owner = client(a, a.cookie, id);
+  const { id: project } = await (
+    await owner("projects", { name: "Desk" })
+  ).json();
+  const call = (cmd: object) => owner("repositories", cmd);
+  const read = async (user = owner, pid = project) =>
+    memoryResult<import("../src/repositories").Library>(
+      user("repositories" + (pid ? "?project=" + pid : "")),
+    );
+  function link(email: string, githubId: string) {
+    db.prepare(
+      "INSERT INTO account(id,providerId,accountId,userId,createdAt,updatedAt) SELECT ?,'github',?,id,createdAt,updatedAt FROM user WHERE email=?",
+    ).run(randomUUID(), githubId, email);
+  }
+  async function begin(who = owner) {
+    const { url } = await memoryResult<{ url: string }>(
+      who("repositories", { op: "authorize" }),
+    );
+    const state = new URL(url).searchParams.get("state");
+    return (code: string, cookie = a.cookie) =>
+      fetch(
+        a.origin + "/github/relay/callback?state=" + state + "&code=" + code,
+        { headers: { cookie }, redirect: "manual" },
+      ).then((r) => r.headers.get("location"));
+  }
+  async function authorize() {
+    link(a.credentials.email, "101");
+    assert.equal(await (await begin())("101"), "/#repositories");
+  }
+  const connect = (n = 0) =>
+    call({ op: "connect", github: repos[n].github, installation: 421 });
+  async function ready() {
+    await authorize();
+    assert.equal((await connect()).status, 200);
+    const r = (await read()).items[0];
+    assert.equal(
+      (
+        await call({
+          id: r.id,
+          revision: r.revision,
+          op: "link",
+          project,
+          role: "Primary",
+        })
+      ).status,
+      200,
+    );
+    const repo = (await read()).items[0];
+    return { id: repo.id, revision: repo.revision, project, sha: repo.sha };
+  }
+  return {
+    a,
+    fake,
+    db,
+    id,
+    project,
+    read,
+    owner,
+    call,
+    link,
+    begin,
+    authorize,
+    ready,
+    connect,
+  };
+}
+
+test("Repositories · linked identity, one-use consent and session isolation", async (t) => {
+  const { a, call, begin, link, read, owner } = await repositoryFixture(t);
+  assert.equal((await call({ op: "authorize" })).status, 403);
+  link(a.credentials.email, "101");
+  const start = await begin();
+  assert.equal(await start("102"), "/#repositories-error");
+  assert.equal(await start("101"), "/#repositories-error");
+  assert.equal((await read()).authorized, false);
+  assert.equal(await (await begin())("101"), "/#repositories");
+  assert.equal((await read()).authorized, true);
+  assert.equal((await read(client(a, a.cookie), 0)).authorized, false);
+  const view = await (await owner("repositories")).text();
+  assert.doesNotMatch(view, /session-secret/);
+  assert.equal((await call({ op: "forget" })).status, 200);
+  assert.equal((await read()).authorized, false);
+});
+test("Repositories · admin enrollment, scoped links, primary replacement, stale revisions and disconnect", async (t) => {
+  const { authorize, call, connect, project, fake, read, db, a } =
+    await repositoryFixture(t);
+  await authorize();
+  fake.admin = false;
+  assert.equal((await connect()).status, 403);
+  fake.admin = true;
+  assert.equal(
+    (await call({ op: "connect", installation: 999, github: 18 })).status,
+    403,
+  );
+  assert.equal((await connect()).status, 200);
+  assert.equal((await connect()).status, 409);
+  assert.equal((await connect(1)).status, 200);
+  const rel = (id: number, revision: number, role: string) =>
+    call({ op: "link", id, revision, role, project });
+  assert.equal((await rel(1, 1, "Additional")).status, 400);
+  assert.equal((await rel(1, 1, "Primary")).status, 200);
+  assert.equal((await rel(1, 1, "Unlinked")).status, 409);
+  assert.equal((await rel(2, 1, "Additional")).status, 200);
+  assert.equal(
+    (await call({ op: "disconnect", id: 1, revision: 2 })).status,
+    409,
+  );
+  assert.equal((await rel(2, 2, "Primary")).status, 200);
+  const items = (await read()).items;
+  assert.deepEqual(
+    items.map((r) => r.role),
+    ["Additional", "Primary"],
+  );
+  for (const key of [
+    "approveChanges",
+    "createBranches",
+    "createPullRequests",
+  ] as const)
+    assert.equal(items[0].rights[key].allow, false);
+  assert.equal(
+    (await a.request("repositories", { op: "disconnect", id: 1, revision: 3 }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (await call({ op: "disconnect", id: 1, revision: 3 })).status,
+    200,
+  );
+  assert.equal((await read()).items.length, 1);
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+});
+test("Repositories · signed wake-ups, polling, stale agent approvals and failed sync", async (t) => {
+  const { ready, call, read, fake, a, db } = await repositoryFixture(t);
+  const target = await ready();
+  assert.equal(
+    (await call({ ...target, op: "agent", enabled: true })).status,
+    200,
+  );
+  fake.sha = "b".repeat(40);
+  const deliver = (signature: string) =>
+    fetch(a.origin + "/github/relay/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": signature,
+      },
+      body: JSON.stringify({
+        installation: { id: 421 },
+        repository: { id: 18 },
+      }),
+    });
+  assert.equal((await deliver("bad")).status, 403);
+  await a.tickRepositories();
+  assert.equal(fake.syncs, 1);
+  assert.equal((await deliver("verified")).status, 202);
+  await a.tickRepositories();
+  assert.equal(fake.syncs, 2);
+  const r = (await read()).items[0];
+  assert.equal(r.approved, target.sha);
+  assert.equal(r.sha, fake.sha);
+  assert.equal(
+    (
+      await call({
+        ...target,
+        op: "file",
+        revision: r.revision,
+        path: "README.md",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(fake.files, 0);
+  db.exec("UPDATE repositories SET due=1");
+  fake.fail = true;
+  await a.tickRepositories();
+  const state = (await read()).items[0];
+  assert.equal(state.approved, "");
+  assert.match(state.error, /unavailable/);
+  assert.doesNotMatch(state.error, /private-failure/);
+  fake.fail = false;
+  fake.permissions = "updated";
+  assert.equal(
+    (await call({ id: state.id, revision: state.revision, op: "refresh" }))
+      .status,
+    200,
+  );
+  assert.equal((await read()).items[0].changed, true);
+});
+test("Repositories · code remains transient and authorization is rechecked after a file read", async (t) => {
+  const { ready, call, fake, db, read } = await repositoryFixture(t);
+  const target = await ready();
+  const cmd = { ...target, op: "file", path: "src/view.ts" };
+  assert.equal((await call({ ...cmd, path: "../.env" })).status, 400);
+  assert.equal((await call({ ...cmd, path: "raw.ts?ref=main" })).status, 400);
+  assert.equal((await (await call(cmd)).json()).content, "private-text-needle");
+  assert.doesNotMatch(
+    JSON.stringify(db.prepare("SELECT * FROM repositories").all()) +
+      JSON.stringify(db.prepare("SELECT * FROM audit").all()),
+    /private-text-needle|session-secret|src\/view/,
+  );
+  fake.onRead = () => {
+    fake.reachable = false;
+  };
+  assert.equal((await call(cmd)).status, 403);
+  assert.doesNotMatch(
+    JSON.stringify(await read()),
+    /demo\/private-app|private-text-needle/,
+  );
+  assert.equal((await call(cmd)).status, 403);
+  assert.equal(fake.files, 2);
+});
+test("Repositories · owners can restrict administrators and grant access back to a member", async (t) => {
+  const { a, ready, call, id, owner, link, begin, read, project } =
+    await repositoryFixture(t);
+  const target = await ready();
+  const email = "admin@example.org",
+    cookie = await account(a, email),
+    other = client(a, cookie, id);
+  assert.equal(
+    (await owner("manage", { op: "invite", email, role: "Administrator" }))
+      .status,
+    200,
+  );
+  const me = await (await other("me")).json();
+  assert.equal(
+    (await other("join", { id, invite: me.invitations[0].invite })).status,
+    200,
+  );
+  link(email, "102");
+  assert.equal(await (await begin(other))("102", cookie), "/#repositories");
+  assert.equal((await read(other)).items.length, 1);
+  const access = {
+    op: "access",
+    id: target.id,
+    revision: target.revision,
+    restricted: true,
+    grants: [],
+  };
+  assert.equal((await other("repositories", access)).status, 403);
+  assert.equal((await call(access)).status, 200);
+  assert.equal((await read(other)).items.length, 0);
+  assert.doesNotMatch(JSON.stringify(await read(other)), /demo\/private-app/);
+  assert.equal(
+    (
+      await other("repositories", {
+        op: "link",
+        id: target.id,
+        revision: 3,
+        project,
+        role: "Unlinked",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await call({ ...access, revision: 3, grants: ["member:" + me.user.id] }))
+      .status,
+    200,
+  );
+  assert.equal((await read(other)).items.length, 1);
 });
