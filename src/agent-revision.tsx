@@ -1,3 +1,4 @@
+import { assumptionsFor } from "./plan-content";
 import { useEffect, useState } from "react";
 import {
   effective,
@@ -272,6 +273,7 @@ export function TaskRevision({
   );
 }
 export function PlanRevision({
+  critique,
   panel,
   run,
   task,
@@ -282,17 +284,37 @@ export function PlanRevision({
 }: Omit<Props, "space"> & {
   panel: AgentPanel;
   run: Run;
+  critique: (input: object) => Promise<string[] | undefined>;
   save: (input: object) => Promise<void>;
 }) {
   const [show, toggle] = useState(false);
   const [direction, correct] = useState("");
   const [excluded, setExcluded] = useState<number[]>([]);
+  const [findings, display] = useState<string[]>();
+  const [checking, check] = useState(false);
+  const [edits, edit] = useState<Record<number, string>>({});
+  const assumptions =
+    run.assumptions ??
+    (run.steps.length
+      ? assumptionsFor(
+          task,
+          tasks.find((t) => t.id === run.parentContext?.id),
+          undefined,
+          run.steps,
+          !!run.usage,
+        )
+      : []);
+  const scopeEdits = Object.entries(edits)
+    .map(([index, text]) => ({ index: Number(index), text: text.trim() }))
+    .filter((x) => x.text !== assumptions[x.index]?.text);
   const agent = panel.agents.find((a) => a.id === run.agentId);
   const fromAnswer = run.state === "Suggested" && !!run.analysis?.question;
   if (
     !agent ||
     effective(agent, panel) !== 2 ||
-    (!fromAnswer && (run.state !== "Pending" || !run.steps.length)) ||
+    (!fromAnswer &&
+      ((run.state !== "Pending" && run.state !== "Approved") ||
+        !run.steps.length)) ||
     run.notes?.length ||
     task.stage === "Done" ||
     task.state !== "Active"
@@ -300,19 +322,83 @@ export function PlanRevision({
     return null;
   if (!show)
     return (
-      <button
-        className="outline"
-        disabled={busy}
-        onClick={() => {
-          if (fromAnswer)
-            correct(
-              "Turn this answer into concrete tasks with deliverables and completion checks. Preserve the current task requirements.",
-            );
-          toggle(true);
-        }}
-      >
-        {fromAnswer ? "Draft plan from answer" : "Regenerate plan"}
-      </button>
+      <>
+        {!fromAnswer &&
+          run.state === "Pending" &&
+          !run.stale &&
+          panel.ai.model && (
+            <div className="agentFocus">
+              <strong>Independent plan review</strong>
+              <small>
+                One separate {panel.ai.model} attempt. Sends the task, project
+                goal, plan and assumptions
+                {run.parentContext ? " plus the included parent" : ""} to local
+                Ollama. Advisory only. Cannot establish safety. Findings stay
+                here until you leave.
+              </small>
+              <button
+                className="outline"
+                disabled={
+                  busy || checking || panel.ai.used >= panel.ai.dailyLimit
+                }
+                onClick={async () => {
+                  check(true);
+                  display(undefined);
+                  try {
+                    display(
+                      await critique({
+                        op: "generate",
+                        agentId: agent.id,
+                        version: agent.version,
+                        taskId: task.id,
+                        revision: task.revision,
+                        parentRevision: run.parentContext?.revision,
+                        settingsRevision: panel.ai.revision,
+                        critiqueOf: run.id,
+                      }),
+                    );
+                  } finally {
+                    check(false);
+                  }
+                }}
+              >
+                {checking ? "Reviewing…" : "Review with Ollama"}
+              </button>
+              {findings?.map((line, i) => (
+                <div key={i}>
+                  <p>{line}</p>
+                  <button
+                    className="text"
+                    disabled={busy}
+                    onClick={() => {
+                      correct(line);
+                      toggle(true);
+                    }}
+                  >
+                    Revise with finding {i + 1}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        <button
+          className="outline"
+          disabled={busy}
+          onClick={() => {
+            if (fromAnswer)
+              correct(
+                "Turn this answer into concrete tasks with deliverables and completion checks. Preserve the current task requirements.",
+              );
+            toggle(true);
+          }}
+        >
+          {fromAnswer
+            ? "Draft plan from answer"
+            : run.state === "Approved"
+              ? "Draft new version"
+              : "Regenerate plan"}
+        </button>
+      </>
     );
   const context = related(task, tasks, agent, panel, org);
   const refs = references(context, excluded);
@@ -321,8 +407,55 @@ export function PlanRevision({
       <strong>
         {fromAnswer ? "Use answer" : "Revise plan"} #{run.id}
       </strong>
+      {!!assumptions.length && (
+        <>
+          {assumptions.map((a, i) => (
+            <label key={i}>
+              Assumption {i + 1} · {a.source}
+              <input
+                disabled={busy}
+                value={edits[i] ?? a.text}
+                maxLength={500}
+                onChange={(e) => edit({ ...edits, [i]: e.target.value })}
+              />
+            </label>
+          ))}
+          <small>
+            Corrections apply to the next proposal only. Original task and
+            parent text stay unchanged. Local rules use the original parent
+            selection and ignore model feedback.
+          </small>
+          <button
+            className="outline"
+            disabled={
+              busy ||
+              !scopeEdits.length ||
+              scopeEdits.some((e) => !e.text) ||
+              scopeEdits.length > 20 ||
+              !!(run.parentContext && !refs.parentRevision)
+            }
+            onClick={() =>
+              save({
+                op: "run",
+                agentId: agent.id,
+                version: agent.version,
+                taskId: task.id,
+                revision: task.revision,
+                parentRevision: run.parentContext
+                  ? refs.parentRevision
+                  : undefined,
+                revisionOf: { retryOf: run.id, scopeEdits },
+              })
+            }
+          >
+            Revise scope with local rules
+          </button>
+        </>
+      )}
       {!panel.ai.model ? (
-        <small>Choose an Ollama model in AI settings first.</small>
+        <small>
+          Choose an Ollama model in AI settings for model-assisted revisions.
+        </small>
       ) : (
         <>
           <small>
@@ -350,6 +483,23 @@ export function PlanRevision({
               placeholder="Which assumptions were wrong? Give an example of the result you need."
             />
           </label>
+          {findings?.map((line, i) => (
+            <button
+              key={i}
+              className="text"
+              title={line}
+              disabled={
+                busy ||
+                direction.includes(line) ||
+                direction.length + 1 + line.length > 600
+              }
+              onClick={() =>
+                correct([direction, line].filter(Boolean).join("\n"))
+              }
+            >
+              Add finding {i + 1} · {line.slice(0, 65)}
+            </button>
+          ))}
           {run.parentContext && !refs.parentRevision && (
             <small>
               Include the original parent to revise a plan based on its content.
@@ -359,7 +509,9 @@ export function PlanRevision({
             className="primary"
             disabled={
               busy ||
-              !direction.trim() ||
+              (!direction.trim() && !scopeEdits.length) ||
+              scopeEdits.some((e) => !e.text) ||
+              scopeEdits.length > 20 ||
               !!(run.parentContext && !refs.parentRevision) ||
               panel.ai.used >= panel.ai.dailyLimit
             }
@@ -372,7 +524,10 @@ export function PlanRevision({
                 revision: task.revision,
                 ...refs,
                 settingsRevision: panel.ai.revision,
-                direction: direction.trim(),
+                direction:
+                  direction.trim() ||
+                  "Apply the revised planning scope and revisit all affected outcomes.",
+                scopeEdits: scopeEdits.length ? scopeEdits : undefined,
                 retryOf: run.id,
               })
             }

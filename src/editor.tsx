@@ -19,7 +19,8 @@ import {
   type Project,
   type TaskFields,
 } from "./model";
-import { Workflow, TaskActions, History } from "./task-actions";
+import { parseStage, renderStage } from "./plan-content";
+import { Workflow, TaskActions, History, ManageChildren } from "./task-actions";
 import { Modal, Status } from "./ui";
 
 export type Change = (
@@ -270,6 +271,7 @@ export function Editor({
     t ? taskFields.strip().parse(t) : { ...defaults, ...edit.initial },
   );
   const [draft, set] = useState(initial);
+  const structured = parseStage(draft.title, draft.description);
   const [workerOpen, showWorker] = useState(false);
   const [saving, setSaving] = useState(false);
   const [labels, setLabels] = useState(initial.labels.join(", "));
@@ -412,6 +414,55 @@ export function Editor({
                 {...field("description")}
               />
             </label>
+            {structured && (
+              <details className="childManager">
+                <summary>Stage fields</summary>
+                <small>
+                  The title sets the objective. Edit dependencies in Details.
+                  These fields update the description above.
+                </small>
+                {(
+                  [
+                    "instructions",
+                    "deliverable",
+                    "acceptance",
+                    "questions",
+                  ] as const
+                ).map((key) => (
+                  <label key={key}>
+                    {
+                      {
+                        instructions: "Instructions",
+                        deliverable: "Deliverable",
+                        acceptance: "Acceptance criteria",
+                        questions: "Open questions · one per line",
+                      }[key]
+                    }
+                    <textarea
+                      rows={3}
+                      disabled={!editable}
+                      value={
+                        key === "questions"
+                          ? structured.questions.join("\n")
+                          : structured[key]
+                      }
+                      onChange={(e) =>
+                        set({
+                          ...draft,
+                          description: renderStage({
+                            ...structured,
+                            [key]:
+                              key === "questions"
+                                ? e.target.value.split("\n")
+                                : e.target.value,
+                          }),
+                        })
+                      }
+                    />
+                  </label>
+                ))}
+              </details>
+            )}
             {editable && (
               <small id="task-enter" className="enterHint">
                 Enter to save · Shift+Enter for a new line
@@ -452,6 +503,15 @@ export function Editor({
                       {children.length}
                     </small>
                   </h3>
+                  {active && editable && (
+                    <ManageChildren
+                      parent={t}
+                      project={project}
+                      data={data}
+                      change={change}
+                      busy={busy}
+                    />
+                  )}
                   {children.map((c) => (
                     <button
                       className="linkRow"

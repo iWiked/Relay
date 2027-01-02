@@ -3467,3 +3467,113 @@ test("Stage planning · review updates and missing work together before approvin
     page.getByRole("button", { name: /Prepare inventory/ }).first(),
   ).toBeVisible();
 });
+
+test("Plan workflow · choose board, open created tasks and manage only a parent's children", async ({
+  page,
+}) => {
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await button("New project").click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("Board approvals");
+  await button("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Board approvals", exact: true }),
+  ).toBeVisible();
+  await button("New task").click();
+  await page.getByLabel("Title", { exact: true }).fill("Data handover");
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill(
+      "1. Audit exports. Deliverable: reports.csv.\n2. Check totals. Compare sample rows.",
+    );
+  await button("Create task").click();
+  const parent = page.getByText("Data handover", { exact: true }).first();
+  await parent.click();
+  await button("Open in Agents").click();
+  await button("Propose plan").click();
+  await page.getByLabel("New task destination").selectOption("To Do");
+  await button("Approve 2 subtasks").click();
+  await expect(page.getByRole("status")).toContainText("added to Board");
+  await button("View new tasks").click();
+  await expect(button("Show all tasks")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /BOA-\d+ 1\. Audit exports$/ }),
+  ).toBeVisible();
+  await button("Show all tasks").click();
+  await page.getByRole("button", { name: /BOA-\d+ Data handover/ }).click();
+  await page.getByText("Manage subtasks", { exact: true }).click();
+  const box = page.locator(".childManager");
+  await box.getByLabel("Select all direct subtasks").check();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await button("Review 2 selected").click();
+  await expect(box.getByLabel("Select all direct subtasks")).toBeChecked();
+  page.once("dialog", (dialog) => dialog.accept());
+  await button("Review 2 selected").click();
+  await expect(box).toContainText("Trash (2)");
+  await box.getByLabel("Subtask group").selectOption("Trash");
+  await box.getByLabel("Select all direct subtasks").check();
+  page.once("dialog", (dialog) => dialog.accept());
+  await button("Review 2 selected").click();
+  await expect(box).toContainText("Active (2)");
+});
+
+test("Plan workflow · confirm scope, critique, compare versions and approve a subset", async ({
+  page,
+}) => {
+  const btn = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await btn("New project").click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("Approval workshop");
+  await btn("Create project").click();
+  await expect(
+    page.getByRole("heading", { name: "Approval workshop", exact: true }),
+  ).toBeVisible();
+  await btn("New task").click();
+  await page.getByLabel("Title", { exact: true }).fill("Archive reports");
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill(
+      "Baseline: CSV only.\n1. Export files. Deliverable: reports.csv.\n2. Verify export.\n3. Publish files.",
+    );
+  await btn("Create task").click();
+  await page.getByText("Archive reports", { exact: true }).first().click();
+  await btn("Open in Agents").click();
+  await btn("AI settings").click();
+  await btn("Find local models").click();
+  await page
+    .getByRole("combobox", { name: "Ollama model" })
+    .selectOption("fixture:local");
+  await btn("Save AI settings").click();
+  await btn("Propose plan").click();
+  await expect(btn("Approve 3 subtasks")).toBeDisabled();
+  await btn("Review with Ollama").click();
+  await btn("Revise with finding 1").click();
+  await expect(page.getByLabel("What should change?")).toHaveValue(
+    /publication is deferred/,
+  );
+  await page.getByLabel("Assumption 1 · Task").fill("CSV and JSON");
+  await btn("Generate revised plan").click();
+  await expect(page.getByText(/Revised from plan #/)).toBeVisible();
+  await page.getByLabel("Compare with earlier plan").selectOption({ index: 1 });
+  await expect(page.getByText("Changed · Planning assumptions")).toBeVisible();
+  await page.getByLabel("Confirm these assumptions").check();
+  await page.getByLabel("Include step 2").uncheck();
+  await expect(page.getByLabel("Include step 3")).toBeDisabled();
+  await btn("Approve 1 selected change").click();
+  await expect(page.getByRole("status")).toContainText("2 skipped");
+  await expect(btn("Draft new version")).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await btn("Move to Board (1)").click();
+  await expect(btn("Move to Board (1)")).toHaveCount(0);
+  await btn("View new tasks").click();
+  await page.getByRole("button", { name: /1\. Export files$/ }).click();
+  await page.getByText("Stage fields", { exact: true }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Deliverable", exact: true }),
+  ).toHaveValue("reports.csv");
+});

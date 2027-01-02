@@ -323,7 +323,8 @@ export function workerRoutes(
       | undefined;
     if (!row) return;
     const step = (JSON.parse(row.body) as Run).steps[row.step];
-    const targets = JSON.parse(row.decision).targets as number[] | undefined;
+    const targets = JSON.parse(row.decision).targets as
+      (number | null)[] | undefined;
     const siblings = new Map(
       db
         .prepare("SELECT step,taskId FROM worker_steps WHERE runId=?")

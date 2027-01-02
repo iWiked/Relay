@@ -104,6 +104,20 @@ export function reconcile(
     seen.add(child.id);
     const retained = retainedText(child.description, prior.get(child.id));
     const replaceLength = child.description.length - retained.length;
+    if (
+      child.stage !== "Done" &&
+      !replaceLength &&
+      s.content &&
+      child.description.includes("\n\nDeliverable · ") &&
+      !child.description.includes(s.description)
+    ) {
+      throw new Invalid(
+        "The stage fields on " +
+          child.key +
+          " differ from the approved text. Reconcile the manual edits before replacing this block.",
+        409,
+      );
+    }
     return {
       ...s,
       title: child.title,

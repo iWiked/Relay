@@ -2,7 +2,18 @@ import type { Step, PlanReview } from "../src/agents";
 import type { Task } from "../src/model";
 import { taskFacts } from "./task-focus";
 import { Invalid } from "./identity";
-import { outline } from "./stages";
+import { outline, stageFields } from "./stages";
+import { renderStage } from "../src/plan-content";
+
+// Guard obvious claims in an advisory critique. This cannot verify factual
+// claims, and the review remains untrusted even when no wording matches.
+export function containsVerdict(lines: string[]) {
+  return lines.some((line) =>
+    /\b(?:safety (?:is |has been )?(?:verified|established|certified|confirmed|guaranteed)|(?:is|are|deemed|certified|completely) (?:safe|harmless)|(?:plan|design|release|product) (?:is |has been )?(?:approved|cleared)|(?:clearance|approval) (?:is |has been )?(?:issued|granted)|i (?:approve|certify|authorize)|safe (?:for|to)|zero risk)\b/i.test(
+      line,
+    ),
+  );
+}
 
 // Existing manual links can turn an acyclic proposal into a cycle. New tasks
 // have temporary negative IDs until the approval transaction allocates them.
@@ -87,8 +98,14 @@ export function reviewPlan(
     for (const [i, stage] of stages.entries()) {
       const step = steps[i];
       if (step.target?.action === "Keep") continue;
+      const fields = stageFields(stage.text);
       if (
-        !step.description.includes(stage.text) ||
+        !step.content ||
+        renderStage(step.content) !== step.description ||
+        !step.content.instructions.includes(fields.instructions) ||
+        fields.outputs.some((s) => !step.content!.deliverable.includes(s)) ||
+        fields.checks.some((s) => !step.content!.acceptance.includes(s)) ||
+        fields.questions.some((s) => !step.content!.questions.includes(s)) ||
         !step.description.includes("Deliverable · ") ||
         !step.description.includes("Done when · ") ||
         stage.needs.some((n) => !step.needs.includes(n))

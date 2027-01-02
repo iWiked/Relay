@@ -423,6 +423,7 @@ export async function workspace(
     );
   }
   const batchInput = z.strictObject({
+    parentId: revision.optional(),
     projectId: revision,
     tasks: z
       .array(z.strictObject({ id: revision, revision }))
@@ -443,7 +444,9 @@ export async function workspace(
       .optional(),
   });
   const batch = db.transaction((input: unknown, c: Context) => {
-    const { tasks, projectId, changes, action } = batchInput.parse(input);
+    const { tasks, projectId, parentId, changes, action } =
+      batchInput.parse(input);
+
     authorize(c, projectId, "editTasks");
     if (new Set(tasks.map((t) => t.id)).size !== tasks.length)
       throw new Invalid("Select each task only once.");
@@ -451,9 +454,19 @@ export async function workspace(
       action === "edit" ? !changes || !Object.keys(changes).length : !!changes
     )
       throw new Invalid("Choose fields for an edit only.");
+    if (parentId) {
+      const parent = getTask(parentId);
+      if (parent.projectId !== projectId || parent.state !== "Active")
+        throw new Invalid(
+          "Reload the parent task before managing subtasks.",
+          409,
+        );
+    }
     const selected = tasks.map((ref) => {
       const t = getTask(ref.id);
       if (t.projectId !== projectId) throw new Invalid("Task not found", 404);
+      if (parentId && t.parentId !== parentId)
+        throw new Invalid("Select direct subtasks of this parent only.", 409);
       checkRevision(ref.revision, t.revision);
       return t;
     });

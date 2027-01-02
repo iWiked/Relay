@@ -929,3 +929,36 @@
 .agentAsk label.agentParent {
   display: flex;
 }
+
+.childManager {
+  margin: 10px 0;
+  border: 1px solid var(--line, #dbe1ea);
+  padding: 10px;
+  border-radius: 8px;
+}
+.childManager summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.childManager fieldset {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+}
+.childManager label:has(input) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.childManager input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.childManager small {
+  overflow-wrap: anywhere;
+}

@@ -118,6 +118,7 @@ function App({ s }: { s: Session }) {
   const preferences = "relay." + profile.user.id + "." + space;
   const [data, setData] = useState<Workspace>();
   const [requestedPage, setPage] = useState<Page>("Board");
+  const [runFilter, filterRun] = useState<{ id: number; ids: number[] }>();
   const [agentTask, targetTask] = useState<number>();
   const [workerTrace, traceWorker] = useState<number>();
   const [projectId, setProjectId] = useState(1);
@@ -239,6 +240,7 @@ function App({ s }: { s: Session }) {
   };
   function go(target: Page, id = projectId) {
     close();
+    filterRun(undefined);
     targetTask(undefined);
     traceWorker(undefined);
     setPage(target);
@@ -546,6 +548,10 @@ function App({ s }: { s: Session }) {
           ) : page === "Agents" ? (
             <Feature>
               <Agents
+                showCreated={(id, ids) => {
+                  go("List", project.id);
+                  filterRun({ id, ids });
+                }}
                 key={
                   project.id +
                   ":" +
@@ -585,25 +591,44 @@ function App({ s }: { s: Session }) {
               />
             </>
           ) : (
-            <Tasks
-              key={projectId + page + JSON.stringify(project?.columns)}
-              data={data}
-              tasks={tasks}
-              canCreate={canTask}
-              open={open}
-              mode={page}
-              change={change}
-              busy={busy}
-              project={project}
-              create={create}
-              move={async (t, stage) => {
-                await change(
-                  "tasks/" + t.id,
-                  { revision: t.revision, stage },
-                  "PATCH",
-                );
-              }}
-            />
+            <>
+              {runFilter && page === "List" && (
+                <div className="agentRow">
+                  <strong>Active tasks created by run #{runFilter.id}</strong>
+                  <button className="text" onClick={() => filterRun(undefined)}>
+                    Show all tasks
+                  </button>
+                </div>
+              )}
+              <Tasks
+                key={
+                  projectId +
+                  page +
+                  JSON.stringify(project?.columns) +
+                  (runFilter?.id ?? "")
+                }
+                data={data}
+                tasks={
+                  runFilter && page === "List"
+                    ? tasks.filter((t) => runFilter.ids.includes(t.id))
+                    : tasks
+                }
+                canCreate={canTask}
+                open={open}
+                mode={page}
+                change={change}
+                busy={busy}
+                project={project}
+                create={create}
+                move={async (t, stage) => {
+                  await change(
+                    "tasks/" + t.id,
+                    { revision: t.revision, stage },
+                    "PATCH",
+                  );
+                }}
+              />
+            </>
           )}
         </div>
       </main>

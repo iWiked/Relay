@@ -1,3 +1,5 @@
+import { stageSource } from "./stage-model";
+import { stageSteps, stageSummary, outline } from "./stages";
 import { contextPrompt, type ModelProvider } from "./ai";
 import type { workspace } from "./api";
 import type { Stage, Task } from "../src/model";
@@ -189,6 +191,21 @@ export const fixtureModel: ModelProvider = {
   async prepare(model) {
     return {
       async generate(input) {
+        const source = stageSource(input);
+        if (source) {
+          const stages = outline(source);
+          return {
+            steps: stageSteps(
+              stages,
+              stages.map((stage) => ({
+                deliverable: "Evidence for " + stage.title,
+                doneWhen: "Record a decision on " + stage.title,
+              })),
+            ),
+            summary: stageSummary(stages, source),
+            usage: { provider: "Ollama", model },
+          };
+        }
         return {
           ...(input.rewrite
             ? {
@@ -246,9 +263,11 @@ export const fixtureModel: ModelProvider = {
             input.brief || input.exercise || input.inspection
               ? []
               : [
-                  input.question
-                    ? "Check empty results and fields that contain commas."
-                    : "Confirm the release checklist.",
+                  input.critique
+                    ? "Step 2 should record the decision even when publication is deferred."
+                    : input.question
+                      ? "Check empty results and fields that contain commas."
+                      : "Confirm the release checklist.",
                 ],
           steps: input.planning
             ? [

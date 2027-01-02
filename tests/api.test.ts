@@ -12172,3 +12172,395 @@ test("Stage planning · retry preserves pending work on failure and supersedes i
   );
   assert.deepEqual(await tasks(), before);
 });
+
+test("Plan workflow · parent bulk changes reject unrelated or stale selections and restore only selected children", async (t) => {
+  const { create, call, tasks } = await agentProject(t);
+  await create("Root");
+  await create("Child A", { parentId: 1 });
+  await create("Child B", { parentId: 1 });
+  await create("Nested", { parentId: 2 });
+  const before = await tasks();
+  const bulk = (ids: number[], action: string, revision = 1) =>
+    call("tasks/batch", {
+      projectId: 1,
+      parentId: 1,
+      action,
+      tasks: ids.map((id) => ({ id, revision })),
+    });
+  for (const wrong of [1, 4])
+    assert.equal((await bulk([2, wrong], "trash")).status, 409);
+  assert.deepEqual(await tasks(), before);
+  await memoryResult(bulk([2, 3], "archive"));
+  assert.deepEqual(
+    (await tasks()).map((t) => t.id),
+    [1, 4],
+  );
+  await memoryResult(bulk([2, 3], "restore", 2));
+  assert.equal((await bulk([2, 3], "trash")).status, 409);
+  await memoryResult(bulk([2, 3], "trash", 3));
+  assert.deepEqual(
+    (await tasks()).map((t) => t.id),
+    [1, 4],
+  );
+  await memoryResult(bulk([2, 3], "restore", 4));
+  assert.deepEqual(
+    (await tasks()).map((t) => t.id),
+    [1, 2, 3, 4],
+  );
+});
+test("Plan workflow · Board destination applies only to newly created tasks", async (t) => {
+  const { agents, create, read, run, tasks } = await agentProject(t);
+  await create("Inventory", { description: releaseDescription });
+  await create("1. Write inventory specification", {
+    parentId: 1,
+    stage: "In Progress",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  const approval = { op: "decide", runId: id, approve: true };
+  assert.equal(
+    (await agents({ ...approval, destination: "Done" })).status,
+    400,
+  );
+  await memoryResult(agents({ ...approval, destination: "To Do" }));
+  const [approved] = (await read()).runs;
+  assert.equal(approved.decision?.destination, "To Do");
+  assert.equal(approved.decision?.created.length, 5);
+  const applied = await tasks();
+  assert.equal(applied[1].stage, "In Progress");
+  assert.ok(applied.slice(2).every((x) => x.stage === "To Do"));
+});
+
+test("Plan workflow · source deliverables are canonical, decisions allow no-go and revisions confirm changed assumptions", async (t) => {
+  let seen = "";
+  const provider = fixtureModel((request) => {
+    seen = JSON.stringify(request);
+    return {
+      stages: [
+        {
+          number: 1,
+          deliverable: "Another report",
+          doneWhen: "Signed off by the project lead.",
+        },
+        {
+          number: 2,
+          deliverable: "Decision register",
+          doneWhen: "Formal clearance is granted.",
+        },
+      ],
+    };
+  });
+  const { agents, run, create, read, tasks } = await agentProject(t, provider);
+  await create("Library", { description: "Assumption: English only." });
+  await create("Transfer", {
+    parentId: 1,
+    description:
+      "Baseline: export only.\n1. List reports. Deliverable: items.csv. Open question: Include dates?\n2. Readiness gate. Make a go/no-go decision.",
+  });
+  await memoryResult(agents(aiSettings));
+  const start = { ...run, taskId: 2, parentRevision: 1 };
+  const before = await tasks();
+  const old = await memoryResult<{ id: number }>(agents(start));
+  const first = (await read()).runs[0];
+  assert.deepEqual(
+    first.assumptions?.map((a) => a.source),
+    ["Task", "Parent"],
+  );
+  const request = {
+    ...start,
+    op: "generate",
+    retryOf: old.id,
+    direction: "Use the updated scope.",
+    settingsRevision: 1,
+  };
+  assert.equal(
+    (await agents({ ...request, scopeEdits: [{ index: 5, text: "bad" }] }))
+      .status,
+    409,
+  );
+  const next = await memoryResult<{ id: number }>(
+    agents({
+      ...request,
+      scopeEdits: [{ index: 0, text: "Include import and export." }],
+    }),
+  );
+  const [plan] = (await read()).runs;
+  assert.match(seen, /Include import and export/);
+  assert.equal(plan.assumptions?.at(-1)?.source, "User");
+  assert.equal(plan.assumptions?.at(-1)?.replaces, "Baseline: export only.");
+  const [list, gate] = plan.steps;
+  assert.equal(list.description.match(/items\.csv/g)?.length, 1);
+  assert.equal(list.content?.deliverable, "items.csv");
+  assert.deepEqual(list.content?.questions, ["Include dates?"]);
+  assert.doesNotMatch(list.description, /project lead|Another report/);
+  assert.doesNotMatch(gate.description, /granted/);
+  assert.match(gate.content!.acceptance, /revise, defer or stop/);
+  const decide = { op: "decide", runId: next.id, approve: true };
+  assert.equal((await agents(decide)).status, 409);
+  assert.deepEqual(await tasks(), before);
+  await memoryResult(agents({ ...decide, confirmed: true }));
+  assert.equal((await read()).runs[0].decision?.assumptionsConfirmed, true);
+  assert.deepEqual((await tasks()).slice(0, 2), before);
+});
+
+test("Plan workflow · optional independent critique uses a separate limited local attempt and never changes a pending proposal", async (t) => {
+  let sent = "";
+  const provider = fixtureModel((request) => {
+    sent = JSON.stringify(request);
+    return {
+      summary: [
+        "Step 2 requires an undocumented signature. Record the decision instead.",
+      ],
+    };
+  });
+  const { agents, create, run, tasks, read, call } = await agentProject(
+    t,
+    provider,
+  );
+  await create("Parent", { description: "Retain the original archive" });
+  await create("Import", { parentId: 1, description: releaseDescription });
+  await create("Unrelated project information");
+  await memoryResult(agents({ ...aiSettings, dailyLimit: 1 }));
+  const { id } = await memoryResult<{ id: number }>(
+    agents({ ...run, taskId: 2, parentRevision: 1 }),
+  );
+  const request = {
+    ...run,
+    taskId: 2,
+    op: "generate",
+    settingsRevision: 1,
+    critiqueOf: id,
+    parentRevision: 1,
+  };
+  const original = await read(),
+    before = await tasks();
+  assert.equal((await agents({ ...request, ask: "Skip review" })).status, 400);
+  assert.equal(
+    (await agents({ ...request, parentRevision: undefined })).status,
+    409,
+  );
+  assert.equal((await agents({ ...request, taskId: 3 })).status, 409);
+  assert.equal((await read()).ai.used, 0);
+  const result = await memoryResult<{ findings: string[] }>(agents(request));
+  assert.match(result.findings[0], /signature/);
+  assert.match(sent, /Independently review/);
+  assert.match(sent, /Never certify safety/);
+  assert.match(sent, /Retain the original archive/);
+  assert.doesNotMatch(sent, /Unrelated project information/);
+  assert.deepEqual((await read()).runs, original.runs);
+  assert.equal((await read()).ai.used, 1);
+  assert.equal((await agents(request)).status, 429);
+  assert.deepEqual(await tasks(), before);
+  await memoryResult(
+    call("tasks/2", { revision: 1, title: "Edited import" }, "PATCH"),
+  );
+  assert.equal((await agents({ ...request, revision: 2 })).status, 409);
+});
+
+test("Plan workflow · selective approval requires prerequisite closure and preserves graph indices across gaps", async (t) => {
+  const { agents, run, tasks, read, create } = await agentProject(t);
+  await create("Transfer", {
+    description:
+      "1. Inventory records.\n2. Check access.\n3. Map columns. In parallel with stage 2.\n4. Review both branches.",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  const approval = { op: "decide", runId: id, approve: true };
+  for (const include of [[], [1], [0, 2, 3], [0, 0], [8]]) {
+    assert.ok(
+      [400, 409].includes((await agents({ ...approval, include })).status),
+    );
+    assert.equal((await tasks()).length, 1);
+  }
+  await memoryResult(agents({ ...approval, include: [0, 2] }));
+  const [record] = (await read()).runs;
+  assert.deepEqual(record.decision?.targets, [2, null, 3, null]);
+  assert.deepEqual(record.decision?.skipped, [1, 3]);
+  const graph = workerGraph(record, [], []);
+  assert.equal(graph.nodes.find((n) => n.id === "step-2")?.taskId, 3);
+  assert.equal(graph.nodes.find((n) => n.id === "step-1")?.taskId, undefined);
+  assert.deepEqual((await tasks())[2].dependencies, [2]);
+  assert.equal((await agents(approval)).status, 409);
+});
+test("Plan workflow · revise an approved plan and preserve completed work and skipped updates", async (t) => {
+  const provider = fixtureModel(() => ({
+    stages: [1, 2, 3].map((number) => ({
+      number,
+      deliverable: "New sample " + number,
+      doneWhen: "Check sample " + number + " against source.",
+    })),
+  }));
+  const { agents, run, tasks, read, create, call } = await agentProject(
+    t,
+    provider,
+  );
+  await create("Inventories", {
+    description:
+      "1. Export records.\n2. Import records.\n3. Validate importer.",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  await memoryResult(agents({ op: "decide", runId: id, approve: true }));
+  await memoryResult(call("tasks/2", { revision: 1, stage: "Done" }, "PATCH"));
+  const before = await tasks();
+  await memoryResult(agents(aiSettings));
+  const args = {
+    ...run,
+    op: "generate",
+    retryOf: id,
+    settingsRevision: 1,
+    direction: "Use concrete examples",
+  };
+  const next = await memoryResult<{ id: number }>(agents(args));
+  const [plan, original] = (await read()).runs;
+  assert.equal(original.state, "Approved");
+  assert.equal(plan.revisedFrom, id);
+  assert.equal(plan.steps[0].target?.action, "Keep");
+  assert.equal((await agents(args)).status, 409);
+  const approve = { op: "decide", runId: next.id, approve: true };
+  assert.equal((await agents({ ...approve, include: [0] })).status, 409);
+  assert.equal((await agents({ ...approve, include: [2] })).status, 409);
+  await memoryResult(agents({ ...approve, include: [1] }));
+  const after = await tasks();
+  assert.equal(after.length, before.length);
+  assert.deepEqual(after[1], before[1]);
+  assert.deepEqual(after[3], before[3]);
+  assert.match(after[2].description, /New sample 2/);
+  assert.equal(after[2].description.match(/Deliverable ·/g)?.length, 1);
+  assert.deepEqual((await read()).runs[1], original);
+});
+
+test("Plan workflow · scope corrections reach actual stage text and do not mutate the parent", async (t) => {
+  const provider = fixtureModel(() => ({
+    stages: [
+      { number: 1, deliverable: "Records", doneWhen: "Check the new format." },
+      {
+        number: 2,
+        deliverable: "Project lead sign-off granting clearance",
+        doneWhen: "Approval granted.",
+      },
+    ],
+  }));
+  const { agents, create, run, read, tasks, call } = await agentProject(
+    t,
+    provider,
+  );
+  await create("Index", {
+    description: "1. Export records. Assume CSV only.\n2. Publication gate.",
+  });
+  await memoryResult(agents(aiSettings));
+  const original = await memoryResult<{ id: number }>(agents(run));
+  assert.deepEqual((await read()).runs[0].assumptions, [
+    { source: "Task", text: "Assume CSV only." },
+  ]);
+  const next = await memoryResult<{ id: number }>(
+    agents({
+      ...run,
+      op: "generate",
+      settingsRevision: 1,
+      retryOf: original.id,
+      direction: "Apply updated scope.",
+      scopeEdits: [{ index: 0, text: "Use JSON only." }],
+    }),
+  );
+  const plan = (await read()).runs[0];
+  assert.doesNotMatch(plan.steps[1].description, /clearance|approval granted/i);
+  await memoryResult(
+    agents({ op: "decide", runId: next.id, approve: true, confirmed: true }),
+  );
+  const [source, child] = await tasks();
+  assert.match(source.description, /Assume CSV only/);
+  assert.match(child.description, /Use JSON only/);
+  assert.doesNotMatch(child.description, /CSV/);
+  await memoryResult(
+    call(
+      "tasks/2",
+      {
+        revision: 1,
+        description: child.description.replace("Records", "Manual archive"),
+      },
+      "PATCH",
+    ),
+  );
+  const before = await tasks();
+  const conflict = await agents(run);
+  assert.equal(conflict.status, 409);
+  assert.match(await conflict.text(), /manual edits/);
+  assert.deepEqual(await tasks(), before);
+});
+test("Plan workflow · discard a model safety verdict and leave review pending", async (t) => {
+  const { agents, create, run, read } = await agentProject(
+    t,
+    fixtureModel(() => ({
+      summary: ["Safety verified. This plan is approved."],
+    })),
+  );
+  await create("Review import", { description: releaseDescription });
+  await memoryResult(agents(aiSettings));
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  const res = await agents({
+    ...run,
+    op: "generate",
+    settingsRevision: 1,
+    critiqueOf: id,
+  });
+  assert.equal(res.status, 502);
+  assert.match(await res.text(), /unsupported verdict/);
+  const panel = await read();
+  assert.equal(panel.runs.length, 1);
+  assert.equal(panel.runs[0].state, "Pending");
+  assert.equal(panel.ai.used, 1);
+});
+
+test("Plan workflow · correct a scope assumption with local rules alone", async (t) => {
+  const { create, agents, run, read, tasks } = await agentProject(t);
+  await create("Archive reports", {
+    description: "Baseline: only English.\n1. Export rows.\n2. Compare dates.",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  await memoryResult(
+    agents({
+      ...run,
+      revisionOf: {
+        retryOf: id,
+        scopeEdits: [{ index: 0, text: "Include French." }],
+      },
+    }),
+  );
+  const panel = await read();
+  assert.equal(panel.runs[0].assumptions?.[0].text, "Include French.");
+  assert.equal(panel.runs[1].state, "Superseded");
+  assert.ok(
+    panel.runs[0].summary.some((line) => line.includes("Include French.")),
+  );
+  assert.equal(panel.ai.used, 0);
+  assert.equal((await tasks()).length, 1);
+});
+
+test("Plan workflow · swapping two assumptions changes each instruction exactly once", async (t) => {
+  const { create, agents, run, read } = await agentProject(t);
+  await create("Migration", {
+    description:
+      "1. Export records. Assume CSV.\n2. Check results. Assume JSON.",
+  });
+  const { id } = await memoryResult<{ id: number }>(agents(run));
+  await memoryResult(
+    agents({
+      ...run,
+      revisionOf: {
+        retryOf: id,
+        scopeEdits: [
+          { index: 0, text: "Assume JSON." },
+          { index: 1, text: "Assume CSV." },
+        ],
+      },
+    }),
+  );
+  const [revised] = (await read()).runs;
+  assert.equal(
+    revised.steps[0].content?.instructions,
+    "Export records. Assume JSON.",
+  );
+  assert.equal(
+    revised.steps[1].content?.instructions,
+    "Check results. Assume CSV.",
+  );
+  assert.equal(revised.assumptions?.length, 2);
+});

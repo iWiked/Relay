@@ -335,3 +335,181 @@ export function History({ data, task }: { data: Workspace; task: Task }) {
     </section>
   );
 }
+
+export function ManageChildren({
+  parent,
+  project,
+  data,
+  change,
+  busy,
+}: {
+  parent: Task;
+  project: Project;
+  data: Workspace;
+  change: Change;
+  busy: boolean;
+}) {
+  const [expanded, expand] = useState(false);
+  const [state, filter] = useState<Task["state"]>("Active");
+  const [selection, select] = useState<{ data: Workspace; ids: number[] }>();
+  const [action, choose] = useState("trash");
+  const all = [...data.tasks, ...data.inactive].filter(
+    (t) => t.projectId === parent.projectId,
+  );
+  const children = all.filter((t) => t.parentId === parent.id);
+  if (!children.length) return null;
+  const items = children.filter((t) => t.state === state);
+  const ids = selection?.data === data ? selection.ids : [];
+  const selected = items.filter((t) => ids.includes(t.id));
+  const nested = all.filter((t) => t.parentId && ids.includes(t.parentId));
+  const linked = all.filter(
+    (t) =>
+      t.state === "Active" &&
+      !ids.includes(t.id) &&
+      (t.dependencies.some((id) => ids.includes(id)) ||
+        selected.some((s) => s.dependencies.includes(t.id))),
+  );
+  const status = action.startsWith("stage:");
+  const label = status
+    ? "Change status to " + action.slice(6)
+    : action === "trash"
+      ? "Move to Trash"
+      : action === "restore"
+        ? "Restore"
+        : "Archive";
+  const names = (rows: Task[]) => rows.map((t) => t.key).join(", ");
+  const warnings = [
+    nested.length ? "Nested subtasks stay unchanged · " + names(nested) : "",
+    linked.length ? "Dependency links stay in place · " + names(linked) : "",
+    selected.some((s) => s.stage === "Done") ? "Includes completed work." : "",
+  ].filter(Boolean);
+  async function apply() {
+    if (
+      !confirm(
+        [
+          label +
+            " for " +
+            selected.length +
+            " direct subtasks of " +
+            parent.key +
+            "?",
+          ...selected.map((t) => t.key + " · " + t.title),
+          ...warnings,
+        ].join("\n"),
+      )
+    )
+      return;
+    if (
+      await change("tasks/batch", {
+        projectId: project.id,
+        parentId: parent.id,
+        tasks: selected.map(({ id, revision }) => ({ id, revision })),
+        action: status ? "edit" : action,
+        changes: status ? { stage: action.slice(6) } : undefined,
+      })
+    )
+      select(undefined);
+  }
+  return (
+    <details
+      className="childManager"
+      onToggle={(event) => {
+        const open = event.currentTarget.open;
+        expand(open);
+        if (!open) select(undefined);
+      }}
+    >
+      <summary>Manage subtasks</summary>
+      {expanded && (
+        <fieldset disabled={busy}>
+          <label>
+            Subtask group
+            <select
+              value={state}
+              onChange={(e) => {
+                const next = e.target.value as Task["state"];
+                filter(next);
+                choose(next === "Active" ? "trash" : "restore");
+                select(undefined);
+              }}
+            >
+              {(["Active", "Archived", "Trash"] as const).map((value) => (
+                <option key={value} value={value}>
+                  {value} ({children.filter((t) => t.state === value).length})
+                </option>
+              ))}
+            </select>
+          </label>
+          {!!items.length && (
+            <label>
+              <input
+                type="checkbox"
+                checked={selected.length === items.length}
+                onChange={(e) =>
+                  select({
+                    data,
+                    ids: e.target.checked ? items.map((t) => t.id) : [],
+                  })
+                }
+              />{" "}
+              Select all direct subtasks
+            </label>
+          )}
+          {items.map((t) => (
+            <label key={t.id}>
+              <input
+                type="checkbox"
+                checked={ids.includes(t.id)}
+                onChange={(e) =>
+                  select({
+                    data,
+                    ids: e.target.checked
+                      ? [...ids, t.id]
+                      : ids.filter((id) => id !== t.id),
+                  })
+                }
+              />
+              {t.key} · {t.title} · {t.stage}
+            </label>
+          ))}
+          {!!selected.length && (
+            <>
+              <label>
+                Subtask action
+                <select value={action} onChange={(e) => choose(e.target.value)}>
+                  {state === "Active" ? (
+                    <>
+                      <option value="trash">Move to Trash</option>
+                      <option value="archive">Archive</option>
+                      {["Backlog", ...project.columns].map((s) => (
+                        <option key={s} value={"stage:" + s}>
+                          Change status to {s}
+                        </option>
+                      ))}
+                    </>
+                  ) : (
+                    <option value="restore">Restore</option>
+                  )}
+                </select>
+              </label>
+              {warnings.map((w) => (
+                <small key={w}>{w}</small>
+              ))}
+              {selected.length > 200 && (
+                <small>Choose up to 200 tasks at once.</small>
+              )}
+              <button
+                className="outline"
+                type="button"
+                disabled={selected.length > 200}
+                onClick={apply}
+              >
+                Review {selected.length} selected
+              </button>
+            </>
+          )}
+        </fieldset>
+      )}
+    </details>
+  );
+}

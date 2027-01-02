@@ -72,6 +72,7 @@ export type Library = {
   project: Policy;
 };
 export type Step = {
+  content?: import("./plan-content").StageContent;
   phase: Skill["phase"];
   title: string;
   description: string;
@@ -122,6 +123,7 @@ export type PlanReview = {
   warnings: string[];
 };
 export type Proposal = {
+  assumptions?: import("./plan-content").Assumption[];
   selfReview?: PlanReview;
   supersededBy?: number;
   supersedes?: number[];
@@ -159,7 +161,10 @@ export type Run = Proposal & {
     by: string;
     at: number;
     created: number[];
-    targets?: number[];
+    assumptionsConfirmed?: boolean;
+    destination?: "Backlog" | "To Do";
+    targets?: (number | null)[];
+    skipped?: number[];
     updated?: number[];
   };
 };

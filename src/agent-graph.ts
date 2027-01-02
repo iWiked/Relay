@@ -188,10 +188,15 @@ export function trace(
       id: stepId(i),
       kind: "step",
       title: step.title,
-      label: i + 1 + " · " + step.phase,
+      label:
+        i +
+        1 +
+        " · " +
+        (run.decision?.skipped?.includes(i) ? "Skipped" : step.phase),
       parents: step.needs.length ? step.needs.map(stepId) : ["output"],
       detail: [step.description],
-      taskId: (run.decision?.targets ?? run.decision?.created)?.[i],
+      taskId:
+        (run.decision?.targets ?? run.decision?.created)?.[i] ?? undefined,
     }),
   );
   // Results and transfers form a separate branch. They are never task prerequisites.

@@ -4,6 +4,8 @@ import {
   references,
   PlanRevision,
 } from "./agent-revision";
+import { PlanComparison } from "./plan-comparison";
+import { eligibleSteps } from "./plan-content";
 import { focusFor } from "./agent-focus";
 import { Activity, type Scope } from "./agent-activity";
 import { Modal } from "./ui";
@@ -49,6 +51,7 @@ import type { Project, Task, Workspace } from "./model";
 import type { Change } from "./editor";
 
 type Props = {
+  showCreated: (id: number, ids: number[]) => void;
   refreshWorkspace: () => Promise<void>;
   space: number;
   org: Management;
@@ -67,6 +70,8 @@ function Review({
   open,
   tasks,
   decide,
+  showCreated,
+  moveCreated,
   busy,
   canApprove,
   canEdit,
@@ -75,26 +80,62 @@ function Review({
   reviews,
   revision,
   history,
+  comparison,
   sources,
 }: {
   history: (id: number) => void;
+  comparison: React.ReactNode;
   revision?: React.ReactNode;
   reviews: React.ReactNode;
   sources: NoteSource[];
   run: Run;
   open: Props["open"];
   tasks: Task[];
-  decide: (approve: boolean) => void;
+  showCreated: Props["showCreated"];
+  moveCreated: (tasks: Task[]) => void;
+  decide: (
+    approve: boolean,
+    destination?: "Backlog" | "To Do",
+    confirmed?: boolean,
+    include?: number[],
+  ) => void;
   busy: boolean;
   canApprove: boolean;
   canEdit: boolean;
   trace: () => void;
   remember?: () => void;
 }) {
+  const [confirmed, confirmScope] = useState(false);
+  const [destination, setDestination] = useState<"Backlog" | "To Do">(
+    "Backlog",
+  );
+  const created = run.decision?.created ?? [];
+  const backlog = tasks.filter(
+    (t) =>
+      created.includes(t.id) &&
+      t.stage === "Backlog" &&
+      t.parentId === run.taskId,
+  );
   const task = tasks.find((t) => t.id === run.taskId);
   const key = (id: number) => tasks.find((t) => t.id === id);
-  const updates = run.steps.filter((s) => s.target?.action === "Update").length;
-  const additions = run.steps.filter((s) => !s.target).length;
+  const changeIds = run.steps.flatMap((s, i) =>
+    s.target?.action === "Keep" ? [] : [i],
+  );
+  const [chosen, choose] = useState(() => new Set(changeIds));
+  const included = eligibleSteps(run.steps, chosen);
+  const applied = changeIds.filter((i) => included.has(i));
+  const partial = applied.length !== changeIds.length;
+  const updates = applied.filter(
+    (i) => run.steps[i].target?.action === "Update",
+  ).length;
+  const additions = applied.length - updates;
+  function toggleStep(index: number, checked: boolean) {
+    const next = new Set(chosen);
+    if (checked) next.add(index);
+    else next.delete(index);
+    const allowed = eligibleSteps(run.steps, next);
+    choose(new Set(changeIds.filter((i) => allowed.has(i))));
+  }
   const changes = [
     updates && updates + " update" + (updates === 1 ? "" : "s"),
     additions && additions + " new task" + (additions === 1 ? "" : "s"),
@@ -154,6 +195,7 @@ function Review({
           : "Local rules"}
       </small>
       <RunContext sources={sources} model={run.usage?.provider === "Ollama"} />
+      {comparison}
       {run.revisedFrom && (
         <button className="text" onClick={() => history(run.revisedFrom!)}>
           Revised from plan #{run.revisedFrom}
@@ -180,6 +222,39 @@ function Review({
         <small>
           Earlier task revision. Generate a new proposal for the current task.
         </small>
+      )}
+      {!!run.assumptions?.length && (
+        <div className="agentFocus">
+          <strong>Planning assumptions</strong>
+          {run.assumptions.map((item, i) => (
+            <div key={i}>
+              <b>{item.source}</b> · {item.text}
+              {item.replaces && <small>Replaces “{item.replaces}”</small>}
+            </div>
+          ))}
+          {run.state === "Pending" && canApprove && (
+            <>
+              <label className="agentParent">
+                <input
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(e) => confirmScope(e.target.checked)}
+                  disabled={busy || run.stale}
+                />
+                Confirm these assumptions for this plan
+              </label>
+              <small>
+                {run.notes?.length
+                  ? "Revisit the saved-note preview to change scope."
+                  : "Use Regenerate plan to correct assumptions."}{" "}
+                Confirmation sets scope only and cannot establish safety.
+              </small>
+            </>
+          )}
+          {run.decision?.assumptionsConfirmed && (
+            <small>Confirmed by {run.decision.by} at approval.</small>
+          )}
+        </div>
       )}
       {run.selfReview && (
         <div className="agentFocus">
@@ -220,6 +295,26 @@ function Review({
       ))}
       {run.steps.length > 0 && (
         <>
+          {run.state === "Pending" && canApprove && changeIds.length > 1 && (
+            <div className="agentFocus">
+              <strong>
+                {applied.length} of {changeIds.length} changes selected
+              </strong>
+              <small>
+                Removing a prerequisite also removes its dependent changes.
+                Skipped tasks remain untouched. Approval closes this proposal.
+              </small>
+              {partial && (
+                <button
+                  className="text"
+                  disabled={busy}
+                  onClick={() => choose(new Set(changeIds))}
+                >
+                  Select all changes
+                </button>
+              )}
+            </div>
+          )}
           <div className="planGrid">
             {(ordered ? ["Dependency order"] : phases).map((phase) => {
               const items = run.steps
@@ -235,13 +330,37 @@ function Review({
                       </small>
                     </h3>
                     {items.map((s) => {
-                      const child = key(targets?.[s.i] ?? s.target?.id ?? 0);
+                      const skipped = run.decision?.skipped?.includes(s.i);
+                      const child = skipped
+                        ? undefined
+                        : key(targets?.[s.i] ?? s.target?.id ?? 0);
                       return (
                         <div className="planStep" key={s.i}>
                           <span>{s.i + 1}</span>
                           <div>
                             <strong>{s.title}</strong>
-                            {mapped && (
+                            {skipped && <small>Skipped at approval</small>}
+                            {run.state === "Pending" &&
+                              canApprove &&
+                              changeIds.length > 1 &&
+                              s.target?.action !== "Keep" && (
+                                <label className="agentParent">
+                                  <input
+                                    type="checkbox"
+                                    checked={included.has(s.i)}
+                                    disabled={
+                                      busy ||
+                                      run.stale ||
+                                      s.needs.some((n) => !included.has(n))
+                                    }
+                                    onChange={(e) =>
+                                      toggleStep(s.i, e.target.checked)
+                                    }
+                                  />{" "}
+                                  Include step {s.i + 1}
+                                </label>
+                              )}
+                            {mapped && !skipped && (
                               <small>
                                 {s.target
                                   ? s.target.action + " · " + s.target.key
@@ -310,22 +429,54 @@ function Review({
           )}
         </ol>
       </details>
+      {run.state === "Pending" && canApprove && additions > 0 && (
+        <label>
+          New task destination
+          <select
+            disabled={busy}
+            value={destination}
+            onChange={(e) =>
+              setDestination(e.target.value as "Backlog" | "To Do")
+            }
+          >
+            <option value="Backlog">Backlog</option>
+            <option value="To Do">Board · To Do</option>
+          </select>
+        </label>
+      )}
       {run.state === "Pending" &&
         (canApprove && (!updates || canEdit) ? (
           <div className="agentRow">
             <button
               className="primary"
               disabled={
-                busy || !task || run.stale || sources.some((s) => !s.available)
+                busy ||
+                !task ||
+                !applied.length ||
+                run.stale ||
+                (!!run.assumptions?.length && !confirmed) ||
+                sources.some((s) => !s.available)
               }
-              onClick={() => decide(true)}
+              onClick={() =>
+                decide(
+                  true,
+                  destination,
+                  confirmed,
+                  partial ? applied : undefined,
+                )
+              }
             >
               <ShieldCheck /> Approve{" "}
-              {mapped
-                ? changes
-                : run.steps.length +
-                  " " +
-                  (run.steps.length === 1 ? "subtask" : "subtasks")}
+              {partial
+                ? applied.length +
+                  (applied.length === 1
+                    ? " selected change"
+                    : " selected changes")
+                : mapped
+                  ? changes
+                  : run.steps.length +
+                    " " +
+                    (run.steps.length === 1 ? "subtask" : "subtasks")}
             </button>
             <button
               className="outline"
@@ -339,8 +490,10 @@ function Review({
                 ? "Out of date. Reject this plan and request a new one for the current task."
                 : task
                   ? mapped
-                    ? "Approval updates the marked subtasks in place and adds only new tasks to Backlog."
-                    : "Approval adds the steps to Backlog."
+                    ? "Approval updates marked subtasks in place. New tasks go to " +
+                      destination +
+                      "."
+                    : "Approval adds the steps to " + destination + "."
                   : "Parent unavailable. Reject this proposal or restore the task."}
             </small>
           </div>
@@ -351,20 +504,43 @@ function Review({
           </small>
         ))}
       {run.state === "Approved" && (
-        <p role="status">
-          {!!run.decision?.updated?.length && (
-            <span>{run.decision.updated.length} updated · </span>
+        <div className="agentRow">
+          <span role="status">
+            {!!run.decision?.skipped?.length && (
+              <span>{run.decision.skipped.length} skipped · </span>
+            )}
+            {!!run.decision?.updated?.length && (
+              <span>{run.decision.updated.length} updated · </span>
+            )}
+            {created.length} {created.length === 1 ? "subtask" : "subtasks"}{" "}
+            added to{" "}
+            {run.decision?.destination === "To Do" ? "Board" : "Backlog"}.
+          </span>
+          {!!created.length && (
+            <button
+              className="outline"
+              onClick={() => showCreated(run.id, created)}
+            >
+              View new tasks
+            </button>
           )}
-          {run.decision?.created.length}{" "}
-          {run.decision?.created.length === 1 ? "subtask" : "subtasks"} added to
-          Backlog.
-        </p>
+          {canEdit && backlog.length > 0 && (
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() => moveCreated(backlog)}
+            >
+              Move to Board ({backlog.length})
+            </button>
+          )}
+        </div>
       )}
     </section>
   );
 }
 
 export function Agents({
+  showCreated,
   refreshWorkspace,
   space,
   org,
@@ -1272,6 +1448,14 @@ export function Agents({
             {run ? (
               <Review
                 key={run.id}
+                comparison={
+                  <PlanComparison
+                    run={run}
+                    runs={runs}
+                    path={path}
+                    space={space}
+                  />
+                }
                 history={(id) => {
                   link(id);
                   select(id);
@@ -1284,6 +1468,18 @@ export function Agents({
                       <PlanRevision
                         key={run.id}
                         run={run}
+                        critique={async (input) => {
+                          const response = await change(path, input);
+                          if (
+                            response &&
+                            typeof response === "object" &&
+                            "findings" in response &&
+                            Array.isArray(response.findings)
+                          )
+                            return response.findings as string[];
+                          refresh((n) => n + 1);
+                          return undefined;
+                        }}
                         task={t}
                         panel={panel}
                         tasks={tasks}
@@ -1305,8 +1501,34 @@ export function Agents({
                 run={run}
                 tasks={tasks}
                 open={open}
-                decide={(approve) =>
-                  save({ op: "decide", runId: run.id, approve })
+                showCreated={showCreated}
+                moveCreated={(items) => {
+                  if (
+                    confirm(
+                      "Move these Backlog tasks to To Do? " +
+                        items.map((t) => t.key).join(", "),
+                    )
+                  )
+                    void change("tasks/batch", {
+                      projectId: project.id,
+                      parentId: run.taskId,
+                      tasks: items.map(({ id, revision }) => ({
+                        id,
+                        revision,
+                      })),
+                      action: "edit",
+                      changes: { stage: "To Do" },
+                    });
+                }}
+                decide={(approve, destination, confirmed, include) =>
+                  save({
+                    op: "decide",
+                    runId: run.id,
+                    approve,
+                    destination,
+                    confirmed,
+                    include,
+                  })
                 }
                 busy={locked}
                 canApprove={canRun && access.includes("createTasks")}

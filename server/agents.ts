@@ -12,6 +12,7 @@ import {
   taskInput,
   localName,
   type ModelProvider,
+  type ModelInput,
   type Draft,
 } from "./ai";
 import type { AISettings } from "../src/agents";
@@ -48,7 +49,13 @@ import { context, type Context, check } from "./directory";
 import { Invalid } from "./identity";
 import { recordChange } from "./task-data";
 import { focusFor } from "../src/agent-focus";
-import { reviewPlan } from "./plan-review";
+import {
+  eligibleSteps,
+  assumptionsFor,
+  correctedText,
+} from "../src/plan-content";
+import type { Assumption } from "../src/plan-content";
+import { reviewPlan, containsVerdict } from "./plan-review";
 import { reconcile, mergedDescription, retainedText } from "./reconcile";
 import { stageSource } from "./stage-model";
 import { propose, validateGraph } from "./planner";
@@ -57,6 +64,20 @@ const id = z.number().int().positive();
 const identifier = z.string().min(1).max(64);
 const hour = 3600000;
 const manual = { agentId: identifier, taskId: id, revision: id, version: id };
+const scopeChanges = z
+  .array(
+    z.strictObject({
+      index: z.number().int().min(0),
+      text: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .regex(/^[^\r\n]+$/),
+    }),
+  )
+  .min(1)
+  .max(20);
 const edit = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("agent"),
@@ -75,6 +96,9 @@ const edit = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("run"),
     ...manual,
+    revisionOf: z
+      .strictObject({ retryOf: id, scopeEdits: scopeChanges })
+      .optional(),
     analyze: z.literal(true).optional(),
     parentRevision: id.optional(),
     notes: selection.optional(),
@@ -99,6 +123,8 @@ const edit = z.discriminatedUnion("op", [
       op: z.literal("generate"),
       rewrite: taskFields.pick({ title: true, description: true }).optional(),
       retryOf: id.optional(),
+      critiqueOf: id.optional(),
+      scopeEdits: scopeChanges.optional(),
       children: z
         .array(z.strictObject({ id, revision: id }))
         .min(1)
@@ -131,12 +157,29 @@ const edit = z.discriminatedUnion("op", [
     )
     .refine(
       (x) =>
+        (!x.critiqueOf ||
+          !(
+            x.notes ||
+            x.rewrite ||
+            x.retryOf ||
+            x.direction ||
+            x.ask ||
+            x.children
+          )) &&
+        (!x.scopeEdits || !!x.retryOf) &&
         !(x.ask && (x.rewrite || x.retryOf)) &&
         !(x.rewrite && x.retryOf) &&
         (!x.retryOf || !!x.direction),
       "Choose one action and describe the correction for a plan retry.",
     ),
-  z.strictObject({ op: z.literal("decide"), runId: id, approve: z.boolean() }),
+  z.strictObject({
+    op: z.literal("decide"),
+    runId: id,
+    approve: z.boolean(),
+    confirmed: z.boolean().optional(),
+    include: z.array(z.number().int().min(0).max(19)).min(1).max(20).optional(),
+    destination: z.enum(["Backlog", "To Do"]).optional(),
+  }),
 ]);
 type Services = {
   runner?: import("./runner").Runner;
@@ -450,15 +493,20 @@ export function agentService(
     const generated =
       builtIn &&
       !!db.prepare("SELECT 1 FROM worker_steps WHERE taskId=?").get(t.id);
+    const corrected = prepared.corrections.length
+      ? payload(prepared)
+      : undefined;
     const result = propose(
       agent,
       lib.skills,
-      t,
+      corrected ? { ...t, description: corrected.task.description } : t,
       project,
       peers,
       planning,
       generated,
-      prepared.parent,
+      corrected?.parent && prepared.parent
+        ? { ...prepared.parent, description: corrected.parent.description }
+        : prepared.parent,
     );
     if (planning && !result.steps.length)
       return persist({ ...prepared, planning: false, analyze: true }, result);
@@ -486,6 +534,8 @@ export function agentService(
       children,
       rewrite,
       retryOf,
+      critiqueOf,
+      scopeEdits,
     }: {
       ask?: string;
       direction?: string;
@@ -494,6 +544,8 @@ export function agentService(
       children?: { id: number; revision: number }[];
       rewrite?: Pick<Task, "title" | "description">;
       retryOf?: number;
+      critiqueOf?: number;
+      scopeEdits?: { index: number; text: string }[];
     } = {},
   ) {
     const events: RunEvent[] = [event];
@@ -506,7 +558,8 @@ export function agentService(
       throw new Invalid("Choose an active, unfinished task.", 409);
     const project = service.project(pid);
     events.push("supervisor.routed");
-    const planning = cap === 2 && !replyTo && !ask && !analyze && !rewrite;
+    const planning =
+      cap === 2 && !replyTo && !ask && !analyze && !rewrite && !critiqueOf;
     const path = [lib.workspace.supervisor, ...chain.map((a) => a.name)].filter(
       Boolean,
     );
@@ -536,7 +589,34 @@ export function agentService(
       return child;
     });
     let previous: Pick<Task, "title" | "description">[] | undefined;
+    // A second local pass is advisory. Validate the exact pending run before
+    // reservation, again before sending, and after the response arrives.
+    let critique: Run["steps"] | undefined;
+    let reviewScope: Assumption[] | undefined;
+    if (critiqueOf) {
+      const row = runRow(pid, critiqueOf);
+      if (
+        !row ||
+        cap !== 2 ||
+        row.state !== "Pending" ||
+        row.taskId !== t.id ||
+        row.agentId !== agent.id ||
+        !current(row, lib, org, project, peers)
+      )
+        conflict();
+      const run = decode(row);
+      if (
+        !run.steps.length ||
+        run.notes?.length ||
+        run.parentContext?.id !== parent?.id
+      )
+        conflict();
+      critique = run.steps;
+      reviewScope = run.assumptions;
+    }
+    let fromApproved = false;
     let fromAnswer = false;
+    const corrections: Assumption[] = [];
     if (retryOf) {
       const row = runRow(pid, retryOf);
       if (
@@ -544,20 +624,51 @@ export function agentService(
         !row ||
         row.taskId !== t.id ||
         row.agentId !== agent.id ||
-        (row.state !== "Pending" && row.state !== "Suggested")
+        (row.state !== "Pending" &&
+          row.state !== "Suggested" &&
+          row.state !== "Approved")
       )
         conflict();
       const source = decode(row);
+      fromApproved = row.state === "Approved";
       fromAnswer =
         row.state === "Suggested" &&
         !!source.analysis?.question &&
         !parentRunId(source);
       if (
         source.notes?.length ||
-        (!fromAnswer && (row.state !== "Pending" || !source.steps.length)) ||
+        (!fromAnswer &&
+          ((!fromApproved && row.state !== "Pending") ||
+            !source.steps.length)) ||
         (source.parentContext && source.parentContext.id !== parent?.id)
       )
         conflict();
+      const original =
+        source.assumptions ??
+        assumptionsFor(
+          t,
+          source.parentContext ? parent : undefined,
+          undefined,
+          source.steps,
+          !!source.usage,
+        );
+      if (
+        scopeEdits &&
+        (fromAnswer ||
+          scopeEdits.some((e) => !original[e.index]) ||
+          new Set(scopeEdits.map((e) => e.index)).size !== scopeEdits.length)
+      )
+        conflict();
+      original.forEach((item, index) => {
+        const edit = scopeEdits?.find((e) => e.index === index);
+        if (edit)
+          corrections.push({
+            source: "User",
+            text: edit.text,
+            replaces: item.replaces ?? item.text,
+          });
+        else if (item.source === "User") corrections.push(item);
+      });
       previous = fromAnswer
         ? [
             {
@@ -576,7 +687,7 @@ export function agentService(
       );
     if (
       planning &&
-      (!retryOf || fromAnswer) &&
+      (!retryOf || fromAnswer || fromApproved) &&
       db
         .prepare(
           "SELECT body FROM agent_runs WHERE projectId=? AND agentId=? AND taskId=? AND state='Pending' AND json_extract(body,'$.context')=?",
@@ -596,6 +707,9 @@ export function agentService(
       subtasks,
       rewrite,
       previous,
+      critique,
+      reviewScope,
+      corrections,
       fromAnswer,
       retryOf,
       ask,
@@ -702,7 +816,23 @@ export function agentService(
     else if (steps.length)
       throw new Invalid("Advice cannot contain proposed subtasks.", 502);
     events.push(planning ? "plan.proposed" : "advice.ready");
+    const assumptions = planning
+      ? assumptionsFor(
+          t,
+          prepared.parent,
+          prepared.direction,
+          steps,
+          "usage" in output,
+        ).filter(
+          (a) =>
+            !prepared.corrections.some(
+              (c) => c.replaces === a.text || c.text === a.text,
+            ),
+        )
+      : [];
+    if (planning) assumptions.push(...prepared.corrections);
     const body: SavedProposal = {
+      ...(assumptions.length ? { assumptions } : {}),
       ...(selfReview ? { selfReview } : {}),
       ...(prepared.fromAnswer
         ? { answerFrom: prepared.retryOf }
@@ -829,6 +959,9 @@ export function agentService(
     lib: Library,
     runId: number,
     approve: boolean,
+    destination: "Backlog" | "To Do" = "Backlog",
+    confirmed = false,
+    include?: number[],
   ) {
     check(c, "runAgents", pid);
     check(c, "createTasks", pid);
@@ -838,8 +971,11 @@ export function agentService(
     const run = decode(row);
     const created: number[] = [],
       updated: number[] = [],
-      targets: number[] = [];
+      targets: (number | null)[] = [],
+      skipped: number[] = [];
     if (approve) {
+      if (run.assumptions?.length && !confirmed)
+        throw new Invalid("Confirm the plan assumptions before approval.", 409);
       const task = current(
         row,
         lib,
@@ -855,10 +991,37 @@ export function agentService(
       validateGraph(run.steps);
       const live = service.tasks(pid);
       const agent = lib.agents.find((a) => a.id === row.agentId)!;
-      if (run.steps.some((s) => s.target?.action === "Update"))
+      const chosen = new Set(include ?? run.steps.map((_, i) => i));
+      const allowed = eligibleSteps(run.steps, chosen);
+      if (
+        include &&
+        (chosen.size !== include.length ||
+          include.some(
+            (i) => !allowed.has(i) || run.steps[i]?.target?.action === "Keep",
+          ))
+      )
+        throw new Invalid(
+          "Select unique changed steps and include their prerequisites.",
+          409,
+        );
+      if (
+        run.steps.some((s, i) => chosen.has(i) && s.target?.action === "Update")
+      )
         check(c, "editTasks", pid);
-      for (const step of run.steps) {
-        const prerequisites = step.needs.map((i) => targets[i]);
+      for (const [index, step] of run.steps.entries()) {
+        if (!chosen.has(index) && step.target?.action !== "Keep") {
+          skipped.push(index);
+          targets.push(null);
+          continue;
+        }
+        const prerequisites =
+          step.target?.action === "Keep"
+            ? []
+            : step.needs.map((i) => {
+                const linked = targets[i];
+                if (!linked) conflict();
+                return linked;
+              });
         if (step.target) {
           const target = step.target;
           const existing = live.find(
@@ -898,7 +1061,7 @@ export function agentService(
             title: step.title,
             description: step.description,
             parentId: task.id,
-            stage: "Backlog",
+            stage: destination,
             priority: task.priority,
             dependencies: prerequisites,
           },
@@ -913,10 +1076,21 @@ export function agentService(
     }
     const state = approve ? "Approved" : "Rejected";
     const mapping =
-      targets.length !== created.length ? { updated, targets } : {};
+      targets.length !== created.length
+        ? { updated, targets, ...(skipped.length ? { skipped } : {}) }
+        : {};
     db.prepare("UPDATE agent_runs SET state=?,decision=? WHERE id=?").run(
       state,
-      JSON.stringify({ by: c.actor.name, at: Date.now(), created, ...mapping }),
+      JSON.stringify({
+        by: c.actor.name,
+        at: Date.now(),
+        created,
+        ...mapping,
+        ...(approve && run.assumptions?.length
+          ? { assumptionsConfirmed: true }
+          : {}),
+        ...(created.length && destination === "To Do" ? { destination } : {}),
+      }),
       runId,
     );
     recordChange(
@@ -984,6 +1158,12 @@ export function agentService(
       task.revision !== input.revision
     )
       conflict();
+    if (
+      input.op === "run" &&
+      input.revisionOf &&
+      (input.analyze || input.notes)
+    )
+      conflict();
     if (input.op === "generate" && input.rewrite) check(c, "editTasks", pid);
     const ready = prepare(
       "run.requested",
@@ -999,13 +1179,19 @@ export function agentService(
         ? {
             rewrite: input.rewrite,
             retryOf: input.retryOf,
+            critiqueOf: input.critiqueOf,
+            scopeEdits: input.scopeEdits,
             children: input.children,
             ask: input.ask,
             direction: input.direction,
             parentRevision: input.parentRevision,
           }
         : input.op === "run"
-          ? { analyze: input.analyze, parentRevision: input.parentRevision }
+          ? {
+              analyze: input.analyze,
+              parentRevision: input.parentRevision,
+              ...input.revisionOf,
+            }
           : {},
     );
     const scope = JSON.stringify([
@@ -1019,7 +1205,7 @@ export function agentService(
     ]);
     return { ai, ready, scope };
   }
-  function payload(ready: ReturnType<typeof prepare>) {
+  function payload(ready: ReturnType<typeof prepare>): ModelInput {
     const base = modelInput(
       ready.agent,
       ready.lib.skills,
@@ -1036,6 +1222,44 @@ export function agentService(
       ready.direction,
       ready.parent,
     );
+    if (ready.critique) {
+      // Keep previous drafts, user metadata and unrelated children out. A
+      // numbered stage's original instructions are already in task.description.
+      model.critique = {
+        assumptions: ready.reviewScope,
+        steps: ready.critique.map(
+          ({ title, description, content, needs }, i) => ({
+            step: i + 1,
+            title,
+            after: needs.map((n) => n + 1),
+            ...(content && ready.t.description.includes(content.instructions)
+              ? {
+                  deliverable: content.deliverable,
+                  doneWhen: content.acceptance,
+                  questions: content.questions,
+                }
+              : { description }),
+          }),
+        ),
+      };
+      model.skills = [];
+      return model;
+    }
+    if (ready.corrections.length) {
+      model.task.description = correctedText(
+        model.task.description,
+        ready.corrections,
+      );
+      if (model.parent)
+        model.parent.description = correctedText(
+          model.parent.description,
+          ready.corrections,
+        );
+      model.scopeCorrections = ready.corrections.map(({ text, replaces }) => ({
+        text,
+        replaces,
+      }));
+    }
     if (ready.rewrite) {
       model.rewrite = true;
       model.task = { ...base.task, ...ready.rewrite };
@@ -1144,6 +1368,7 @@ export function agentService(
       if (
         input.op === "generate" &&
         (input.rewrite ||
+          input.critiqueOf ||
           input.retryOf ||
           input.children ||
           input.parentRevision) &&
@@ -1221,6 +1446,28 @@ export function agentService(
       const fresh = await service.refresh(req, c.id);
       return db.transaction(() => {
         const updated = checkFresh(fresh);
+        if (updated.ready.critique) {
+          if (containsVerdict(draft.summary))
+            throw new Invalid(
+              "Reviewer returned an unsupported verdict. Ask for evidence and review the plan manually.",
+              502,
+            );
+          if (draft.steps.length || !draft.summary.length)
+            throw new Invalid(
+              "The local reviewer returned an invalid assessment.",
+              502,
+            );
+          service.audit(
+            fresh,
+            "Plan critique",
+            String(input.op === "generate" ? input.critiqueOf : ""),
+            ready.agent.name,
+            "Ollama",
+            pid,
+          );
+          lease.release();
+          return { findings: draft.summary };
+        }
         if (updated.ready.rewrite) {
           const result = taskFields
             .pick({ title: true, description: true })
@@ -1496,7 +1743,16 @@ export function agentService(
       }
       const lib = library(c.id, pid);
       if (input.op === "decide")
-        return decide(c, pid, lib, input.runId, input.approve);
+        return decide(
+          c,
+          pid,
+          lib,
+          input.runId,
+          input.approve,
+          input.destination,
+          input.confirmed,
+          input.include,
+        );
       check(c, "manageAgents", pid);
       if (input.op === "agent") return configure(c, pid, lib, input);
       if (input.op === "skill") {
